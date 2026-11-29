@@ -75,17 +75,27 @@ jobs:
             exit 1
           fi
           echo "Tag $GITHUB_REF_NAME, commit $commit, on main; $heading"
-      - name: Tests, in a throwaway home
+      # The tests run on the release build itself, so the program that ships
+      # is the one they ran (checked by its SHA-256 after the build below).
+      - name: Tests on the release build, in a throwaway home
         run: |
           set -euo pipefail
+          # rustup and cargo find their own folders through HOME: keep the real
+          # ones before the tests get a home of their own, and check the
+          # pinned toolchain is the one used.
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          cargo test --locked --all-targets
+          cargo --version | grep -q '^cargo 1\.99\.1 '
+          cargo test --release --locked --all-targets
+          shasum -a 256 target/release/transclip | tee "$RUNNER_TEMP/tested.sha256"
       - name: Build
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           cargo build --locked --release
+          shasum -a 256 -c "$RUNNER_TEMP/tested.sha256" ||
+            { echo "::error::The release build isn't the program the tests ran."; exit 1; }
           version="${GITHUB_REF_NAME#v}"
           ./target/release/transclip --version | grep -Fq "$version"
           minos="$(otool -l target/release/transclip | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
@@ -95,7 +105,8 @@ jobs:
           # here, the only home folder in it can be this runner's (/Users/runner,
           # which ONNX Runtime's ready-made library also names, as it is built on
           # GitHub's machines too), never anyone's own Mac.
-          others="$(strings target/release/transclip | grep -o '/Users/[^/[:space:]]*' | sort -u | grep -v -x "$HOME" || true)"
+          strings target/release/transclip > "$RUNNER_TEMP/strings.txt"
+          others="$(grep -o '/Users/[^/[:space:]]*' "$RUNNER_TEMP/strings.txt" | sort -u | grep -v -x "$HOME" || true)"
           if [ -n "$others" ]; then
             echo "::error::The binary names a home folder other than this runner's: $(echo $others)"
             exit 1
@@ -127,8 +138,6 @@ jobs:
           fi
           {
             printf '%s\n\n' "$notes"
-            echo "Needs a Mac with Apple Silicon and macOS $MACOSX_DEPLOYMENT_TARGET or newer."
-            echo
             echo "Install: \`brew install cjpowis/tap/transclip\`"
             echo "Already installed: \`brew upgrade transclip\`"
           } > "$RUNNER_TEMP/notes.md"

@@ -83,6 +83,16 @@ def licence_files(pkg):
         f for f in os.listdir(folder)
         if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(folder, f))
     )
+    # A -sys crate can bundle C code with its own licence one folder down
+    # (onig_sys's oniguruma/COPYING, say): include those too.
+    if pkg["name"].endswith(("-sys", "_sys")):
+        for sub in sorted(os.listdir(folder)):
+            inner = os.path.join(folder, sub)
+            if os.path.isdir(inner) and not sub.startswith("."):
+                names += sorted(
+                    os.path.join(sub, f) for f in os.listdir(inner)
+                    if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(inner, f))
+                )
     if pkg.get("license_file"):
         extra = os.path.normpath(os.path.join(folder, pkg["license_file"]))
         if os.path.isfile(extra) and os.path.basename(extra) not in names:
@@ -142,9 +152,12 @@ def main():
             texts[digest][3].append(f"{key[0]} {key[1]}")
             refs.append(str(texts[digest][0]))
         if not refs:
-            if "MIT" not in expr:
+            # Only a crate that may be used under MIT alone can take the
+            # standard text: "MIT AND X" would need X's text too.
+            if "MIT" not in expr or " AND " in expr:
                 sys.exit(f"notices: {key[0]} {key[1]} ({expr}) ships no licence text")
-            refs.append("MIT (standard text, at the end)")
+            holders = ", ".join(pkg.get("authors") or []) or f"the {key[0]} developers"
+            refs.append(f"MIT (standard text, at the end); Copyright (c) {holders}")
         rows.append((f"{key[0]} {key[1]}", expr, pkg.get("repository") or "", ", ".join(refs)))
 
     out = sys.stdout
