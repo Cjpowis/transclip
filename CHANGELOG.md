@@ -24,10 +24,13 @@
   tried once more a few seconds later, then Transclip goes on to the next
   place the words can come from, and says so. It doesn't try again after
   YouTube says it's been asked too often.
-- **A warning before listening to a video YouTube doesn't give a language
-  for.** The speech model only understands English, and a video in another
-  language comes out as nonsense. Parts in another language, such as an
-  interview in an English video, still come out wrong, with no warning.
+- **A warning when YouTube doesn't say what language a video is in** and
+  Transclip listens to it. The speech model only understands English, and a
+  video in another language comes out as nonsense. The warning is on the
+  transcript screen, and again when the transcript is opened from History;
+  with `--print`, or into a file or another program, it comes first, on
+  standard error. Parts in another language, such as an interview in an
+  English video, still come out wrong, with no warning.
 - **Every word the speech model writes is kept**: a word said twice running,
   and numbers and addresses like 3.5 and example.com, came out short before.
   A word or phrase it gets stuck on and writes three or more times in the same
