@@ -2,6 +2,10 @@
 
 ## 0.3.0 (unreleased)
 
+Needs a Mac with Apple Silicon (M1 or later) and **macOS 13.4 or newer**.
+0.2.0 didn't say; it was built for macOS 11, but the speech engine inside it
+needed 13.4.
+
 - **A home screen.** Type `transclip` on its own and paste a link into the
   box. When a video is done, Esc goes back to the box for the next one.
   While one is being worked on, Esc stops it and goes back, and nothing is
