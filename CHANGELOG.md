@@ -11,9 +11,9 @@ needed 13.4.
   While one is being worked on, Esc stops it and goes back, and nothing is
   kept from it. `transclip <link>` still goes straight to the video.
 - **History**, if you want it. The first time the home screen opens, it asks
-  whether to keep your transcripts on this Mac; nothing is kept until you say
-  yes, and neither answer is chosen for you. Kept transcripts can be opened
-  again straight away, searched (titles and words) and deleted. The newest
+  whether to keep your transcripts on this Mac; no transcripts are kept until
+  you say yes, and neither answer is chosen for you. Kept transcripts can be
+  opened again straight away, searched (titles and words) and deleted. The newest
   five are on the home screen. Pasting a video you already have asks whether
   to open the saved one or make it again. They're kept in
   `~/Library/Application Support/transclip/transclip.db`, which only your user
