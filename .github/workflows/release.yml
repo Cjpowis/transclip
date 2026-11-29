@@ -91,6 +91,15 @@ jobs:
           minos="$(otool -l target/release/transclip | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
           echo "The binary needs macOS $minos or newer."
           test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
+          # Rust keeps the folders it compiled from in the program's text. Built
+          # here, the only home folder in it can be this runner's (/Users/runner,
+          # which ONNX Runtime's ready-made library also names, as it is built on
+          # GitHub's machines too), never anyone's own Mac.
+          others="$(strings target/release/transclip | grep -o '/Users/[^/[:space:]]*' | sort -u | grep -v -x "$HOME" || true)"
+          if [ -n "$others" ]; then
+            echo "::error::The binary names a home folder other than this runner's: $(echo $others)"
+            exit 1
+          fi
       - name: Licence notices
         run: python3 .github/scripts/notices.py --fetch > THIRD-PARTY-NOTICES.txt
       - name: Package
