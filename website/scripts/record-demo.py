@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
 """Record a real Transclip run for the website.
 
-Runs the transclip that is installed on this Mac inside a real terminal
-session (a pty), types into it the way a person would, and saves exactly
-what comes back, with timing, as an asciicast file the site plays back.
-Nothing on screen is written by hand.
+Runs Transclip inside a real terminal session (a pty), types into it the way
+a person would, and saves exactly what comes back, with timing, as an
+asciicast file the site plays back. Nothing on screen is written by hand.
 
-    python3 scripts/record-demo.py <name> <youtube-link> [transclip options]
+    RECORD_HOME=<empty folder> [TRANSCLIP_PROGRAM=<path>] \
+      python3 scripts/record-demo.py <name> <youtube-link> [transclip options]
 
+    python3 scripts/record-demo.py --answer-history yes   # once, off camera
     python3 scripts/record-demo.py captions https://youtu.be/XXXX
     python3 scripts/record-demo.py mac https://youtu.be/XXXX -t
 
 Writes src/recordings/<name>.cast and src/recordings/<name>.json.
 
-Two things are done so recording doesn't disturb this Mac or leak anything:
+Things done so recording doesn't disturb this Mac or leak anything:
+  * The session's home folder is RECORD_HOME, a throwaway folder, never your
+    own: Transclip keeps its History, cache and settings under the home
+    folder, so your own History is never opened. The script refuses your
+    real home folder. Delete RECORD_HOME afterwards.
+  * TRANSCLIP_PROGRAM, if set, is the Transclip that runs (say a release
+    being checked); the command typed on screen is still "transclip".
   * SSH_TTY is set for the session. Transclip then sends the transcript to
     the terminal's clipboard only (the recorder catches it) and leaves the
     Mac's own clipboard alone. What it prints is the same.
   * The shell prompt is plain "~ %", with no user or computer name.
 The clipboard escape code itself is cut from the saved file (it is long and
 invisible) and kept as text in the .json instead.
+
+Since 0.3.0, "transclip" on its own opens the home screen, and the first
+time it asks whether to keep a History. --answer-history yes|no answers that
+in RECORD_HOME beforehand, off camera, so the recordings start at the box.
 """
 
 import base64
@@ -31,6 +42,7 @@ import pty
 import random
 import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -46,26 +58,50 @@ OUT = Path(__file__).resolve().parent.parent / "src" / "recordings"
 ALT_ON, ALT_OFF = "\x1b[?1049h", "\x1b[?1049l"
 OSC52 = re.compile(r"\x1b\]52;c;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+PROGRAM = os.environ.get("TRANSCLIP_PROGRAM", "transclip")
+
+
+def record_home():
+    home = os.environ.get("RECORD_HOME")
+    if not home:
+        sys.exit("Set RECORD_HOME to a new, empty throwaway folder.")
+    home = os.path.realpath(home)
+    if home == os.path.realpath(os.path.expanduser("~")):
+        sys.exit("RECORD_HOME is your own home folder. Use a throwaway one.")
+    os.makedirs(home, exist_ok=True)
+    return home
+
+
+def session_env(home):
+    return {
+        "HOME": home,
+        "PATH": os.environ["PATH"],
+        "TERM": "xterm-256color",
+        "LANG": "en_GB.UTF-8",
+        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+        "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+        "SSH_TTY": "recording",
+    }
 
 
 class Session:
     def __init__(self):
+        home = record_home()
         rc = tempfile.mkdtemp(prefix="transclip-rec-")
+        run = ""
+        if PROGRAM != "transclip":
+            # Typed as "transclip", run from the given path.
+            run = f"transclip() {{ {shlex.quote(PROGRAM)} \"$@\" }}\n"
         Path(rc, ".zshrc").write_text(
-            "PROMPT='%~ %# '\nunsetopt PROMPT_SP\nunset zle_bracketed_paste\n"
+            "PROMPT='%~ %# '\nunsetopt PROMPT_SP\nunset zle_bracketed_paste\n" + run
         )
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-            os.chdir(os.path.expanduser("~"))
-            env = {
-                "HOME": os.path.expanduser("~"),
-                "PATH": os.environ["PATH"],
-                "TERM": "xterm-256color",
-                "LANG": "en_GB.UTF-8",
-                "ZDOTDIR": rc,
-                "SSH_TTY": "recording",
-            }
+            os.chdir(home)
+            env = session_env(home)
+            env["ZDOTDIR"] = rc
             os.execvpe("zsh", ["zsh", "-i"], env)
         self.start = time.monotonic()
         self.events = []  # (seconds, text)
@@ -133,16 +169,16 @@ def record(name, link, options):
         s.type(command)
         time.sleep(0.5)
         s.send("\r")
-        at = s.wait_for("Paste the video link: ", 15)
-        time.sleep(0.9)
+        # The home screen, with its box for the link.
+        at = s.wait_for("Paste a YouTube", 15)
+        time.sleep(1.2)
         s.send(link)  # pasted, so it arrives at once
-        time.sleep(0.7)
+        time.sleep(0.9)
         s.send("\r")
 
-        # Everything from here to the viewer is Transclip working.
-        # Transclip opens its screen straight away and works inside it, so
-        # wait for the copy (its clipboard escape code) before reading on.
-        s.wait_for(ALT_ON, 60, at)
+        # Everything from here to the transcript is Transclip working, on
+        # the same screen, so wait for the copy (its clipboard escape code)
+        # before reading on.
         s.wait_for("\x1b]52;", 240, at)
         time.sleep(3.2)
         for _ in range(7):  # read down a little
@@ -192,9 +228,14 @@ def record(name, link, options):
             cleaned.append((t, text))
 
     plain = ANSI.sub("", full)
-    words = re.search(r"Copied to clipboard: ([\d,]+) words", plain)
+    # The transcript screen's word count: the last one shown before quitting
+    # (the home screen's Recent list shows earlier videos' counts first).
+    counts = re.findall(r"(\d[\d,]*) words", plain)
     version = subprocess.run(
-        ["transclip", "--version"], capture_output=True, text=True
+        [PROGRAM, "--version"],
+        capture_output=True,
+        text=True,
+        env=session_env(record_home()),
     ).stdout.strip()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -211,7 +252,7 @@ def record(name, link, options):
         "command": command,
         "link": link,
         "title": (clipboard or "").split("\n")[0] or None,
-        "words": words.group(1) if words else None,
+        "words": counts[-1] if counts else None,
         "seconds": round(cleaned[-1][0], 2) if cleaned else 0,
         "marks": {m: round(t, 2) for t, m in marks},
         "clipboard": clipboard,
@@ -223,7 +264,32 @@ def record(name, link, options):
     print("  lines:", [l[:90] for l in plain.split("\n") if l[:1] in "✓•!"][:8])
 
 
+def answer_history(answer):
+    """Answer the first-run History question, off camera, in RECORD_HOME."""
+    s = Session()
+    try:
+        s.wait_for("% ", 10)
+        s.send("transclip\r")
+        s.wait_for("Keep a history", 15)
+        time.sleep(1.0)  # past the moment keys are ignored, as it opens
+        s.send("1" if answer == "yes" else "2")
+        s.wait_for("Paste a YouTube", 15)
+        time.sleep(0.5)
+        s.send("\x1b")  # Esc on an empty box quits
+        s.wait_for(ALT_OFF, 10)
+    except TimeoutError as problem:
+        with s.lock:
+            seen = ANSI.sub("", s.text)
+        s.close()
+        sys.exit(f"Stopped: {problem}. The terminal showed:\n{seen[-1500:]}")
+    s.close()
+    print(f"History answered {answer!r} in {record_home()}")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    if sys.argv[1:2] == ["--answer-history"] and sys.argv[2:3] in (["yes"], ["no"]):
+        answer_history(sys.argv[2])
+    elif len(sys.argv) < 3:
         sys.exit(__doc__)
-    record(sys.argv[1], sys.argv[2], sys.argv[3:])
+    else:
+        record(sys.argv[1], sys.argv[2], sys.argv[3:])
