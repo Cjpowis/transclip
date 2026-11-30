@@ -3,10 +3,12 @@
 //! by updating what the live screen draws.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
+use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
 
-use crate::progress::{self, AMBER, GREEN, MUTED, RESET};
+use crate::progress::{self, AMBER, GREEN, MUTED, RESET, TICK};
 use crate::viewer::Outcome;
 
 /// The three places the words can come from, in the order they're tried.
@@ -73,9 +75,22 @@ pub enum StageState {
     Done(String),
 }
 
+/// Whether the work on one video may carry on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Going {
+    #[default]
+    Yes,
+    /// Esc, to go back to the home screen: the work ends at its next step.
+    Stopping,
+    /// The transcript is made, and about to be saved if `--save` was used, so
+    /// it's too late to stop and say nothing was kept.
+    Made,
+}
+
 /// What the live screen shows while the work goes on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Live {
+    pub going: Going,
     pub title: Option<String>,
     pub channel: Option<String>,
     pub duration: Option<f64>,
@@ -90,6 +105,7 @@ pub struct Live {
 impl Default for Live {
     fn default() -> Self {
         Live {
+            going: Going::Yes,
             title: None,
             channel: None,
             duration: None,
@@ -134,6 +150,41 @@ impl Show<'_> {
         }
     }
 
+    /// An error once the work is being stopped, so that it goes no further.
+    /// Asked before each step.
+    pub fn carry_on(&self) -> Result<()> {
+        match self {
+            Show::Live(state) if lock(state).going == Going::Stopping => Err(anyhow!("stopped")),
+            _ => Ok(()),
+        }
+    }
+
+    /// The transcript is made, so from here it's too late to stop. An error
+    /// if it's being stopped already.
+    pub fn made(&self) -> Result<()> {
+        if let Show::Live(state) = self {
+            let mut live = lock(state);
+            if live.going == Going::Stopping {
+                return Err(anyhow!("stopped"));
+            }
+            live.going = Going::Made;
+        }
+        Ok(())
+    }
+
+    /// Wait, unless the work is stopped meanwhile.
+    pub fn wait(&self, time: Duration) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            self.carry_on()?;
+            let left = time.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
     /// Lines only: show `pb` in place of any spinner or bar.
     fn put(&self, pb: ProgressBar) {
         if let Show::Lines(now) = self
@@ -169,7 +220,7 @@ impl Show<'_> {
         match self {
             Show::Lines(_) => {
                 self.clear();
-                eprintln!("{GREEN}✓{RESET} {title}");
+                eprintln!("{GREEN}{TICK}{RESET} {title}");
             }
             Show::Live(_) => self.live(|l| {
                 l.title = Some(title.to_string());
@@ -191,6 +242,15 @@ impl Show<'_> {
         }
     }
 
+    /// A warning in the terminal, like `note` but marked `!`, that only piped
+    /// output needs: the full screen shows it in a place of its own.
+    pub fn warn_piped(&self, msg: &str) {
+        if matches!(self, Show::Lines(_)) {
+            self.clear();
+            eprintln!("{AMBER}!{RESET} {msg}");
+        }
+    }
+
     pub fn checking(&self, which: Which, msg: &str) {
         self.busy(msg);
         self.live(|l| l.sources[which as usize] = SourceState::Checking);
@@ -201,7 +261,7 @@ impl Show<'_> {
             let pb = self.take();
             match (said, pb) {
                 (Said::Done(m), Some(pb)) => progress::done(&pb, m),
-                (Said::Done(m), None) => eprintln!("{GREEN}✓{RESET} {m}"),
+                (Said::Done(m), None) => eprintln!("{GREEN}{TICK}{RESET} {m}"),
                 (Said::Warn(m), Some(pb)) => progress::warn(&pb, m),
                 (Said::Warn(m), None) => eprintln!("{AMBER}!{RESET} {m}"),
                 (Said::Note(m), pb) => {
@@ -296,7 +356,7 @@ impl Show<'_> {
         match (line, self.take()) {
             (Some(m), Some(pb)) => progress::done(&pb, m),
             (Some(m), None) if matches!(self, Show::Lines(_)) => {
-                eprintln!("{GREEN}✓{RESET} {m}")
+                eprintln!("{GREEN}{TICK}{RESET} {m}")
             }
             (_, Some(pb)) => pb.finish_and_clear(),
             _ => {}
@@ -319,7 +379,7 @@ mod tests {
         show.checked(
             Which::Captions,
             Outcome::Nothing("none"),
-            Said::Note("No human-written captions".into()),
+            Said::Note("No usable captions with the video".into()),
         );
         show.stages(&[Stage::Audio, Stage::Transcribe]);
         show.start(Stage::Audio, "Downloading ");
@@ -356,6 +416,41 @@ mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].ends_with("Captions again in 30 min"));
         assert!(notes[1].ends_with("Couldn't use the captions (HTTP 403)"));
+    }
+
+    /// The transcript screen says it, so it isn't said again once that
+    /// closes.
+    #[test]
+    fn a_warning_the_screen_shows_itself_is_not_kept_for_after() {
+        let state = Mutex::new(Live::default());
+        Show::Live(&state).warn_piped("YouTube doesn't say what language this video is in");
+        assert_eq!(lock(&state).notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn work_being_stopped_goes_no_further() {
+        let state = Mutex::new(Live::default());
+        let show = Show::Live(&state);
+        assert!(show.carry_on().is_ok());
+        lock(&state).going = Going::Stopping;
+        assert!(show.carry_on().is_err());
+        assert!(show.made().is_err());
+        // A wait ends there and then.
+        let started = Instant::now();
+        assert!(show.wait(Duration::from_secs(60)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(lock(&state).going, Going::Stopping);
+        // Lines can't be stopped to go back anywhere.
+        assert!(Show::lines().carry_on().is_ok());
+    }
+
+    #[test]
+    fn once_the_transcript_is_made_it_is_too_late_to_stop() {
+        let state = Mutex::new(Live::default());
+        let show = Show::Live(&state);
+        assert!(show.made().is_ok());
+        assert_eq!(lock(&state).going, Going::Made);
+        assert!(show.carry_on().is_ok());
     }
 
     #[test]

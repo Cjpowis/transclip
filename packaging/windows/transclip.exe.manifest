@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- Installed beside transclip.exe. It tells Windows to load Microsoft's C++
+       runtime from the Transclip.Runtime folder, which isn't on PATH, so other
+       programs can't load Transclip's copies through PATH (Copilot did, and held
+       them, which stopped Transclip being upgraded or uninstalled). Windows reads
+       this file only while transclip.exe has no manifest built into it. -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Transclip.Runtime" version="1.0.0.0" processorArchitecture="amd64"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>

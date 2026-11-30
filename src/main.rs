@@ -1,39 +1,150 @@
+/// What messages call this computer: "this Mac", or "this PC" on Windows.
+/// A macro so screen text can be joined to it with `concat!`.
+#[cfg(not(windows))]
+macro_rules! here {
+    () => {
+        "this Mac"
+    };
+}
+#[cfg(windows)]
+macro_rules! here {
+    () => {
+        "this PC"
+    };
+}
+
+/// A tick and a cross. Windows 10's console font has no ✓ or ✗ (they show as
+/// empty boxes), so Windows gets √ and ×, which it has. Macros, so screen
+/// text can be joined to them with `concat!`.
+#[cfg(not(windows))]
+macro_rules! tick {
+    () => {
+        "✓"
+    };
+}
+#[cfg(windows)]
+macro_rules! tick {
+    () => {
+        "√"
+    };
+}
+#[cfg(not(windows))]
+macro_rules! cross {
+    () => {
+        "✗"
+    };
+}
+#[cfg(windows)]
+macro_rules! cross {
+    () => {
+        "×"
+    };
+}
+/// The spinner's first frame, for tests (see `progress::SPINNER`).
+#[cfg(all(test, not(windows)))]
+macro_rules! spin0 {
+    () => {
+        "⠋"
+    };
+}
+#[cfg(all(test, windows))]
+macro_rules! spin0 {
+    () => {
+        "|"
+    };
+}
+
+/// Messages, here and in every module below: the standard `eprintln!` panics
+/// when the terminal has gone (an SSH connection dropped), and these don't. A
+/// message nobody can see is no reason to stop before tidying up. They also
+/// leave out the colours when it isn't a terminal they're going to.
+macro_rules! eprintln {
+    ($($message:tt)*) => {
+        $crate::say(std::format!($($message)*) + "\n")
+    };
+}
+macro_rules! eprint {
+    ($($message:tt)*) => {
+        $crate::say(std::format!($($message)*))
+    };
+}
+
+mod again;
+mod browse;
 mod captions;
 mod cleanup;
 mod clipboard;
 mod cooldown;
+mod dates;
+mod field;
+mod history;
+mod home;
+mod keep;
+mod links;
 mod locale;
+mod look;
+mod program;
 mod progress;
+mod question;
 mod report;
 mod save;
 mod show;
 mod text;
+mod tools;
 mod transcribe;
+mod typing;
 mod viewer;
+#[cfg(windows)]
+mod windows;
 mod ytdlp;
 
 use std::io::{IsTerminal, Write};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::Event;
 
-use crate::progress::{AMBER, GREEN, MUTED, RED, RESET};
+use crate::again::{Choice, Now};
+use crate::browse::Browse;
+use crate::history::{Place, Search, Video};
+use crate::keep::Keep;
+use crate::progress::{AMBER, CROSS, GREEN, MUTED, RED, RESET, TICK};
+use crate::question::Answer;
 use crate::show::{Said, Show, Stage, Which};
 use crate::text::{Block, Timed};
-use crate::viewer::Outcome;
+use crate::viewer::{Outcome, Start};
+
+/// "this Mac", or "this PC" on Windows, for messages.
+pub const HERE: &str = here!();
+
+/// Write a message to standard error (see `eprintln!`).
+pub(crate) fn say(message: String) {
+    let mut out = std::io::stderr();
+    let message = if out.is_terminal() {
+        message
+    } else {
+        text::strip_colours(&message)
+    };
+    let _ = out.write_all(message.as_bytes());
+}
 
 /// Get the transcript of a YouTube video.
 ///
-/// Tries, in order: the video's human-written captions, YouTube's
+/// Tries, in order: the video's own captions, YouTube's
 /// automatic transcript (if it's punctuated), then transcribing the audio
-/// on this Mac with NVIDIA Parakeet. The transcript is copied to your
+/// on this computer with NVIDIA Parakeet. The transcript is copied to your
 /// clipboard (over SSH too, through your terminal app) and shown in a
-/// scrollable viewer. Only the speech model is kept on disk, plus a note of
-/// when to try captions again if YouTube says they were asked for too often.
+/// scrollable viewer. Finished transcripts are kept in a history on this
+/// computer once you say yes to that, which is asked the first time
+/// `transclip` is run on its own. Nothing else is kept on disk but the
+/// speech model, the last error message, and a note of when to try captions
+/// again if YouTube says they were asked for too often.
 #[derive(Parser, Debug)]
 #[command(name = "transclip", version, about, long_about)]
 struct Args {
@@ -46,7 +157,7 @@ struct Args {
     lang: Option<String>,
 
     /// Skip YouTube's captions and transcript and always transcribe on
-    /// this Mac (most accurate for names, numbers and commands)
+    /// this computer (English only)
     #[arg(short, long)]
     transcribe: bool,
 
@@ -80,14 +191,33 @@ struct Args {
     /// problem (no links, video IDs or your folder names)
     #[arg(long)]
     report: bool,
+
+    /// For installers: download the speech model into this folder and exit.
+    /// Running it again after a failure fetches only what's missing.
+    #[arg(long, value_name = "FOLDER", hide = true)]
+    fetch_model_into: Option<PathBuf>,
+
+    /// For the Windows installer: download yt-dlp, ffmpeg and Deno into this
+    /// folder and exit. Running it again fetches only what's missing.
+    #[arg(long, value_name = "FOLDER", hide = true)]
+    fetch_tools_into: Option<PathBuf>,
+
+    /// For the Windows installer's Skip download button, with either of
+    /// those: stop when the Windows event with this name is set, deleting
+    /// what's half-downloaded.
+    #[cfg(windows)]
+    #[arg(long, value_name = "EVENT", hide = true)]
+    stop_on: Option<String>,
 }
 
+#[derive(Clone)]
 pub enum Source {
     Captions(String),
     AutoCaptions(String),
     Parakeet,
 }
 
+#[derive(Clone)]
 pub struct Transcript {
     pub title: String,
     pub channel: Option<String>,
@@ -137,8 +267,10 @@ impl Transcript {
 }
 
 /// A plain answer rather than something going wrong: the link is a
-/// playlist, the video's in another language, and so on. These aren't
-/// followed by the line about reporting a bug.
+/// playlist, the video's private, and so on. These aren't followed by the
+/// line about reporting a bug, however Transclip is run: the one exception to
+/// what --print and piped output write staying as it was (README, "In
+/// scripts").
 #[derive(Debug)]
 pub(crate) struct Plain(String);
 
@@ -150,37 +282,79 @@ impl std::fmt::Display for Plain {
 
 impl std::error::Error for Plain {}
 
+/// What follows something going wrong.
+pub(crate) fn report_it() -> String {
+    format!(
+        "If this looks like a bug, run transclip --report and paste it at {}",
+        report::NEW_ISSUE
+    )
+}
+
 /// Stop with a plain answer (see `Plain`).
 pub(crate) fn plain(msg: impl Into<String>) -> anyhow::Error {
     Plain(msg.into()).into()
 }
 
 fn main() {
-    if let Err(e) = run() {
+    // Windows 10's console prints colour codes as text unless they're
+    // switched on. Windows Terminal has them on already.
+    #[cfg(windows)]
+    let _ = ratatui::crossterm::ansi_support::supports_ansi();
+    // --help, --version and a mistyped option end the program here, so this
+    // comes before anything that has to be tidied up.
+    let args = Args::parse();
+    #[cfg(windows)]
+    {
+        cleanup::own_temp_folder();
+        windows::find_helper_programs();
+        windows::name_own_window();
+    }
+    let result = run(args);
+    cleanup::wait_if_stopping();
+    cleanup::finish();
+    if let Err(e) = result {
         let msg = format!("{e:#}");
-        eprintln!("{RED}✗{RESET} {msg}");
+        eprintln!("{RED}{CROSS}{RESET} {msg}");
         report::record_error(&msg);
         if e.downcast_ref::<Plain>().is_none() {
-            eprintln!(
-                "{MUTED}  If this looks like a bug, run transclip --report and paste it at {}{RESET}",
-                report::NEW_ISSUE
-            );
+            eprintln!("{MUTED}  {}{RESET}", report_it());
         }
+        #[cfg(windows)]
+        windows::pause_before_closing();
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
-    let args = Args::parse();
+fn run(args: Args) -> Result<()> {
     cleanup::install();
+    #[cfg(windows)]
+    if let Some(event) = &args.stop_on {
+        cleanup::stop_on(event);
+    }
+
+    if let Some(folder) = &args.fetch_model_into {
+        #[cfg(windows)]
+        windows::NO_PAUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+        return transcribe::fetch_model_into(folder);
+    }
+    if let Some(folder) = &args.fetch_tools_into {
+        #[cfg(windows)]
+        windows::NO_PAUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+        return tools::fetch_into(folder);
+    }
 
     if args.delete_model {
         let freed = transcribe::delete_model()?;
+        if transcribe::model_installed() {
+            eprintln!(
+                "{MUTED}•{RESET} The speech model that came with Transclip stays until Transclip itself is uninstalled"
+            );
+        }
         if freed == 0 {
-            eprintln!("{MUTED}•{RESET} There was no speech model to delete");
+            eprintln!("{MUTED}•{RESET} There was no downloaded speech model to delete");
         } else {
             eprintln!(
-                "{GREEN}✓{RESET} Deleted the speech model ({} MB freed)",
+                "{GREEN}{TICK}{RESET} Deleted the speech model ({} MB freed)",
                 text::thousands((freed / 1_000_000) as usize)
             );
         }
@@ -193,7 +367,7 @@ fn run() -> Result<()> {
         if !args.no_copy {
             match clipboard::copy(&text) {
                 Ok(()) => eprintln!(
-                    "{GREEN}✓{RESET} Copied. Paste it into a new issue at {}",
+                    "{GREEN}{TICK}{RESET} Copied. Paste it into a new issue at {}",
                     report::NEW_ISSUE
                 ),
                 Err(e) => eprintln!(
@@ -222,109 +396,646 @@ fn run() -> Result<()> {
         None => None,
     };
 
-    let link = match url_arg {
-        Some(u) => u,
-        None => ask_for_link()?,
-    };
-    // Sort out playlists now: YouTube takes several seconds to describe one.
-    let link = match ytdlp::read_link(&link) {
-        ytdlp::Link::Playlist => {
-            return Err(plain(
-                "That link is a playlist. Give me a link to a single video.",
-            ));
-        }
-        ytdlp::Link::Mix(video) => {
-            eprintln!(
-                "{MUTED}•{RESET} That's a YouTube Mix, so transcribing the video it starts from"
-            );
-            format!("https://www.youtube.com/watch?v={video}")
-        }
-        ytdlp::Link::Other => link,
-    };
-
     let interactive =
         !args.print && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
-    let (got, saved_in_viewer) = if interactive {
-        // The whole run happens on the live screen, which then shows the
-        // transcript.
-        let live = Mutex::new(show::Live::default());
-        let show = Show::Live(&live);
-        let done = viewer::run_live(
-            &live,
-            || fetch(&args, &link, save_dir.as_deref(), &show),
-            |got| {
-                got.copied = copy_transcript(&args, &got.t, &show);
-                (
-                    &got.t,
-                    got.copied.as_ref().map(|r| r.is_ok()),
-                    viewer::Options {
-                        text_only: args.text_only,
-                        timestamps: args.timestamps,
-                        trail: got.trail,
-                        transcribed_in: got.transcribed_in,
-                        save_dir: save_dir.clone(),
-                        saved: got
-                            .saved
-                            .as_ref()
-                            .map(|r| r.as_ref().cloned().map_err(|e| format!("{e:#}"))),
-                    },
-                )
-            },
-        );
-        // The warnings and notes the screen had no room for.
-        let notes = std::mem::take(&mut live.lock().unwrap_or_else(PoisonError::into_inner).notes);
-        let (got, saved_here) = match done {
-            Ok(done) => done,
-            Err(e) => {
-                for note in &notes {
-                    eprintln!("{note}");
+    let link = match url_arg {
+        Some(u) => u,
+        None if interactive => return from_home(&args, save_dir.as_deref()),
+        None => ask_for_link()?,
+    };
+    if let Some(answer) = links::plain_answer(&link) {
+        return Err(plain(answer));
+    }
+    let (link, note) = playlists_sorted(link)?;
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+
+    if interactive {
+        return one_link(&args, &link, save_dir.as_deref());
+    }
+    let show = Show::lines();
+    let job = Job {
+        link: &link,
+        only: None,
+    };
+    let mut got = fetch(&args, job, save_dir.as_deref(), &show)?;
+    got.copied = copy_transcript(&args, &got.t, &show);
+    let text = got.t.clipboard_text(args.text_only, args.timestamps);
+    // Through the gate that stopping shuts (see `cleanup::deliver`), as are
+    // the copy above and the save in `fetch`: nothing is printed or kept once
+    // the run is being stopped.
+    let written = cleanup::deliver(|| writeln!(std::io::stdout().lock(), "{text}"));
+    // What's written here stays as it always was, so trouble with the history
+    // goes unsaid.
+    // The save, and its retry at the end, each through the gate: no new try
+    // to keep it starts once the run is being stopped.
+    let keep = Keep::open_if_there();
+    cleanup::deliver(|| keep.save(&got.t, &got.video));
+    cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
+    // Piping into something like `head` closes the pipe early; that's fine.
+    if let Err(e) = written
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
+    let (lines, problem) = copied_and_saved(got, None);
+    eprint!("{lines}");
+    problem.map_or(Ok(()), Err)
+}
+
+/// Sort out playlists and Mixes before YouTube is asked: it takes several
+/// seconds to describe one. Returns the link to a video, and what to say if
+/// that isn't the link given.
+fn playlists_sorted(link: String) -> Result<(String, Option<String>)> {
+    match ytdlp::read_link(&link) {
+        ytdlp::Link::Playlist => Err(plain(
+            "That link is a playlist. Give me a link to a single video.",
+        )),
+        ytdlp::Link::Mix(video) => Ok((
+            format!("https://www.youtube.com/watch?v={video}"),
+            Some(format!(
+                "{MUTED}•{RESET} That's a YouTube Mix, so transcribing the video it starts from"
+            )),
+        )),
+        ytdlp::Link::Other => Ok((link, None)),
+    }
+}
+
+/// `transclip <link>`: straight to that video, on the full screen, unless it's
+/// in the history already.
+fn one_link(args: &Args, link: &str, save_dir: Option<&Path>) -> Result<()> {
+    let mut terminal = open_screen()?;
+    let keep = Keep::open_if_there();
+    let ended = match already_have(&mut terminal, args, &keep, link, None, false) {
+        Next::Work(only) => {
+            let live = Mutex::new(show::Live::default());
+            let job = Job { link, only };
+            let start = Start::default();
+            let ended = one_video(&mut terminal, args, job, save_dir, &live, start, &keep);
+            cleanup::close_screen();
+            match ended? {
+                Ended::Left { got, saved, .. } => {
+                    eprint!("{}", summary(&got, &notes(&live)));
+                    let (lines, problem) = copied_and_saved(*got, saved);
+                    eprint!("{lines}");
+                    problem.map_or(Ok(()), Err)
                 }
-                return Err(e);
+                Ended::Failed(e) => {
+                    for note in notes(&live) {
+                        eprintln!("{note}");
+                    }
+                    Err(e)
+                }
+                // With no home screen to go back to, stopping ends the program.
+                Ended::Stopped => Ok(()),
+            }
+        }
+        Next::Open(open) => {
+            let opened = open_saved(&mut terminal, args, &keep, open, save_dir);
+            cleanup::close_screen();
+            opened.and_then(|opened| {
+                eprint!("{}", opened.lines);
+                opened.problem.map_or(Ok(()), Err)
+            })
+        }
+        Next::Back | Next::Quit => {
+            cleanup::close_screen();
+            Ok(())
+        }
+    };
+    cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
+    eprint!("{}", keep.trouble());
+    ended
+}
+
+/// What to do about a link.
+enum Next {
+    /// Get its words: from one place and no other, if it says.
+    Work(Option<Place>),
+    /// Open a saved one.
+    Open(Open),
+    Back,
+    Quit,
+}
+
+/// Ask what to do, if this video is in the history already. `pressed` is a key
+/// that was meant for whatever comes next.
+fn already_have(
+    terminal: &mut DefaultTerminal,
+    args: &Args,
+    keep: &Keep,
+    link: &str,
+    pressed: Option<Event>,
+    has_home: bool,
+) -> Next {
+    // Which way to do it has been said.
+    if args.transcribe {
+        return Next::Work(None);
+    }
+    let now = |today| Now::here(!args.no_copy, today);
+    let Some((mut question, choices)) = keep.already_have(link, now, has_home) else {
+        return Next::Work(None);
+    };
+    match question.ask(terminal, pressed) {
+        Ok(Answer::Picked(n)) => match choices[n] {
+            Choice::Open(id) => Next::Open(open_from_link(id, false, has_home)),
+            Choice::OpenInstead(id) => Next::Open(open_from_link(id, true, has_home)),
+            Choice::Again(place) => Next::Work(Some(place)),
+        },
+        Ok(Answer::Back) => Next::Back,
+        Ok(Answer::Quit) => Next::Quit,
+        Err(e) => terminal_gone(e),
+    }
+}
+
+/// `transclip` on its own: the home screen, then each video started from it,
+/// all on one full screen, until it's left.
+fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
+    let mut terminal = open_screen()?;
+    let mut keep = Keep::open();
+    let mut home = home::Home::new();
+    // What stays in the terminal once the full screen closes.
+    let mut after = String::new();
+    let mut problem = None;
+    if keep.should_ask() {
+        match question::first_run().ask(&mut terminal, None) {
+            Ok(Answer::Picked(0)) => keep.turn(true),
+            Ok(Answer::Picked(_)) => {
+                keep.turn(false);
+                // Any kept before it was asked are deleted only if that's
+                // chosen. Otherwise they stay, to open, search and delete.
+                if let Some((n @ 1.., Some(last))) = keep.kept_so_far() {
+                    match question::kept_before(n).ask(&mut terminal, None) {
+                        Ok(Answer::Picked(1)) => keep.delete_up_to(&last),
+                        Ok(Answer::Picked(_)) => {}
+                        Ok(Answer::Back | Answer::Quit) => {
+                            cleanup::close_screen();
+                            cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
+                            eprint!("{}", keep.trouble());
+                            return Ok(());
+                        }
+                        Err(e) => terminal_gone(e),
+                    }
+                }
+            }
+            Ok(Answer::Back | Answer::Quit) => {
+                cleanup::close_screen();
+                return Ok(());
+            }
+            Err(e) => terminal_gone(e),
+        }
+    }
+    // The last transcript that couldn't be saved is what it ends with; those
+    // before it are said in their place.
+    let left = |lines: String, e, after: &mut String, problem: &mut Option<anyhow::Error>| {
+        after.push_str(&lines);
+        if let Some(e) = e
+            && let Some(before) = problem.replace(e)
+        {
+            after.push_str(&failure_line(&before));
+        }
+    };
+    let ended = loop {
+        home.show_recent(keep.recent());
+        let pasted = match home.ask(&mut terminal) {
+            Ok(home::Asked::Link(pasted)) => pasted,
+            Ok(home::Asked::Open(id)) => {
+                let open = Open {
+                    id,
+                    search: None,
+                    choose: false,
+                    to_file: false,
+                    has_home: true,
+                };
+                match open_saved(&mut terminal, args, &keep, open, save_dir) {
+                    Ok(opened) => {
+                        left(opened.lines, opened.problem, &mut after, &mut problem);
+                        if opened.left == viewer::Left::Quit {
+                            break Ok(());
+                        }
+                    }
+                    Err(e) => home.went_wrong(&e),
+                }
+                continue;
+            }
+            Ok(home::Asked::History) => {
+                match browse(&mut terminal, args, &keep, save_dir, &mut after) {
+                    Ok(viewer::Left::Quit) => break Ok(()),
+                    Ok(_) => {}
+                    Err(e) => home.went_wrong(&e),
+                }
+                continue;
+            }
+            Ok(home::Asked::Quit) => break Ok(()),
+            Err(e) => terminal_gone(e),
+        };
+        let link = match links::read(&pasted) {
+            Ok(link) => link,
+            Err(answer) => {
+                home.answer(answer);
+                continue;
             }
         };
-        summary(&got, &notes);
-        (got, saved_here)
-    } else {
-        let show = Show::lines();
-        let mut got = fetch(&args, &link, save_dir.as_deref(), &show)?;
-        got.copied = copy_transcript(&args, &got.t, &show);
-        let mut out = std::io::stdout().lock();
-        // Piping into something like `head` closes the pipe early; that's fine.
-        if let Err(e) = writeln!(
-            out,
-            "{}",
-            got.t.clipboard_text(args.text_only, args.timestamps)
-        ) && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(e.into());
+        let (link, note) = match playlists_sorted(link) {
+            Ok(sorted) => sorted,
+            Err(e) => {
+                home.answer(&e.to_string());
+                continue;
+            }
+        };
+        let mut pressed = home.leave();
+        let only = match already_have(&mut terminal, args, &keep, &link, pressed.clone(), true) {
+            Next::Work(None) => None,
+            Next::Work(only) => {
+                pressed = None;
+                only
+            }
+            Next::Open(open) => {
+                match open_saved(&mut terminal, args, &keep, open, save_dir) {
+                    Ok(opened) => {
+                        left(opened.lines, opened.problem, &mut after, &mut problem);
+                        if opened.left == viewer::Left::Quit {
+                            break Ok(());
+                        }
+                        home.clear();
+                    }
+                    Err(e) => home.went_wrong(&e),
+                }
+                continue;
+            }
+            Next::Back => continue,
+            Next::Quit => break Ok(()),
+        };
+        let live = Mutex::new(show::Live {
+            notes: note.into_iter().collect(),
+            ..show::Live::default()
+        });
+        // If it ends here, with q while this one's worked on. Transcripts not
+        // saved yet are tried again only at the very end (see `Keep::finish`).
+        keep.write_answer();
+        let problem_line = problem.as_ref().map_or(String::new(), failure_line);
+        let so_far = format!("{after}{}{problem_line}", keep.trouble());
+        let start = Start {
+            home: true,
+            earlier: &so_far,
+            pressed,
+        };
+        let job = Job { link: &link, only };
+        match one_video(&mut terminal, args, job, save_dir, &live, start, &keep) {
+            Ok(Ended::Left {
+                got,
+                saved,
+                left: how,
+            }) => {
+                after.push_str(&summary(&got, &notes(&live)));
+                let (lines, e) = copied_and_saved(*got, saved);
+                left(lines, e, &mut after, &mut problem);
+                if how == viewer::Left::Quit {
+                    break Ok(());
+                }
+                home.clear();
+            }
+            Ok(Ended::Failed(e)) => {
+                let msg = format!("{e:#}");
+                report::record_error(&msg);
+                // Its warnings (when captions will be asked for again, say)
+                // were never on the screen, so they stay in the terminal.
+                let notes = notes(&live);
+                if !notes.is_empty() {
+                    after.push_str(&(notes.join("\n") + "\n"));
+                    after.push_str(&failure_line(&e));
+                }
+                home.went_wrong(&e);
+            }
+            Ok(Ended::Stopped) => home.note("Stopped. Nothing was kept from that video."),
+            Err(e) => break Err(e),
         }
-        (got, None)
     };
+    cleanup::close_screen();
+    eprint!("{after}");
+    // This may wait a moment, for another program to have done with the file.
+    // Not once the run is being stopped (see `cleanup::deliver`).
+    cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
+    eprint!("{}", keep.trouble());
+    ended?;
+    problem.map_or(Ok(()), Err)
+}
 
-    match &got.copied {
-        Some(Ok(())) => eprintln!(
-            "{GREEN}✓{RESET} Copied to clipboard: {} words",
-            text::thousands(got.t.words())
+/// The History screen, and each transcript opened from it, until it's left.
+fn browse(
+    terminal: &mut DefaultTerminal,
+    args: &Args,
+    keep: &Keep,
+    save_dir: Option<&Path>,
+    after: &mut String,
+) -> Result<viewer::Left> {
+    let Some(history) = keep.kept() else {
+        return Ok(viewer::Left::Back);
+    };
+    let mut browse = Browse::new(history).map_err(cannot_open)?;
+    loop {
+        let (id, search) = match browse.ask(terminal, history) {
+            Ok(browse::Asked::Open(id, search)) => (id, search),
+            Ok(browse::Asked::Back) => return Ok(viewer::Left::Back),
+            Ok(browse::Asked::Quit) => return Ok(viewer::Left::Quit),
+            Err(e) => terminal_gone(e),
+        };
+        let open = Open {
+            id,
+            search,
+            choose: false,
+            to_file: false,
+            has_home: true,
+        };
+        let opened = open_saved(terminal, args, keep, open, save_dir);
+        // What stays in the terminal does, whatever happens to the list.
+        if let Ok(opened) = &opened {
+            after.push_str(&opened.lines);
+            if opened.left == viewer::Left::Quit {
+                return Ok(viewer::Left::Quit);
+            }
+        }
+        browse.refresh(history).map_err(cannot_open)?;
+        match opened {
+            // Said on the home screen, if there's nothing left to say it here.
+            Err(e) if browse.is_empty() => return Err(e),
+            Err(e) => browse.say(format!("{e:#}")),
+            Ok(_) if browse.is_empty() => return Ok(viewer::Left::Back),
+            Ok(_) => {}
+        }
+    }
+}
+
+fn cannot_open(e: history::Trouble) -> anyhow::Error {
+    anyhow::anyhow!("Couldn't open your history: {e}")
+}
+
+/// A saved transcript that was opened, and how that went.
+struct Opened {
+    left: viewer::Left,
+    /// What stays in the terminal.
+    lines: String,
+    /// It was to be saved as a file as well, and couldn't be.
+    problem: Option<anyhow::Error>,
+}
+
+/// Which saved transcript to open, and how.
+struct Open {
+    id: i64,
+    /// What was searched for, if it was found that way.
+    search: Option<Search>,
+    /// Make it the one to use for its video.
+    choose: bool,
+    /// Save it as a file too, if that was asked for with `--save`.
+    to_file: bool,
+    has_home: bool,
+}
+
+/// The saved one, in place of doing a link again.
+fn open_from_link(id: i64, choose: bool, has_home: bool) -> Open {
+    Open {
+        id,
+        search: None,
+        choose,
+        to_file: true,
+        has_home,
+    }
+}
+
+/// Show a saved transcript, at the first place with what was searched for if
+/// it was found that way, and copy it as one that's just been made is.
+fn open_saved(
+    terminal: &mut DefaultTerminal,
+    args: &Args,
+    keep: &Keep,
+    open: Open,
+    save_dir: Option<&Path>,
+) -> Result<Opened> {
+    let Open { id, has_home, .. } = open;
+    let history = keep
+        .kept()
+        .ok_or_else(|| plain("Your history can't be opened just now."))?;
+    let saved = history
+        .saved(id)
+        .map_err(|e| anyhow::anyhow!("Couldn't open that transcript: {e}"))?
+        .ok_or_else(|| plain("That transcript isn't in your history any more."))?;
+    let matches = open.search.and_then(|search| {
+        let (hits, _) = keep.read(history.hits(&search, id))?;
+        Some(viewer::Matches {
+            said: search.said(),
+            at: hits.at,
+        })
+    });
+    let t = saved.t;
+    let copied = (!args.no_copy)
+        .then(|| clipboard::copy(&t.clipboard_text(args.text_only, args.timestamps)));
+    let file = save_dir.filter(|_| open.to_file).map(|dir| {
+        let text = t.clipboard_text(false, args.timestamps);
+        save::write(dir, &t.title, &text)
+    });
+    let used = |place: Place| {
+        if place == saved.place {
+            Outcome::Used
+        } else {
+            Outcome::NotNeeded
+        }
+    };
+    let options = viewer::Options {
+        text_only: args.text_only,
+        timestamps: args.timestamps,
+        trail: viewer::Trail {
+            captions: used(Place::Captions),
+            auto: used(Place::Auto),
+            mac: used(Place::Here),
+        },
+        transcribed_in: None,
+        save_dir: save_dir.map(Path::to_path_buf),
+        saved: shown_file(&file),
+        unknown_language: unknown_language(&t, saved.video_language.as_deref()),
+    };
+    if open.choose {
+        keep.changed(history.choose(&saved.mark));
+    }
+    let mut delete = || history.delete(&saved.mark).map_err(|e| e.to_string());
+    let from_history = viewer::FromHistory {
+        when: saved.when.written(),
+        model: saved.model,
+        matches,
+        delete: &mut delete,
+    };
+    let copied_ok = copied.as_ref().map(|r| r.is_ok());
+    let shown = viewer::finished(
+        terminal,
+        &t,
+        copied_ok,
+        options,
+        Some(from_history),
+        has_home,
+    );
+    let (left, saved_in_viewer) = match shown {
+        Ok(shown) => shown,
+        Err(e) => terminal_gone(e),
+    };
+    let lines = match copied {
+        Some(Ok(())) => format!(
+            "{GREEN}{TICK}{RESET} Copied from your history: {}\n",
+            t.title
         ),
-        Some(Err(e)) => eprintln!("{AMBER}!{RESET} Couldn't copy to the clipboard: {e:#}"),
+        Some(Err(e)) => format!("{AMBER}!{RESET} Couldn't copy to the clipboard: {e:#}\n"),
+        None => String::new(),
+    };
+    let (files, problem) = saved_lines(file, saved_in_viewer);
+    Ok(Opened {
+        left,
+        lines: lines + &files,
+        problem,
+    })
+}
+
+/// How saving a file went, for the finished screen.
+fn shown_file(file: &Option<Result<PathBuf>>) -> Option<Result<PathBuf, String>> {
+    let file = file.as_ref()?;
+    Some(file.as_ref().cloned().map_err(|e| format!("{e:#}")))
+}
+
+fn failure_line(e: &anyhow::Error) -> String {
+    format!("{RED}{CROSS}{RESET} {e:#}\n")
+}
+
+fn open_screen() -> Result<ManuallyDrop<DefaultTerminal>> {
+    cleanup::open_screen().context("couldn't open the screen")
+}
+
+/// The terminal has gone: a connection dropped, and the signal that says so
+/// may not be here yet. Stop, as that does.
+fn terminal_gone(e: anyhow::Error) -> ! {
+    cleanup::close_screen();
+    eprintln!("{CROSS} {e:#}");
+    cleanup::stop()
+}
+
+/// How one video on the full screen ended.
+enum Ended {
+    /// It was transcribed, and the finished screen left, having saved the
+    /// transcript with `s` here if it did.
+    Left {
+        got: Box<Got>,
+        saved: Option<PathBuf>,
+        left: viewer::Left,
+    },
+    Failed(anyhow::Error),
+    /// Stopped to go back to the home screen.
+    Stopped,
+}
+
+/// A video to get the words of.
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    link: &'a str,
+    /// The one place to get them from, if it isn't to be the first that has
+    /// them.
+    only: Option<Place>,
+}
+
+/// One video on the full screen: the live screen while the work goes on,
+/// then the transcript on the same screen, while it's put in the history.
+fn one_video(
+    terminal: &mut DefaultTerminal,
+    args: &Args,
+    job: Job,
+    save_dir: Option<&Path>,
+    live: &Mutex<show::Live>,
+    start: Start,
+    keep: &Keep,
+) -> Result<Ended> {
+    let show = Show::Live(live);
+    let has_home = start.home;
+    let mut got = match viewer::work(terminal, live, start, || fetch(args, job, save_dir, &show))? {
+        viewer::Worked::Done(got) => got,
+        viewer::Worked::Failed(e) => return Ok(Ended::Failed(e)),
+        viewer::Worked::Stopped => return Ok(Ended::Stopped),
+    };
+    // Here, not on the thread that did the work, so that it can't land in
+    // the middle of the screen being drawn.
+    got.copied = copy_transcript(args, &got.t, &show);
+    let options = viewer::Options {
+        text_only: args.text_only,
+        timestamps: args.timestamps,
+        trail: got.trail,
+        transcribed_in: got.transcribed_in,
+        save_dir: save_dir.map(Path::to_path_buf),
+        saved: shown_file(&got.saved),
+        unknown_language: unknown_language(&got.t, got.video.language.as_deref()),
+    };
+    let copied = got.copied.as_ref().map(|r| r.is_ok());
+    let shown = std::thread::scope(|s| {
+        let save = || cleanup::deliver(|| keep.save(&got.t, &got.video));
+        // It doesn't hold up the transcript being shown, and what's shown
+        // doesn't hold it up.
+        if std::thread::Builder::new().spawn_scoped(s, save).is_err() {
+            save();
+        }
+        viewer::finished(terminal, &got.t, copied, options, None, has_home)
+    });
+    match shown {
+        Ok((left, saved)) => Ok(Ended::Left {
+            got: Box::new(got),
+            saved,
+            left,
+        }),
+        Err(e) => terminal_gone(e),
+    }
+}
+
+/// The warnings and notes the live screen had no room for.
+fn notes(live: &Mutex<show::Live>) -> Vec<String> {
+    std::mem::take(&mut live.lock().unwrap_or_else(PoisonError::into_inner).notes)
+}
+
+/// The lines about copying and saving, for the terminal, and the problem to
+/// end with if the transcript couldn't be saved.
+fn copied_and_saved(got: Got, saved_in_viewer: Option<PathBuf>) -> (String, Option<anyhow::Error>) {
+    let mut lines = String::new();
+    match &got.copied {
+        Some(Ok(())) => lines.push_str(&format!(
+            "{GREEN}{TICK}{RESET} Copied to clipboard: {} words\n",
+            text::thousands(got.t.words())
+        )),
+        Some(Err(e)) => lines.push_str(&format!(
+            "{AMBER}!{RESET} Couldn't copy to the clipboard: {e:#}\n"
+        )),
         None => {}
     }
-    if let Some(path) = &saved_in_viewer {
-        eprintln!("{GREEN}✓{RESET} Saved to {}", save::display(path));
-    }
-    match got.saved {
-        Some(Ok(path)) => eprintln!("{GREEN}✓{RESET} Saved to {}", save::display(&path)),
+    let (files, problem) = saved_lines(got.saved, saved_in_viewer);
+    (lines + &files, problem)
+}
+
+/// The same, about saving alone: by `--save`, and with `s`.
+fn saved_lines(
+    file: Option<Result<PathBuf>>,
+    saved_in_viewer: Option<PathBuf>,
+) -> (String, Option<anyhow::Error>) {
+    let mut lines = saved_in_viewer.as_deref().map_or(String::new(), saved_line);
+    match file {
+        Some(Ok(path)) => lines.push_str(&saved_line(&path)),
         // Saving with s after the automatic save failed puts that right.
-        Some(Err(e)) if saved_in_viewer.is_none() => return Err(e),
+        Some(Err(e)) if saved_in_viewer.is_none() => return (lines, Some(e)),
         Some(Err(_)) | None => {}
     }
-    Ok(())
+    (lines, None)
+}
+
+fn saved_line(path: &Path) -> String {
+    format!("{GREEN}{TICK}{RESET} Saved to {}\n", save::display(path))
 }
 
 /// A finished run: the transcript, where it came from, and how copying and
 /// saving went.
 struct Got {
     t: Transcript,
+    /// What goes in the history with it.
+    video: Video,
     trail: viewer::Trail,
     /// How many seconds transcribing on this Mac took, when it did.
     transcribed_in: Option<f64>,
@@ -335,10 +1046,12 @@ struct Got {
 /// Look the video up, get its words from the first place that has them,
 /// then save the transcript (copying comes after). `show` says what's happening, as
 /// lines or on the live screen.
-fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Result<Got> {
+fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<Got> {
+    let Job { link, only } = job;
     show.busy("Looking up video");
     let info = ytdlp::probe(link);
     show.clear();
+    show.carry_on()?;
     let (info, lookup) = info?;
     if info.kind.as_deref() == Some("playlist") {
         return Err(plain(
@@ -373,8 +1086,7 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
 
     // Everything downloaded goes in here and is deleted when we finish, or
     // by the cleanup handler if the run is interrupted.
-    let tmp = tempfile::Builder::new().prefix("transclip-").tempdir()?;
-    cleanup::register(tmp.path());
+    let tmp = cleanup::TempFolder::new()?;
 
     // The downloads below reuse the lookup above rather than each asking
     // YouTube about the video again: quicker, and fewer requests.
@@ -391,12 +1103,18 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
     // left alone for a while and the audio is transcribed here instead. Not
     // for other languages: this Mac's model can't help, so captions are
     // still worth a try.
-    let paused = if args.transcribe || other_lang.is_some() {
+    let here = args.transcribe || only == Some(Place::Here);
+    let paused = if here || other_lang.is_some() {
         None
     } else {
         cooldown::remaining()
     };
-    let skip_captions = args.transcribe || paused.is_some();
+    if let (Some(mins), Some(_)) = (paused, only) {
+        return Err(plain(format!(
+            "YouTube recently said captions were asked for too often. Try again in {mins} min."
+        )));
+    }
+    let skip_captions = here || paused.is_some();
     let mut refused = false;
     // How each place the words can come from went, for the transcript screen.
     let mut trail = viewer::Trail {
@@ -404,29 +1122,30 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
         auto: Outcome::NotNeeded,
         mac: Outcome::NotNeeded,
     };
-    if args.transcribe {
+    if here {
         show.note("Skipping YouTube's captions and transcript, as asked");
     } else if let Some(mins) = paused {
         show.note(&format!(
-            "YouTube recently said captions were asked for too often, so transcribing on this Mac (captions again in {mins} min)"
+            "YouTube recently said captions were asked for too often, so transcribing on {HERE} (captions again in {mins} min)"
         ));
     }
     if skip_captions {
-        let skipped = Outcome::Nothing(if args.transcribe { "skipped" } else { "paused" });
+        let skipped = Outcome::Nothing(if here { "skipped" } else { "paused" });
         tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
         tell(&mut trail, show, Which::Auto, skipped, Said::Quiet);
+    } else if only == Some(Place::Auto) {
+        let skipped = Outcome::Nothing("skipped");
+        tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
     } else {
         match ytdlp::pick_caption_lang(&info, &want) {
             Some(lang) => {
-                show.checking(Which::Captions, &format!("Fetching captions ({lang})"));
-                let mut fetched = false;
-                let got = ytdlp::download_captions(origin, &lang, tmp.path()).and_then(|p| {
-                    fetched = true;
-                    captions::load(&p)
-                });
+                let busy = format!("Fetching captions ({lang})");
+                let (got, fetched) = fetch_twice(show, Which::Captions, &busy, || {
+                    ytdlp::download_captions(origin, &lang, tmp.path())
+                })?;
                 match got {
                     Ok(items) if !items.is_empty() => {
-                        let said = Said::Done(format!("Using human-written captions ({lang})"));
+                        let said = Said::Done(format!("Using the video's own captions ({lang})"));
                         tell(&mut trail, show, Which::Captions, Outcome::Used, said);
                         found = Some((Source::Captions(lang), items));
                     }
@@ -440,6 +1159,9 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
                     Err(e) if ytdlp::too_many_requests(&e) => {
                         refused = true;
                         cooldown::start();
+                        if only.is_some() {
+                            return Err(plain(REFUSED));
+                        }
                         let said = Said::Warn(refused_message(other_lang.is_some()));
                         tell(
                             &mut trail,
@@ -448,6 +1170,9 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
                             Outcome::Nothing("refused"),
                             said,
                         );
+                    }
+                    Err(e) if only.is_some() => {
+                        return Err(e.context("Couldn't use the captions"));
                     }
                     Err(e) => {
                         let said = Said::Warn(format!("Couldn't use the captions ({e:#})"));
@@ -461,11 +1186,15 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
                 show,
                 Which::Captions,
                 Outcome::Nothing("none"),
-                Said::Note("No human-written captions".into()),
+                Said::Note("No usable captions with the video".into()),
             ),
         }
     }
 
+    show.carry_on()?;
+    if found.is_none() && only == Some(Place::Captions) {
+        return Err(plain("This video has no captions of its own."));
+    }
     if found.is_none() && !skip_captions {
         // After a refusal the automatic transcript would be refused too, so
         // only ask for it then if it's the only hope (another language).
@@ -481,25 +1210,42 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
                 other_lang.is_some(),
                 (&mut trail, show),
                 (&mut found, &mut refused),
-            );
+                only.is_some(),
+            )?;
         }
     }
+    if found.is_none() && only == Some(Place::Auto) {
+        return Err(plain(
+            "This video has no automatic transcript from YouTube.",
+        ));
+    }
 
+    show.carry_on()?;
     let mut transcribed_in = None;
     let (source, items) = match found {
         Some(f) => f,
         None => {
             if let Some(lang) = &other_lang {
-                let hint = if args.transcribe {
+                let hint = if only.is_some() {
+                    ""
+                } else if args.transcribe {
                     "Leave off -t to use YouTube's own transcript."
                 } else if refused {
-                    "YouTube is refusing captions for now because they were asked for too often. Try again in about 30 minutes."
+                    REFUSED
                 } else {
                     "YouTube has no usable transcript for it either."
                 };
-                return Err(plain(format!(
-                    "This video is in '{lang}', and the speech model on this Mac only understands English. {hint}"
-                )));
+                let answer = format!(
+                    "This video is in '{lang}', and the speech model on {HERE} only understands English. {hint}"
+                );
+                return Err(plain(answer.trim_end()));
+            }
+            // yt-dlp mostly learns the language from the automatic
+            // transcript, so it often doesn't know when there's none.
+            if info.language.is_none() {
+                show.warn_piped(&format!(
+                    "YouTube doesn't say what language this video is in. The speech model on {HERE} only understands English, so if the video isn't in English the transcript won't make sense"
+                ));
             }
             // Every stage, shown before the first one starts.
             let mut stages = Vec::new();
@@ -547,6 +1293,8 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
         blocks,
     };
 
+    // From here it's too late to stop it and say nothing was kept.
+    show.made()?;
     // A saved file always has the title and link on top.
     let saved =
         save_dir.map(|dir| save::write(dir, &t.title, &t.clipboard_text(false, args.timestamps)));
@@ -555,13 +1303,43 @@ fn fetch(args: &Args, link: &str, save_dir: Option<&Path>, show: &Show) -> Resul
     if !args.no_copy {
         show.start(Stage::Copy, "");
     }
+    let (id, pasted) = known_as(&t.url, link);
+    let video = Video {
+        id,
+        link: text::strip_controls(&pasted),
+        channel_id: info
+            .channel_id
+            .as_ref()
+            .and_then(|id| id.as_str())
+            .map(text::strip_controls),
+        language: info.language.as_deref().map(text::strip_controls),
+        had_nothing: [(Place::Captions, trail.captions), (Place::Auto, trail.auto)]
+            .into_iter()
+            .filter(|(_, how)| matches!(how, Outcome::Nothing("none" | "empty")))
+            .map(|(place, _)| place)
+            .collect(),
+    };
     Ok(Got {
         t,
+        video,
         trail,
         transcribed_in,
         copied: None,
         saved,
     })
+}
+
+/// What the history calls a video, and the link to keep with it: YouTube's id
+/// for one of its own, and for one from anywhere else its address, as another
+/// site's id could be the same as any other's. `url` is what yt-dlp says its
+/// address is.
+fn known_as(url: &str, pasted: &str) -> (String, String) {
+    match (links::video_id(url), links::video_id(pasted)) {
+        (Some(id), Some(same)) if id == same => (id.into(), pasted.into()),
+        (Some(id), _) => (id.into(), url.into()),
+        (None, Some(id)) => (id.into(), pasted.into()),
+        (None, None) => (url.into(), url.into()),
+    }
 }
 
 /// Copy the transcript, unless that's turned off. Not on the worker: on the
@@ -575,7 +1353,10 @@ fn copy_transcript(args: &Args, t: &Transcript, show: &Show) -> Option<Result<()
 }
 
 /// Try YouTube's automatic transcript. Sets `found` when it's used, and
-/// `refused` when YouTube says it was asked for too often.
+/// `refused` when YouTube says it was asked for too often. With `only`, it's
+/// what was chosen and nothing else is to be tried: it's taken as it comes, and
+/// not getting it is what went wrong.
+#[allow(clippy::too_many_arguments)]
 fn auto_transcript(
     info: &ytdlp::VideoInfo,
     want: &str,
@@ -584,18 +1365,23 @@ fn auto_transcript(
     other_lang: bool,
     (trail, show): (&mut viewer::Trail, &Show),
     (found, refused): (&mut Option<(Source, Vec<Timed>)>, &mut bool),
-) {
+    only: bool,
+) -> Result<()> {
     let Some(lang) = ytdlp::pick_auto_caption_lang(info, want) else {
-        let said = Said::Note("No automatic transcript either, transcribing on this Mac".into());
+        let said = if only {
+            Said::Quiet
+        } else {
+            Said::Note(format!(
+                "No automatic transcript either, transcribing on {HERE}"
+            ))
+        };
         tell(trail, show, Which::Auto, Outcome::Nothing("none"), said);
-        return;
+        return Ok(());
     };
-    show.checking(Which::Auto, "Fetching YouTube's automatic transcript");
-    let mut fetched = false;
-    let got = ytdlp::download_auto_captions(origin, &lang, dir).and_then(|p| {
-        fetched = true;
-        captions::load(&p)
-    });
+    let busy = "Fetching YouTube's automatic transcript";
+    let (got, fetched) = fetch_twice(show, Which::Auto, busy, || {
+        ytdlp::download_auto_captions(origin, &lang, dir)
+    })?;
     let (outcome, said) = match got {
         Ok(items) if captions::is_punctuated(&items) => {
             *found = Some((Source::AutoCaptions(lang), items));
@@ -604,46 +1390,94 @@ fn auto_transcript(
                 Said::Done("Using YouTube's automatic transcript".into()),
             )
         }
+        Ok(items) if !items.is_empty() && only => {
+            *found = Some((Source::AutoCaptions(lang), items));
+            (Outcome::Used, Said::Quiet)
+        }
         // Unpunctuated, but still better than the English-only model
         // guessing at another language.
         Ok(items) if !items.is_empty() && other_lang => {
             *found = Some((Source::AutoCaptions(lang), items));
             (
                 Outcome::Used,
-                Said::Done(
-                    "Using YouTube's automatic transcript (no punctuation, but this Mac's model only does English)".into(),
-                ),
+                Said::Done(format!(
+                    "Using YouTube's automatic transcript (no punctuation, but {HERE}'s model only does English)"
+                )),
             )
         }
         Ok(items) if !items.is_empty() => (
             Outcome::Nothing("no punctuation"),
-            Said::Warn(
-                "YouTube's automatic transcript has no punctuation, transcribing on this Mac instead"
-                    .into(),
-            ),
+            Said::Warn(format!(
+                "YouTube's automatic transcript has no punctuation, transcribing on {HERE} instead"
+            )),
         ),
+        Ok(_) if only => (Outcome::Nothing("empty"), Said::Quiet),
         Ok(_) => (
             Outcome::Nothing("empty"),
-            Said::Warn(
-                "YouTube's automatic transcript was empty, transcribing on this Mac instead".into(),
-            ),
+            Said::Warn(format!(
+                "YouTube's automatic transcript was empty, transcribing on {HERE} instead"
+            )),
         ),
         Err(e) if ytdlp::too_many_requests(&e) => {
             *refused = true;
             cooldown::start();
+            if only {
+                return Err(plain(REFUSED));
+            }
             (
                 Outcome::Nothing("refused"),
                 Said::Warn(refused_message(other_lang)),
             )
         }
+        Err(e) if only => {
+            return Err(e.context("Couldn't use YouTube's automatic transcript"));
+        }
         Err(e) => (
             Outcome::Nothing(failed(fetched)),
             Said::Warn(format!(
-                "Couldn't use YouTube's automatic transcript ({e:#}), transcribing on this Mac instead"
+                "Couldn't use YouTube's automatic transcript ({e:#}), transcribing on {HERE} instead"
             )),
         ),
     };
     tell(trail, show, Which::Auto, outcome, said);
+    Ok(())
+}
+
+/// How long to wait before asking YouTube for the same thing again.
+const AGAIN_AFTER: Duration = Duration::from_secs(3);
+
+/// Fetch the video's captions or YouTube's automatic transcript with `fetch`,
+/// and read them; also says whether they arrived. A fetch that fails is tried
+/// once more a moment later, as a timeout or a refusal often doesn't happen
+/// twice. Not after YouTube said they were asked for too often (HTTP 429),
+/// as asking again would only keep the limit going, nor when yt-dlp worked
+/// but saved nothing we can read, as it would only say so again. An error
+/// only if the work is stopped meanwhile.
+fn fetch_twice(
+    show: &Show,
+    which: Which,
+    busy: &str,
+    mut fetch: impl FnMut() -> Result<PathBuf>,
+) -> Result<(Result<Vec<Timed>>, bool)> {
+    show.checking(which, busy);
+    let mut got = fetch();
+    if got
+        .as_ref()
+        .is_err_and(|e| !ytdlp::too_many_requests(e) && !ytdlp::nothing_saved(e))
+    {
+        let what = match which {
+            Which::Auto => "YouTube's automatic transcript",
+            _ => "the captions",
+        };
+        show.note(&format!("Couldn't fetch {what}, trying once more"));
+        show.wait(AGAIN_AFTER)?;
+        show.busy(busy);
+        got = fetch();
+    }
+    Ok(match got {
+        Ok(file) => (captions::load(&file), true),
+        Err(e) => (Err(e), false),
+    })
 }
 
 /// Note how one of the three places went: for the finished screen, and as
@@ -660,15 +1494,16 @@ fn tell(trail: &mut viewer::Trail, show: &Show, which: Which, outcome: Outcome, 
 /// After the live screen closes, what stays in the terminal: the title, any
 /// warnings or notes, and where the words came from. The lines after it say
 /// what was copied and saved.
-fn summary(got: &Got, notes: &[String]) {
+fn summary(got: &Got, notes: &[String]) -> String {
     let t = &got.t;
-    eprintln!("{GREEN}✓{RESET} {}", t.title);
+    let mut lines = format!("{GREEN}{TICK}{RESET} {}\n", t.title);
     for note in notes {
-        eprintln!("{note}");
+        lines.push_str(note);
+        lines.push('\n');
     }
     let from = match &t.source {
         Source::Captions(l) => format!(
-            "Transcription taken from human-written captions ({})",
+            "Transcription taken from the video's own captions ({})",
             l.trim_end_matches("-orig")
         ),
         Source::AutoCaptions(l) => format!(
@@ -677,15 +1512,16 @@ fn summary(got: &Got, notes: &[String]) {
         ),
         Source::Parakeet => match (got.transcribed_in, t.duration) {
             (Some(took), Some(d)) => format!(
-                "Created on this Mac: {} of audio in {}",
+                "Created on {HERE}: {} of audio in {}",
                 text::clock(d),
                 text::clock(took)
             ),
-            (Some(took), None) => format!("Created on this Mac in {}", text::clock(took)),
-            _ => "Created on this Mac".to_string(),
+            (Some(took), None) => format!("Created on {HERE} in {}", text::clock(took)),
+            _ => format!("Created on {HERE}"),
         },
     };
-    eprintln!("{GREEN}✓{RESET} {from}");
+    lines.push_str(&format!("{GREEN}{TICK}{RESET} {from}\n"));
+    lines
 }
 
 /// Whether `--save`'s value is really the video link.
@@ -720,13 +1556,16 @@ fn failed(fetched: bool) -> &'static str {
     }
 }
 
+/// Captions were refused for coming too often, and nothing else will do.
+const REFUSED: &str = "YouTube is refusing captions for now because they were asked for too often. Try again in about 30 minutes.";
+
 /// What to say when YouTube refuses captions for coming too often.
 fn refused_message(other_lang: bool) -> String {
     if other_lang {
         "YouTube says captions were asked for too often (HTTP 429)".to_string()
     } else {
         format!(
-            "YouTube says captions were asked for too often (HTTP 429), so transcribing on this Mac and leaving captions alone for {} minutes",
+            "YouTube says captions were asked for too often (HTTP 429), so transcribing on {HERE} and leaving captions alone for {} minutes",
             cooldown::PAUSE_SECS / 60
         )
     }
@@ -740,7 +1579,9 @@ fn transcribe_audio(
     dir: &Path,
     show: &Show,
 ) -> Result<(Vec<Timed>, f64)> {
+    transcribe::ffmpeg_there()?;
     let model_dir = transcribe::ensure_model(show)?;
+    show.carry_on()?;
     // YouTube sometimes refuses a download (HTTP 403) and allows the same
     // one a moment later, so try once more before giving up. The retry looks
     // the video up afresh, in case the saved lookup's links were the problem
@@ -749,11 +1590,12 @@ fn transcribe_audio(
         Err(e) if format!("{e:#}").contains("HTTP Error 403") => {
             show.note("YouTube refused the download, trying once more");
             show.progress(Stage::Audio, None, "refused, trying again");
-            std::thread::sleep(Duration::from_secs(3));
+            show.wait(Duration::from_secs(3))?;
             ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show)?
         }
         other => other?,
     };
+    show.carry_on()?;
 
     show.start(Stage::Prepare, "Preparing audio");
     let wav = dir.join("audio-16k.wav");
@@ -763,6 +1605,7 @@ fn transcribe_audio(
     let _ = std::fs::remove_file(&audio);
     let samples = transcribe::read_wav(&wav)?;
     let _ = std::fs::remove_file(&wav);
+    show.carry_on()?;
 
     show.start(Stage::Load, "Loading speech model");
     let model = transcribe::load(&model_dir);
@@ -806,6 +1649,7 @@ fn transcribe_audio(
             if !gliding {
                 show.progress(Stage::Transcribe, Some(frac), "");
             }
+            show.carry_on()
         })
     });
     let segs = match segs {
@@ -838,10 +1682,74 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// Whether the transcript screen warns that it may not be English: it was
+/// made by listening on this Mac, to a video YouTube doesn't say the
+/// language of. (One it says isn't English isn't listened to.)
+fn unknown_language(t: &Transcript, video_language: Option<&str>) -> bool {
+    matches!(t.source, Source::Parakeet) && video_language.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn only_one_made_here_of_a_video_in_an_unknown_language_is_warned_about() {
+        let made = |source| Transcript {
+            title: "Wetter".into(),
+            channel: None,
+            url: "https://youtu.be/x".into(),
+            duration: None,
+            source,
+            blocks: Vec::new(),
+        };
+        for (n, (source, language, warned)) in [
+            (Source::Parakeet, None, true),
+            (Source::Parakeet, Some("en"), false),
+            (Source::Captions("en".into()), None, false),
+            (Source::AutoCaptions("de".into()), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(unknown_language(&made(source), language), warned, "{n}");
+        }
+    }
+
+    #[test]
+    fn only_youtubes_own_videos_go_by_its_ids() {
+        let watch = "https://www.youtube.com/watch?v=abc123XYZ_0";
+        for (url, pasted, id, link) in [
+            (watch, watch, "abc123XYZ_0", watch),
+            // As pasted, where that's a link to it.
+            (
+                watch,
+                "https://youtu.be/abc123XYZ_0?si=x",
+                "abc123XYZ_0",
+                "https://youtu.be/abc123XYZ_0?si=x",
+            ),
+            // Just its id, or a link that turns out to be to another.
+            (watch, "abc123XYZ_0", "abc123XYZ_0", watch),
+            (watch, "https://youtu.be/def456UVW_1", "abc123XYZ_0", watch),
+            // yt-dlp didn't say.
+            (
+                "x",
+                "https://youtu.be/abc123XYZ_0",
+                "abc123XYZ_0",
+                "https://youtu.be/abc123XYZ_0",
+            ),
+            // From anywhere else, where two can have the same id.
+            (
+                "https://example.com/a/video.mp4",
+                "https://example.com/a/video.mp4?x",
+                "https://example.com/a/video.mp4",
+                "https://example.com/a/video.mp4",
+            ),
+        ] {
+            assert_eq!(known_as(url, pasted), (id.into(), link.into()), "{pasted}");
+        }
+    }
 
     #[test]
     fn plain_answers_are_told_apart_from_faults() {

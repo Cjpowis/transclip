@@ -54,6 +54,11 @@ pub fn ready(dir: PathBuf, announce: bool) -> Result<PathBuf> {
 /// Write `text` to a new file named after the video. Never overwrites: a
 /// second save of the same video gets " (2)" and so on.
 pub fn write(dir: &Path, title: &str, text: &str) -> Result<PathBuf> {
+    // Not once the run is being stopped (see `cleanup::deliver`).
+    crate::cleanup::deliver(|| write_now(dir, title, text))
+}
+
+fn write_now(dir: &Path, title: &str, text: &str) -> Result<PathBuf> {
     let base = file_name(title);
     for n in 1..1000 {
         let name = if n == 1 {
@@ -106,21 +111,53 @@ fn expand_home(f: &str) -> PathBuf {
 fn file_name(title: &str) -> String {
     let cleaned: String = title
         .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' => '-',
-            c if c.is_control() => ' ',
-            c => c,
+        .filter_map(|c| match c {
+            '/' | '\\' | ':' => Some('-'),
+            c if c.is_control() => Some(' '),
+            // Windows refuses these in a file name too.
+            '|' | '<' | '>' if cfg!(windows) => Some('-'),
+            '"' if cfg!(windows) => Some('\''),
+            '?' | '*' if cfg!(windows) => None,
+            c => Some(c),
         })
         .collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let cleaned = cleaned.trim_start_matches('.').trim();
     let short: String = cleaned.chars().take(120).collect();
-    let short = short.trim_end().to_string();
+    // Windows also quietly drops dots and spaces from the end of a name.
+    let short = if cfg!(windows) {
+        short.trim_end_matches(['.', ' '])
+    } else {
+        short.trim_end()
+    };
     if short.is_empty() {
         "Transcript".into()
+    } else if cfg!(windows) && reserved_on_windows(short) {
+        format!("Transcript - {short}")
     } else {
-        short
+        short.to_string()
     }
+}
+
+/// Names Windows keeps for devices, whatever comes after a dot: a video
+/// called "CON" can't be saved as CON.txt.
+fn reserved_on_windows(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            // COM1 to COM9, and COM¹ COM² COM³ (Windows keeps those too).
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
 
 #[cfg(test)]
@@ -128,12 +165,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn knows_the_names_windows_keeps() {
+        for name in ["CON", "con", "Nul.txt", "COM1", "lpt9", "COM¹", "lpt³.txt"] {
+            assert!(reserved_on_windows(name), "{name}");
+        }
+        for name in ["CONSOLE", "COM0", "COM10", "Transcript", "AUXILIARY"] {
+            assert!(!reserved_on_windows(name), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_files_windows_can_save() {
+        assert_eq!(file_name("Why? \"Really\" *now*."), "Why 'Really' now");
+        assert_eq!(file_name("CON"), "Transcript - CON");
+        assert_eq!(file_name("a <b> c"), "a -b- c");
+    }
+
+    #[test]
     fn names_files_after_the_title_safely() {
-        assert_eq!(
-            file_name("Inside the Mind | Tim Urban: TED/2016"),
-            "Inside the Mind | Tim Urban- TED-2016"
-        );
-        assert_eq!(file_name("  ..hidden?\n title "), "hidden? title");
+        let (ted, hidden) = if cfg!(windows) {
+            ("Inside the Mind - Tim Urban- TED-2016", "hidden title")
+        } else {
+            ("Inside the Mind | Tim Urban- TED-2016", "hidden? title")
+        };
+        assert_eq!(file_name("Inside the Mind | Tim Urban: TED/2016"), ted);
+        assert_eq!(file_name("  ..hidden?\n title "), hidden);
         assert_eq!(file_name("..."), "Transcript");
         assert_eq!(file_name(&"a".repeat(300)).len(), 120);
     }

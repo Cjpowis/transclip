@@ -1,36 +1,53 @@
-//! The full screen: while the work goes on, a VIDEO box filling in as each
-//! place the words can come from is tried; then the same box saying where
-//! they came from, a scrollable TRANSCRIPT box, and the keys. c copies
-//! again, s saves, q quits.
+//! One video on the full screen: while the work goes on, a VIDEO box filling
+//! in as each place the words can come from is tried; then the same box saying
+//! where they came from, a scrollable TRANSCRIPT box, and the keys. c copies
+//! again, s saves, q quits, and Esc goes back to the home screen if that's
+//! where the video was started. A saved transcript opens on the same screen,
+//! at the words that were searched for if it was found by a search.
 
-use std::io::stdout;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use ratatui::crossterm::execute;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::show::{Live, SourceState, Stage, StageState};
-use crate::{Source, Transcript, cleanup, clipboard, save, text};
+use crate::look::{
+    AMBER, BAR_REST, DIM, ENTER, GREEN, INK, MUTED, RED, boxed, boxed_warning, capped, cut,
+    keys_to_fit, label_style,
+};
+use crate::progress::{CROSS, SPINNER, TICK};
 
-const GREEN: Color = Color::Rgb(80, 200, 120);
-const AMBER: Color = Color::Rgb(255, 184, 0);
-const RED: Color = Color::Rgb(235, 90, 90);
-const MUTED: Color = Color::Rgb(120, 140, 160);
-/// Dark text on a coloured label.
-const INK: Color = Color::Rgb(21, 24, 36);
+use crate::show::{Going, Live, SourceState, Stage, StageState};
+use crate::{Source, Transcript, cleanup, clipboard, save, text, transcribe, typing};
+
 /// The speech model on this Mac, as the VIDEO box names it.
-const MODEL: &str = "NVIDIA Parakeet 0.6B, English";
+/// The speech model, saying less on a narrow screen, but always its language.
+const MODEL: [&str; 3] = [
+    "Model: NVIDIA Parakeet 0.6B, English",
+    "Model: Parakeet 0.6B, English",
+    "Parakeet 0.6B, English",
+];
+
+/// Under the model, when YouTube doesn't say what language the video is in:
+/// the model makes nonsense of any but English. Shorter on a narrow screen.
+const UNKNOWN_LANGUAGE: [&str; 2] = [
+    "! YouTube didn't say the language; the model only understands English",
+    "! Language not given; English-only model",
+];
+
+/// The same, on the TRANSCRIPT box's edge, when a short screen leaves the
+/// model out.
+const UNKNOWN_LANGUAGE_SHORT: &str = "! language unknown";
 
 /// How one of the places the words can come from went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,19 +78,82 @@ pub struct Options {
     pub save_dir: Option<PathBuf>,
     /// What `--save` did before the viewer opened, if it was used.
     pub saved: Option<Result<PathBuf, String>>,
+    /// It was made by listening on this Mac to a video YouTube doesn't say
+    /// the language of, so it may not be English, the only one the model knows.
+    pub unknown_language: bool,
+}
+
+/// A saved transcript, rather than one that's just been made.
+pub struct FromHistory<'a> {
+    /// When it was made.
+    pub when: String,
+    /// The speech model that made it, if one did.
+    pub model: Option<String>,
+    pub matches: Option<Matches>,
+    /// Delete it for good. Says why, if it can't be.
+    pub delete: &'a mut dyn FnMut() -> Result<(), String>,
+}
+
+/// What was searched for, and where it is.
+pub struct Matches {
+    pub said: String,
+    /// Which block, and which part of its text.
+    pub at: Vec<(usize, Range<usize>)>,
 }
 
 struct App<'a> {
     t: &'a Transcript,
     opts: Options,
+    from_history: Option<FromHistory<'a>>,
+    /// Which match was gone to last.
+    at_match: usize,
+    /// Whether to go to it once it's known where on the screen that is.
+    go_to_match: bool,
+    /// It hasn't been scrolled away from since.
+    on_match: bool,
+    /// Asking whether to delete it.
+    deleting: bool,
     scroll: usize,
     wrapped_for: u16,
-    /// Wrapped lines, and whether each is a (bold) chapter heading.
-    lines: Vec<(String, bool)>,
+    lines: Vec<Wrapped>,
     page: usize,
     status: (String, Color),
+    /// Whether it's been copied, by itself or with `c`.
+    copied: bool,
     /// Saved with `s` while the viewer was open.
     saved_here: Option<PathBuf>,
+    /// Whether there's a home screen for Esc to go back to.
+    has_home: bool,
+}
+
+/// A line of the transcript, as it's wrapped for the screen.
+#[derive(Default)]
+struct Wrapped {
+    words: String,
+    /// A chapter's heading, which is bold.
+    heading: bool,
+    /// The parts that match what was searched for, and which match each is.
+    lit: Vec<(Range<usize>, usize)>,
+}
+
+impl Wrapped {
+    fn line(&self, at_match: usize) -> Line<'_> {
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (part, which) in &self.lit {
+            spans.push(Span::raw(&self.words[at..part.start]));
+            let style = if *which == at_match {
+                Style::new().fg(INK).bg(AMBER)
+            } else {
+                Style::new().fg(AMBER)
+            };
+            spans.push(Span::styled(&self.words[part.clone()], style.bold()));
+            at = part.end;
+        }
+        spans.push(Span::raw(&self.words[at..]));
+        let line = Line::from(spans);
+        if self.heading { line.bold() } else { line }
+    }
 }
 
 impl App<'_> {
@@ -83,24 +163,90 @@ impl App<'_> {
         }
         self.wrapped_for = width;
         self.lines.clear();
-        let w = width.max(10) as usize;
+        // Where the match gone to is has changed. It stays in view, unless it
+        // has been scrolled away from.
+        self.go_to_match |= self.on_match;
+        let w = width.max(1) as usize;
+        let matches = self.from_history.as_ref().and_then(|h| h.matches.as_ref());
+        let matches = matches.map_or(&[][..], |m| &m.at);
         for (i, b) in self.t.blocks.iter().enumerate() {
             if i > 0 {
-                self.lines.push((String::new(), false));
+                self.lines.push(Wrapped::default());
             }
-            let (s, heading) = match b {
-                text::Block::Heading(h) => (h.clone(), true),
-                text::Block::Para { start, text } if self.opts.timestamps => (
-                    format!("[{}] {text}", text::clock(f64::from(*start))),
-                    false,
-                ),
-                text::Block::Para { text, .. } => (text.clone(), false),
+            let (before, heading) = match b {
+                text::Block::Para { start, .. } if self.opts.timestamps => {
+                    (format!("[{}] ", text::clock(f64::from(*start))), false)
+                }
+                text::Block::Para { .. } => (String::new(), false),
+                text::Block::Heading(_) => (String::new(), true),
             };
-            self.lines.extend(
-                textwrap::wrap(&s, w)
-                    .into_iter()
-                    .map(|l| (l.into_owned(), heading)),
-            );
+            // They're in order, so this block's are together.
+            let from = matches.partition_point(|(block, _)| *block < i);
+            let to = matches.partition_point(|(block, _)| *block <= i);
+            let here = &matches[from..to];
+            let s = before.clone() + b.words();
+            // Each line is the next part of it, with the space between left
+            // out.
+            let mut done = 0;
+            let lines = textwrap::wrap(&s, w)
+                .into_iter()
+                .flat_map(|l| fitting(&l, w));
+            for line in lines {
+                let at = done + s[done..].find(line.as_str()).unwrap_or(0);
+                let end = at + line.len();
+                let lit = here
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(which, (_, part))| {
+                        let start = (part.start + before.len()).max(at);
+                        let stop = (part.end + before.len()).min(end);
+                        (start < stop).then(|| (start - at..stop - at, from + which))
+                    })
+                    .collect();
+                self.lines.push(Wrapped {
+                    words: line,
+                    heading,
+                    lit,
+                });
+                done = end.min(s.len());
+            }
+        }
+    }
+
+    fn matches(&self) -> Option<&Matches> {
+        let matches = self.from_history.as_ref()?.matches.as_ref()?;
+        (!matches.at.is_empty()).then_some(matches)
+    }
+
+    fn next_match(&mut self) {
+        if let Some(n) = self.matches().map(|m| m.at.len()) {
+            self.at_match = (self.at_match + 1) % n;
+            self.go_to_match = true;
+        }
+    }
+
+    /// Put the match gone to last a little way down the screen, so that what
+    /// comes before it can be read too.
+    fn scroll_to_match(&mut self) {
+        let which = self.at_match;
+        let here = |l: &Wrapped| l.lit.iter().any(|(_, w)| *w == which);
+        if let Some(line) = self.lines.iter().position(here) {
+            self.on_match = true;
+            self.scroll = line.saturating_sub(self.page / 4).min(self.max_scroll());
+        }
+    }
+
+    fn delete(&mut self) -> bool {
+        self.deleting = false;
+        let Some(from_history) = &mut self.from_history else {
+            return false;
+        };
+        match (from_history.delete)() {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = (format!("{CROSS} Couldn't delete it: {e}"), RED);
+                false
+            }
         }
     }
 
@@ -110,7 +256,10 @@ impl App<'_> {
             _ => self.saved_here.clone(),
         };
         if let Some(p) = already {
-            self.status = (format!("✓ Already saved to {}", save::display(&p)), GREEN);
+            self.status = (
+                format!("{TICK} Already saved to {}", save::display(&p)),
+                GREEN,
+            );
             return;
         }
         let dir = self.opts.save_dir.clone().unwrap_or_else(save::default_dir);
@@ -118,11 +267,11 @@ impl App<'_> {
         self.status =
             match save::ready(dir, false).and_then(|d| save::write(&d, &self.t.title, &text)) {
                 Ok(p) => {
-                    let s = (format!("✓ Saved to {}", save::display(&p)), GREEN);
+                    let s = (format!("{TICK} Saved to {}", save::display(&p)), GREEN);
                     self.saved_here = Some(p);
                     s
                 }
-                Err(e) => (format!("✗ Couldn't save: {e:#}"), RED),
+                Err(e) => (format!("{CROSS} Couldn't save: {e:#}"), RED),
             };
     }
 
@@ -131,6 +280,7 @@ impl App<'_> {
     }
 
     fn scroll_by(&mut self, delta: isize) {
+        self.on_match = false;
         let next = self.scroll as isize + delta;
         self.scroll = next.clamp(0, self.max_scroll() as isize) as usize;
     }
@@ -140,41 +290,99 @@ impl App<'_> {
             .t
             .clipboard_text(self.opts.text_only, self.opts.timestamps);
         let chars = text.chars().count();
-        self.status = match clipboard::copy(&text) {
+        let copied = clipboard::copy(&text);
+        self.status = match &copied {
             Ok(()) => (
-                format!("✓ Copied again ({} characters)", text::thousands(chars)),
+                format!(
+                    "{TICK} {} ({} characters)",
+                    copied_words(self.copied),
+                    text::thousands(chars)
+                ),
                 GREEN,
             ),
-            Err(e) => (format!("✗ Couldn't copy: {e}"), RED),
+            Err(e) => (format!("{CROSS} Couldn't copy: {e}"), RED),
         };
+        self.copied |= copied.is_ok();
     }
 }
 
-/// Do `work` with the live screen showing how it's going, then show what it
-/// made on the same screen. `view` runs here once the work is done (so it
-/// can copy without landing in the middle of drawing) and picks out the
-/// transcript, whether it was copied (None if copying was turned off) and
-/// the screen's options. Returns what `work` made, and where the transcript
-/// was saved with `s`, if it was. q or Ctrl-C while it works stops the run,
-/// as Ctrl-C does.
-pub fn run_live<T: Send>(
+/// `line` as it is, or in several if it would be drawn wider than `width`:
+/// textwrap takes some emoji (❤️, 1️⃣) for half as wide as they're drawn.
+fn fitting(line: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![line.to_string()];
+    for narrower in (1..width).rev() {
+        if lines
+            .iter()
+            .all(|l| Line::from(l.as_str()).width() <= width)
+        {
+            break;
+        }
+        lines = textwrap::wrap(line, narrower)
+            .into_iter()
+            .map(|l| l.into_owned())
+            .collect();
+    }
+    lines
+}
+
+/// What's said of copying with `c`, by whether it's been copied `before`.
+fn copied_words(before: bool) -> &'static str {
+    if before {
+        "Copied again"
+    } else {
+        "Copied to your clipboard"
+    }
+}
+
+/// How the work on one video ended.
+pub enum Worked<T> {
+    Done(T),
+    Failed(anyhow::Error),
+    /// Stopped, to go back to the home screen. Nothing is left of it.
+    Stopped,
+}
+
+/// How the finished screen was left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    Back,
+    /// Deleted, and so there's nothing to show.
+    Deleted,
+    Quit,
+}
+
+/// A program that can't be made to stop isn't waited for any longer than this.
+const IMMOVABLE: Duration = Duration::from_secs(6);
+/// How often to see which programs the work has started.
+const SEE_PROGRAMS: Duration = Duration::from_secs(1);
+
+/// Where a video was started from: nowhere, with `transclip <link>`.
+#[derive(Default)]
+pub struct Start<'a> {
+    /// The home screen, which Esc goes back to.
+    pub home: bool,
+    /// What to leave in the terminal about the videos before this one, if the
+    /// run ends here.
+    pub earlier: &'a str,
+    /// A key pressed there that was meant for the video.
+    pub pressed: Option<Event>,
+}
+
+/// Do `work` with the live screen showing how it's going. q and Ctrl-C stop
+/// the whole run, as Ctrl-C does anywhere. Esc does too, unless there's a home
+/// screen to go back to: then only the work stops, and this returns once it
+/// has.
+pub fn work<T: Send>(
+    terminal: &mut DefaultTerminal,
     live: &Mutex<Live>,
+    start: Start,
     work: impl FnOnce() -> Result<T> + Send,
-    view: impl FnOnce(&mut T) -> (&Transcript, Option<bool>, Options),
-) -> Result<(T, Option<PathBuf>)> {
-    let mut terminal = cleanup::on_screen(|| {
-        cleanup::screen_up(true);
-        let terminal = ratatui::init();
-        let _ = execute!(stdout(), EnableMouseCapture);
-        terminal
-    });
-    let close = || {
-        cleanup::on_screen(|| {
-            cleanup::screen_up(false);
-            let _ = execute!(stdout(), DisableMouseCapture);
-            ratatui::restore();
-        })
-    };
+) -> Result<Worked<T>> {
+    let Start {
+        home: has_home,
+        earlier,
+        mut pressed,
+    } = start;
     let done = std::thread::scope(|s| {
         let worker = std::thread::Builder::new()
             .spawn_scoped(s, work)
@@ -183,100 +391,220 @@ pub fn run_live<T: Send>(
         let frame = |terminal: &mut DefaultTerminal| {
             let now = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let tick = (started.elapsed().as_millis() / 100) as usize;
-            let _ = cleanup::on_screen(|| terminal.draw(|f| draw_working(f, &now, tick)));
+            let _ = cleanup::on_screen(|| terminal.draw(|f| draw_working(f, &now, tick, has_home)));
         };
-        while !worker.is_finished() {
-            frame(&mut terminal);
-            if event::poll(Duration::from_millis(100)).unwrap_or(false)
-                && let Ok(Event::Key(k)) = event::read()
-                && k.kind == KeyEventKind::Press
-                && (matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
-                    || (k.modifiers.contains(KeyModifiers::CONTROL)
-                        && k.code == KeyCode::Char('c')))
-            {
-                // The work reports each step here, so holding this makes it
-                // wait at its next step rather than start something new.
-                let _hold = live.lock().unwrap_or_else(PoisonError::into_inner);
-                close();
-                eprint!("Stopped.");
-                cleanup::stop();
+        let mut stopping: Option<Instant> = None;
+        let mut seen = started;
+        loop {
+            frame(terminal);
+            // The work can end before every program it started has.
+            let mut running = false;
+            if let Some(since) = stopping {
+                let waited = since.elapsed();
+                running = cleanup::stop_programs(waited > cleanup::STUBBORN) && waited < IMMOVABLE;
+            } else if seen.elapsed() > SEE_PROGRAMS {
+                cleanup::see_programs();
+                seen = Instant::now();
+            }
+            // A key that came before it began is seen to first.
+            if worker.is_finished() && !running && pressed.is_none() {
+                break;
+            }
+            let event = match pressed.take() {
+                Some(event) => event,
+                None if event::poll(Duration::from_millis(100)).unwrap_or(false) => {
+                    let Ok(event) = event::read() else {
+                        continue;
+                    };
+                    event
+                }
+                None => continue,
+            };
+            for event in typing::arrived(event, &mut typing::right_behind) {
+                let Event::Key(k) = event else {
+                    continue;
+                };
+                match working_key(&k, has_home) {
+                    WorkingKey::Quit => {
+                        // The work reports each step here, so holding this
+                        // makes it wait at its next step rather than start
+                        // something new.
+                        let _hold = live.lock().unwrap_or_else(PoisonError::into_inner);
+                        // Stopping begins first, so nothing is saved once
+                        // "Stopped." is said (audit B1).
+                        cleanup::stop_after(|| {
+                            cleanup::close_screen();
+                            eprint!("{earlier}Stopped.");
+                            if stopping.is_some() {
+                                // These were asked already.
+                                cleanup::stop_programs(true);
+                            }
+                        });
+                    }
+                    WorkingKey::Back => {
+                        let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
+                        if live.going == Going::Yes {
+                            live.going = Going::Stopping;
+                            stopping = Some(Instant::now());
+                        }
+                    }
+                    WorkingKey::Other => {}
+                }
             }
         }
         // Once more, for how the work left it (copying under way).
-        frame(&mut terminal);
+        frame(terminal);
         worker
             .join()
-            .map_err(|_| anyhow!("Transclip stopped unexpectedly"))?
-    });
-    let mut got = match done {
-        Ok(got) => got,
-        Err(e) => {
-            close();
-            return Err(e);
-        }
-    };
-    let (t, copied, opts) = view(&mut got);
-    let result = finished(&mut terminal, t, copied, opts);
-    close();
-    Ok((got, result?))
+            .map_err(|_| anyhow!("Transclip stopped unexpectedly"))
+    })?;
+    let going = live.lock().unwrap_or_else(PoisonError::into_inner).going;
+    if going == Going::Stopping {
+        cleanup::stopped_one();
+        return Ok(Worked::Stopped);
+    }
+    Ok(match done {
+        Ok(got) => Worked::Done(got),
+        Err(e) => Worked::Failed(e),
+    })
 }
 
-/// The finished screen, until q. `copied`: None if auto-copy was turned
-/// off, otherwise whether it worked. Returns where the transcript was saved
-/// with `s`, if it was.
-fn finished(
+#[derive(Debug, PartialEq, Eq)]
+enum WorkingKey {
+    /// Stop everything and leave.
+    Quit,
+    /// Stop this video and go back to the home screen.
+    Back,
+    Other,
+}
+
+fn working_key(k: &KeyEvent, has_home: bool) -> WorkingKey {
+    if k.kind != KeyEventKind::Press {
+        return WorkingKey::Other;
+    }
+    if is_ctrl_c(k) {
+        return WorkingKey::Quit;
+    }
+    match k.code {
+        KeyCode::Char('q') => WorkingKey::Quit,
+        KeyCode::Esc | KeyCode::Backspace if has_home => WorkingKey::Back,
+        KeyCode::Esc | KeyCode::Backspace => WorkingKey::Quit,
+        _ => WorkingKey::Other,
+    }
+}
+
+pub fn is_ctrl_c(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')
+}
+
+/// The finished screen, until it's left: by q, or by Esc, which goes back to
+/// the home screen if there is one (`has_home`). `copied`: None if auto-copy
+/// was turned off, otherwise whether it worked. Returns how it was left, and
+/// where the transcript was saved with `s`, if it was.
+pub fn finished<'a>(
     terminal: &mut DefaultTerminal,
-    t: &Transcript,
+    t: &'a Transcript,
     copied: Option<bool>,
     opts: Options,
-) -> Result<Option<PathBuf>> {
-    let mut status = match copied {
-        Some(true) => ("✓ Copied to your clipboard".to_string(), GREEN),
-        Some(false) => ("! Couldn't copy. Press c to try again".to_string(), AMBER),
-        None => ("Press c to copy".to_string(), MUTED),
-    };
-    match &opts.saved {
-        Some(Ok(p)) => status.0 = format!("{}, saved to {}", status.0, save::display(p)),
-        Some(Err(e)) => status = (format!("✗ Couldn't save: {e}"), RED),
-        None => {}
-    }
+    from_history: Option<FromHistory<'a>>,
+    has_home: bool,
+) -> Result<(Left, Option<PathBuf>)> {
+    let status = said_when_finished(copied, &opts.saved);
     let mut app = App {
         t,
         opts,
+        from_history,
+        at_match: 0,
+        go_to_match: true,
+        on_match: false,
+        deleting: false,
         scroll: 0,
         wrapped_for: 0,
         lines: Vec::new(),
         page: 1,
         status,
+        copied: copied == Some(true),
         saved_here: None,
+        has_home,
     };
-    event_loop(terminal, &mut app).map(|()| app.saved_here)
+    event_loop(terminal, &mut app).map(|left| (left, app.saved_here))
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+/// Whether this, on "Delete this transcript?", deletes it: Enter, pressed on
+/// its own, not a line break in text that was pasted, and with nothing held
+/// (Esc then Enter arrive together as Alt and Enter; see `typing::held`).
+fn deletes(k: &KeyEvent, alone: bool) -> bool {
+    k.code == KeyCode::Enter && alone && k.modifiers.is_empty()
+}
+
+/// What's said first on the finished screen: whether it was copied, and
+/// saved, with neither left out when both went wrong.
+fn said_when_finished(
+    copied: Option<bool>,
+    saved: &Option<Result<PathBuf, String>>,
+) -> (String, Color) {
+    match (copied, saved) {
+        (Some(false), Some(Err(e))) => (
+            format!("{CROSS} Couldn't copy (press c to try again) or save: {e}"),
+            RED,
+        ),
+        (_, Some(Err(e))) => (format!("{CROSS} Couldn't save: {e}"), RED),
+        (copied, saved) => {
+            let (words, colour) = match copied {
+                Some(true) => (format!("{TICK} Copied to your clipboard"), GREEN),
+                Some(false) => ("! Couldn't copy. Press c to try again".to_string(), AMBER),
+                None => ("Press c to copy".to_string(), MUTED),
+            };
+            match saved {
+                Some(Ok(p)) => (format!("{words}, saved to {}", save::display(p)), colour),
+                _ => (words, colour),
+            }
+        }
+    }
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
+    let mut waiting = VecDeque::new();
     loop {
         cleanup::on_screen(|| terminal.draw(|f| draw(f, app)))?;
-        if !event::poll(Duration::from_millis(500))? {
-            continue;
-        }
+        let (event, alone) = match waiting.pop_front() {
+            Some(event) => event,
+            None if event::poll(Duration::from_millis(500))? => {
+                let first = event::read()?;
+                waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
+                continue;
+            }
+            None => continue,
+        };
         let page = app.page.saturating_sub(2).max(1) as isize;
-        match event::read()? {
+        match event {
+            Event::Key(k) if k.kind == KeyEventKind::Press && app.deleting => match k.code {
+                _ if is_ctrl_c(&k) => return Ok(Left::Quit),
+                KeyCode::Char('q') => return Ok(Left::Quit),
+                KeyCode::Enter if deletes(&k, alone) => {
+                    if app.delete() {
+                        return Ok(Left::Deleted);
+                    }
+                }
+                _ => app.deleting = false,
+            },
             Event::Key(k) if k.kind == KeyEventKind::Press => {
-                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-                    return Ok(());
+                if let Some(left) = leaving(&k, app.has_home) {
+                    return Ok(left);
                 }
                 match k.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('c') => app.copy(),
                     KeyCode::Char('s') => app.save(),
+                    KeyCode::Char('n') => app.next_match(),
+                    KeyCode::Char('d') if alone => app.deleting = app.from_history.is_some(),
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_by(1),
                     KeyCode::Up | KeyCode::Char('k') => app.scroll_by(-1),
                     KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => {
                         app.scroll_by(page)
                     }
                     KeyCode::PageUp | KeyCode::Char('b') => app.scroll_by(-page),
-                    KeyCode::Home | KeyCode::Char('g') => app.scroll = 0,
-                    KeyCode::End | KeyCode::Char('G') => app.scroll = app.max_scroll(),
+                    KeyCode::Home | KeyCode::Char('g') => app.scroll_by(isize::MIN / 2),
+                    KeyCode::End | KeyCode::Char('G') => app.scroll_by(isize::MAX / 2),
                     _ => {}
                 }
             }
@@ -290,24 +618,17 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     }
 }
 
-fn label_style() -> Style {
-    Style::new().fg(INK).bg(GREEN).add_modifier(Modifier::BOLD)
-}
-
-/// A rounded box with a highlighted label, and maybe a note, on its top edge.
-fn boxed(label: &str, note: Option<String>) -> Block<'static> {
-    let mut title = vec![
-        Span::styled("─", Style::new().fg(MUTED)),
-        Span::styled(format!(" {label} "), label_style()),
-    ];
-    if let Some(note) = note {
-        title.push(Span::styled(format!(" {note} "), Style::new().fg(MUTED)));
+/// How this key leaves the finished screen, if it does.
+fn leaving(k: &KeyEvent, has_home: bool) -> Option<Left> {
+    if is_ctrl_c(k) {
+        return Some(Left::Quit);
     }
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(MUTED))
-        .title(Line::from(title))
-        .padding(Padding::horizontal(1))
+    match k.code {
+        KeyCode::Char('q') => Some(Left::Quit),
+        KeyCode::Esc | KeyCode::Backspace if has_home => Some(Left::Back),
+        KeyCode::Esc | KeyCode::Backspace => Some(Left::Quit),
+        _ => None,
+    }
 }
 
 /// One of the three places: number, mark, name, and how it went on the
@@ -322,12 +643,12 @@ fn source_row(
 ) -> Vec<Line<'static>> {
     let (mark, right, style) = match outcome {
         Outcome::Used => (
-            "✓",
+            TICK,
             Span::styled(" USED ", label_style()),
             Style::new().add_modifier(Modifier::BOLD),
         ),
         Outcome::NotNeeded => ("–", Span::raw("not needed"), Style::new().fg(MUTED)),
-        Outcome::Nothing(why) => ("✗", Span::raw(why), Style::new().fg(MUTED)),
+        Outcome::Nothing(why) => (CROSS, Span::raw(why), Style::new().fg(MUTED)),
     };
     spread(format!("{n} {mark} {name}"), right, style, width, keep)
 }
@@ -346,22 +667,6 @@ fn details_lines(channel: Option<&str>, duration: Option<f64>, width: usize) -> 
         .flat_map(|d| textwrap::wrap(d, width))
         .map(|l| Line::from(l.into_owned()).fg(MUTED))
         .collect()
-}
-
-/// `s` cut to fit `width` columns, ending "…" if anything was cut.
-fn cut(s: &str, width: usize) -> String {
-    let w = textwrap::core::display_width;
-    if w(s) <= width {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    for ch in s.chars() {
-        if w(&out) + w(ch.encode_utf8(&mut [0; 4])) + 1 > width {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim_end().to_string() + "…"
 }
 
 /// The most room a source row's result needs while the work goes on
@@ -396,12 +701,6 @@ fn spread(
     out.push(Line::from(vec![Span::raw(" ".repeat(pad)), right]).style(style));
     out
 }
-
-/// Not reached yet, on the live screen.
-const DIM: Color = Color::Rgb(95, 107, 125);
-/// The empty part of a bar.
-const BAR_REST: Color = Color::Rgb(61, 90, 138);
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// How a stage that's working is getting on, from the most said to the
 /// least, so the most that fits can be shown on one line.
@@ -450,9 +749,9 @@ fn stage_row(stage: Stage, state: &StageState, width: usize) -> Line<'static> {
             Style::new().add_modifier(Modifier::BOLD),
             working_details(*share, detail),
         ),
-        StageState::Done(d) if d.is_empty() => ("✓", did, Style::new(), vec![vec![]]),
+        StageState::Done(d) if d.is_empty() => (TICK, did, Style::new(), vec![vec![]]),
         StageState::Done(d) => (
-            "✓",
+            TICK,
             did,
             Style::new(),
             vec![
@@ -513,9 +812,9 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         .position(|(_, s)| !matches!(s, StageState::Done(_)))
         .map_or(total, |i| i + 1);
     let names = [
-        "Human-written captions",
+        "The video's own captions",
         "YouTube's automatic transcript",
-        "Listening on this Mac",
+        concat!("Listening on ", here!()),
     ];
     for (i, (name, state)) in names.iter().zip(&live.sources).enumerate() {
         let n = i as u8 + 1;
@@ -546,72 +845,67 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
     }
     if !live.stages.is_empty() {
         if !compact {
-            out.push(Line::from(format!("    Model: {MODEL}")).fg(MUTED));
+            out.extend(indented(&MODEL, width));
         }
         out.extend(live.stages.iter().map(|(s, st)| stage_row(*s, st, width)));
     }
     out
 }
 
-/// Wider than this, the screen stays this wide in the middle, so lines of
-/// transcript don't run right across a big desktop window.
-const MAX_WIDTH: u16 = 100;
-
-fn capped(full: Rect) -> Rect {
-    if full.width > MAX_WIDTH {
-        Rect {
-            x: full.x + (full.width - MAX_WIDTH) / 2,
-            width: MAX_WIDTH,
-            ..full
-        }
-    } else {
-        full
-    }
+/// A line under a source, set in: the first of `forms` that fits, or the last
+/// on as many lines as it takes, so that none of it is cut off.
+fn indented(forms: &[&str], width: usize) -> Vec<Line<'static>> {
+    const INDENT: &str = "    ";
+    let room = width.saturating_sub(INDENT.len()).max(1);
+    let fits = |form: &&&str| textwrap::core::display_width(form) <= room;
+    let form = forms.iter().find(fits).or(forms.last());
+    form.map_or_else(Vec::new, |form| textwrap::wrap(form, room))
+        .into_iter()
+        .map(|l| Line::from(format!("{INDENT}{l}")).fg(MUTED))
+        .collect()
 }
 
-/// The live screen: the VIDEO box filling in, an empty TRANSCRIPT box, and
-/// the one key that works.
-fn draw_working(f: &mut Frame, live: &Live, tick: usize) {
+/// The live screen: the VIDEO box filling in, with the keys just under it.
+/// The TRANSCRIPT box comes with the transcript.
+fn draw_working(f: &mut Frame, live: &Live, tick: usize, has_home: bool) {
     let area = capped(f.area());
     let width = area.width.saturating_sub(4).max(10) as usize;
     let mut video = working_lines(live, width, tick, false);
-    let compact = video.len() as u16 + 2 + 1 + 3 + 1 > area.height;
-    if compact {
+    if video.len() as u16 + 2 + 1 > area.height {
         video = working_lines(live, width, tick, true);
     }
-    let [video_area, _, body_area, keys_area] = Layout::vertical([
+    let [video_area, keys_area, _] = Layout::vertical([
         Constraint::Length(video.len() as u16 + 2),
-        Constraint::Length(if compact { 0 } else { 1 }),
-        Constraint::Min(3),
         Constraint::Length(1),
+        Constraint::Min(0),
     ])
     .areas(area);
     f.render_widget(
         Paragraph::new(video).block(boxed("VIDEO", None)),
         video_area,
     );
+    let keys = if live.going == Going::Stopping {
+        Line::from(" Stopping…").fg(MUTED)
+    } else {
+        working_keys(keys_area.width as usize, has_home)
+    };
+    f.render_widget(Paragraph::new(keys), keys_area);
+}
 
-    let body = boxed("TRANSCRIPT", Some("working…".to_string()));
-    let inner = body.inner(body_area);
-    let mut lines = vec![Line::default(); (inner.height / 2).saturating_sub(1) as usize];
-    lines.extend(
-        textwrap::wrap(
-            "The transcript appears here when it's ready.",
-            inner.width.max(1) as usize,
-        )
-        .into_iter()
-        .map(|l| Line::from(l.into_owned()).fg(MUTED).centered()),
-    );
-    f.render_widget(Paragraph::new(lines).block(body), body_area);
-
-    let key = Style::new().fg(INK).bg(MUTED).add_modifier(Modifier::BOLD);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" q ", key),
-            Span::raw(" Stop"),
-        ])),
-        keys_area,
-    );
+/// The live screen's keys, saying less on a narrow screen.
+fn working_keys(width: usize, has_home: bool) -> Line<'static> {
+    let quit: &[(&str, &str)] = &[("q", "Stop and quit")];
+    if !has_home {
+        return keys_to_fit(&[quit, &[("q", "Quit")]], width);
+    }
+    keys_to_fit(
+        &[
+            &[("Esc", "Stop and go back"), ("q", "Stop and quit")],
+            &[("Esc", "Back"), ("q", "Quit")],
+            &[("q", "Quit")],
+        ],
+        width,
+    )
 }
 
 /// How much the VIDEO box shows, so a short screen still has room to read.
@@ -635,8 +929,17 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         .take(if compact { 1 } else { 2 })
         .map(|l| Line::from(l.into_owned()).bold())
         .collect();
+    let history = app.from_history.as_ref();
     if !compact {
         out.extend(details_lines(t.channel.as_deref(), t.duration, width));
+        if let Some(history) = history {
+            let words = format!("From your history: {}", history.when);
+            out.extend(
+                textwrap::wrap(&words, width)
+                    .into_iter()
+                    .map(|l| Line::from(l.into_owned()).fg(MUTED)),
+            );
+        }
         out.push(Line::default());
     }
 
@@ -658,12 +961,13 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         Source::Parakeet => None,
     };
     let rows = [
-        (1, "Human-written captions", trail.captions),
+        (1, "The video's own captions", trail.captions),
         (2, "YouTube's automatic transcript", trail.auto),
-        (3, "Listening on this Mac", trail.mac),
+        (3, concat!("Listening on ", here!()), trail.mac),
     ];
     for (n, name, outcome) in rows {
-        if compact && outcome != Outcome::Used {
+        // How the others went isn't kept in the history.
+        if (compact || history.is_some()) && outcome != Outcome::Used {
             continue;
         }
         let name = match (outcome, lang) {
@@ -673,17 +977,29 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         out.extend(source_row(n, &name, outcome, width, 0));
     }
     if trail.mac == Outcome::Used && !compact {
-        out.push(Line::from(format!("    Model: {MODEL}")).fg(MUTED));
+        match history.and_then(|h| h.model.as_deref()) {
+            // Made by another model: that one, by the name it was saved under.
+            Some(model) if model != transcribe::MODEL => {
+                let named = format!("Model: {model}");
+                out.extend(indented(&[named.as_str(), model], width));
+            }
+            _ => out.extend(indented(&MODEL, width)),
+        }
+        if app.opts.unknown_language {
+            let warning = indented(&UNKNOWN_LANGUAGE, width);
+            out.extend(warning.into_iter().map(|l| l.fg(AMBER)));
+        }
         if let Some(took) = app.opts.transcribed_in {
-            let line = match t.duration {
-                Some(d) => format!(
-                    "    Transcribed {} of audio in {}",
-                    text::clock(d),
-                    text::clock(took)
-                ),
-                None => format!("    Transcribed in {}", text::clock(took)),
-            };
-            out.push(Line::from(line).fg(MUTED));
+            let took = text::clock(took);
+            let short = format!("Transcribed in {took}");
+            out.extend(match t.duration.map(text::clock) {
+                Some(d) => {
+                    let full = format!("Transcribed {d} of audio in {took}");
+                    let less = format!("Transcribed {d} in {took}");
+                    indented(&[full.as_str(), less.as_str(), short.as_str()], width)
+                }
+                None => indented(&[short.as_str()], width),
+            });
         }
     }
     if !compact {
@@ -691,47 +1007,97 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     }
 
     // The status can be long (a saved file's path), so it wraps.
+    let (status, colour) = if app.deleting {
+        ("Delete this transcript? It can't be undone.", RED)
+    } else {
+        (app.status.0.as_str(), app.status.1)
+    };
     out.extend(
-        textwrap::wrap(&app.status.0, width)
+        textwrap::wrap(status, width)
             .into_iter()
-            .map(|l| Line::from(l.into_owned()).fg(app.status.1)),
+            .map(|l| Line::from(l.into_owned()).fg(colour)),
     );
     out
 }
 
-/// The keys, with smaller gaps on a narrow screen, then without Scroll,
-/// then just Quit, so Quit is never cut off.
-fn keys_line(width: usize) -> Line<'static> {
-    let key = Style::new().fg(INK).bg(MUTED).add_modifier(Modifier::BOLD);
-    let build = |gap: usize, scroll: bool| {
-        let mut spans = Vec::new();
-        for (k, what) in [
-            ("c", "Copy"),
-            ("s", "Save"),
-            ("↑↓", "Scroll"),
-            ("q", "Quit"),
-        ] {
-            if what == "Scroll" && !scroll {
-                continue;
-            }
-            spans.push(Span::styled(format!(" {k} "), key));
-            spans.push(Span::raw(format!(" {what}{}", " ".repeat(gap))));
-        }
-        Line::from(spans)
+/// A saved transcript's keys. Scroll goes first on a narrow screen, then what
+/// can be done again elsewhere.
+fn saved_keys(app: &App, width: usize) -> Line<'static> {
+    if app.deleting {
+        return keys_to_fit(
+            &[
+                &[(ENTER, "Delete"), ("Esc", "Keep"), ("q", "Quit")],
+                &[(ENTER, "Delete"), ("Esc", "Keep")],
+            ],
+            width,
+        );
+    }
+    let (copy, save, scroll) = (("c", "Copy"), ("s", "Save"), ("↑↓", "Scroll"));
+    let (next, delete, quit) = (("n", "Next match"), ("d", "Delete"), ("q", "Quit"));
+    let out = if app.has_home {
+        vec![("Esc", "Back"), quit]
+    } else {
+        vec![quit]
     };
-    let roomy = build(3, true);
-    if roomy.width() <= width {
-        return roomy;
+    let does = if app.matches().is_some() {
+        vec![
+            vec![copy, save, scroll, next, delete],
+            vec![copy, save, next, delete],
+            vec![copy, save, ("n", "Next"), delete],
+            vec![copy, ("n", "Next"), delete],
+        ]
+    } else {
+        vec![
+            vec![copy, save, scroll, delete],
+            vec![copy, save, delete],
+            vec![copy, delete],
+        ]
+    };
+    // The first way out is on it whatever else there's room for.
+    let mut choices: Vec<_> = does.iter().map(|d| [d.as_slice(), &out].concat()).collect();
+    choices.extend(
+        does.iter()
+            .skip(2)
+            .map(|d| [d.as_slice(), &out[..1]].concat()),
+    );
+    choices.push(out[..1].to_vec());
+    let choices: Vec<&[(&str, &str)]> = choices.iter().map(Vec::as_slice).collect();
+    keys_to_fit(&choices, width)
+}
+
+/// The keys, with smaller gaps on a narrow screen, then without Scroll,
+/// then just the ways out, so Quit is never cut off.
+fn keys_line(width: usize, has_home: bool) -> Line<'static> {
+    if !has_home {
+        return keys_to_fit(
+            &[
+                &[
+                    ("c", "Copy"),
+                    ("s", "Save"),
+                    ("↑↓", "Scroll"),
+                    ("q", "Quit"),
+                ],
+                &[("c", "Copy"), ("s", "Save"), ("q", "Quit")],
+                &[("q", "Quit")],
+            ],
+            width,
+        );
     }
-    let tight = build(1, true);
-    if tight.width() <= width {
-        return tight;
-    }
-    let fewer = build(1, false);
-    if fewer.width() <= width {
-        return fewer;
-    }
-    Line::from(vec![Span::styled(" q ", key), Span::raw(" Quit")])
+    keys_to_fit(
+        &[
+            &[
+                ("c", "Copy"),
+                ("s", "Save"),
+                ("↑↓", "Scroll"),
+                ("Esc", "Back"),
+                ("q", "Quit"),
+            ],
+            &[("c", "Copy"), ("s", "Save"), ("Esc", "Back"), ("q", "Quit")],
+            &[("Esc", "Back"), ("q", "Quit")],
+            &[("q", "Quit")],
+        ],
+        width,
+    )
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -764,11 +1130,36 @@ fn draw(f: &mut Frame, app: &mut App) {
         video_area,
     );
 
-    let words = format!("{} words", text::thousands(app.t.words()));
-    let body = boxed("TRANSCRIPT", Some(words));
+    let note = match app.matches() {
+        Some(m) => {
+            let n = text::thousands(m.at.len());
+            let at = text::thousands(app.at_match + 1);
+            let matches = if m.at.len() == 1 { "match" } else { "matches" };
+            format!("{at} of {n} {matches} for {}", m.said)
+        }
+        None => format!("{} words", text::thousands(app.t.words())),
+    };
+    // With no room for the model, the warning goes on the edge, after the
+    // note if there's room for both, or instead of it: the note is about the
+    // words, which may not make sense.
+    let room = width.saturating_sub(14);
+    let wide = textwrap::core::display_width;
+    let warning = (compact && app.opts.unknown_language).then_some(UNKNOWN_LANGUAGE_SHORT);
+    let body = match warning {
+        Some(w) if wide(&note) + wide(" · ") + wide(w) <= room => {
+            boxed_warning("TRANSCRIPT", Some(note), Some(w))
+        }
+        Some(w) if wide(w) <= room => boxed_warning("TRANSCRIPT", None, Some(w)),
+        _ => boxed("TRANSCRIPT", Some(cut(&note, room))),
+    };
     let inner = body.inner(body_area);
     app.rewrap(inner.width);
+    // A different height moves it too.
+    app.go_to_match |= app.on_match && app.page != inner.height as usize;
     app.page = inner.height as usize;
+    if std::mem::take(&mut app.go_to_match) {
+        app.scroll_to_match();
+    }
     app.scroll = app.scroll.min(app.max_scroll());
     let pct = if app.max_scroll() == 0 {
         100
@@ -780,26 +1171,68 @@ fn draw(f: &mut Frame, app: &mut App) {
         .iter()
         .skip(app.scroll)
         .take(inner.height as usize)
-        .map(|(l, heading)| {
-            if *heading {
-                Line::from(l.as_str()).bold()
-            } else {
-                Line::from(l.as_str())
-            }
-        })
+        .map(|l| l.line(app.at_match))
         .collect();
     let body = body.title_bottom(Line::from(format!(" {pct}% ")).right_aligned().fg(MUTED));
     f.render_widget(Paragraph::new(visible).block(body), body_area);
 
-    f.render_widget(
-        Paragraph::new(keys_line(keys_area.width as usize)),
-        keys_area,
-    );
+    let keys = if app.from_history.is_some() {
+        saved_keys(app, keys_area.width as usize)
+    } else {
+        keys_line(keys_area.width as usize, app.has_home)
+    };
+    f.render_widget(Paragraph::new(keys), keys_area);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a plain Enter, pressed on its own, deletes.
+    #[test]
+    fn only_a_plain_enter_deletes() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert!(deletes(&enter, true));
+        assert!(!deletes(&enter, false));
+        for held in [
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT,
+        ] {
+            assert!(
+                !deletes(&KeyEvent::new(KeyCode::Enter, held), true),
+                "{held:?}"
+            );
+        }
+        assert!(!deletes(&KeyEvent::from(KeyCode::Char('y')), true));
+    }
+
+    /// Neither is left out when both went wrong, and each is said alone.
+    #[test]
+    fn what_went_wrong_at_the_end_is_all_said() {
+        let full = Some(Err("the disk is full".to_string()));
+        let (both, colour) = said_when_finished(Some(false), &full);
+        assert!(
+            both.contains("Couldn't copy") && both.contains("press c"),
+            "{both}"
+        );
+        assert!(both.contains("save: the disk is full"), "{both}");
+        assert_eq!(colour, RED);
+        let (saving, _) = said_when_finished(Some(true), &full);
+        assert_eq!(saving, format!("{CROSS} Couldn't save: the disk is full"));
+        let (copying, colour) = said_when_finished(Some(false), &None);
+        assert_eq!(copying, "! Couldn't copy. Press c to try again");
+        assert_eq!(colour, AMBER);
+        let here = Some(Ok(PathBuf::from("/tmp/A video.txt")));
+        let (both_went, colour) = said_when_finished(Some(true), &here);
+        assert!(
+            both_went.starts_with(&format!("{TICK} Copied to your clipboard, saved to ")),
+            "{both_went}"
+        );
+        assert_eq!(colour, GREEN);
+        assert_eq!(said_when_finished(None, &None).0, "Press c to copy");
+    }
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -817,8 +1250,19 @@ mod tests {
         }
     }
 
-    /// The screen as text, `w` columns by `h` rows.
+    /// The screen as text, `w` columns by `h` rows, started with a link.
     fn screen(t: &Transcript, trail: Trail, took: Option<f64>, w: u16, h: u16) -> String {
+        screen_from(t, trail, took, w, h, false)
+    }
+
+    fn screen_from(
+        t: &Transcript,
+        trail: Trail,
+        took: Option<f64>,
+        w: u16,
+        h: u16,
+        has_home: bool,
+    ) -> String {
         let opts = Options {
             text_only: false,
             timestamps: false,
@@ -826,26 +1270,38 @@ mod tests {
             transcribed_in: took,
             save_dir: None,
             saved: None,
+            unknown_language: false,
         };
         let mut app = App {
             t,
             opts,
+            from_history: None,
+            at_match: 0,
+            go_to_match: true,
+            on_match: false,
+            deleting: false,
             scroll: 0,
             wrapped_for: 0,
             lines: Vec::new(),
             page: 1,
-            status: ("✓ Copied to your clipboard".into(), GREEN),
+            status: (format!("{TICK} Copied to your clipboard"), GREEN),
+            copied: true,
             saved_here: None,
+            has_home,
         };
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
         as_text(&term)
     }
 
-    /// The live screen as text, `w` columns by `h` rows.
+    /// The live screen as text, `w` columns by `h` rows, started with a link.
     fn working_screen(live: &Live, w: u16, h: u16) -> String {
+        working_screen_from(live, w, h, false)
+    }
+
+    fn working_screen_from(live: &Live, w: u16, h: u16, has_home: bool) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw_working(f, live, 0)).unwrap();
+        term.draw(|f| draw_working(f, live, 0, has_home)).unwrap();
         as_text(&term)
     }
 
@@ -873,6 +1329,7 @@ mod tests {
     /// Made on this Mac: two places tried, three stages done, loading.
     fn listening() -> Live {
         Live {
+            going: Going::Yes,
             title: Some("How bridges hold themselves up".into()),
             channel: Some("Channel name".into()),
             duration: Some(900.0),
@@ -905,17 +1362,91 @@ mod tests {
             "VIDEO",
             "Looking up the video…",
             "CREATING THE TRANSCRIPT",
-            "1 ○ Human-written captions",
+            "1 ○ The video's own captions",
             "waiting",
-            "3 ○ Listening on this Mac",
+            concat!("3 ○ Listening on ", here!()),
             "if needed",
-            "working…",
-            "The transcript appears here when it's ready.",
-            "q  Stop",
+            "q  Stop and quit",
         ] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
         assert!(!s.contains("Model:"), "{s}");
+    }
+
+    #[test]
+    fn there_is_no_transcript_box_until_there_is_a_transcript() {
+        for (w, h) in [(59, 40), (100, 40), (59, 18)] {
+            for live in [Live::default(), listening()] {
+                let s = working_screen_from(&live, w, h, true);
+                assert!(!s.contains("─ TRANSCRIPT "), "{s}");
+                assert!(!s.contains("working…"), "{s}");
+                // The keys are just under the VIDEO box, and nothing's below.
+                let rows: Vec<&str> = s.lines().collect();
+                let keys = video_box_rows(&s);
+                assert!(rows[keys].contains("Esc  Stop and go back"), "{s}");
+                assert!(rows[keys].contains("q  Stop and quit"), "{s}");
+                assert!(rows[keys + 1..].iter().all(|r| r.trim().is_empty()), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn started_with_a_link_there_is_nowhere_to_go_back_to() {
+        let s = working_screen(&listening(), 59, 40);
+        assert!(!s.contains("go back"), "{s}");
+        let t = transcript(Source::AutoCaptions("en".into()));
+        let s = screen(&t, youtube_trail(), None, 59, 40);
+        assert!(!s.contains("Back"), "{s}");
+        assert!(s.contains("q  Quit"), "{s}");
+    }
+
+    #[test]
+    fn started_from_home_the_finished_screen_goes_back() {
+        let t = transcript(Source::AutoCaptions("en".into()));
+        for w in [59, 100] {
+            let s = screen_from(&t, youtube_trail(), None, w, 40, true);
+            for want in ["c  Copy", "s  Save", "Scroll", "Esc  Back", "q  Quit"] {
+                assert!(s.contains(want), "missing {want:?} in:\n{s}");
+            }
+        }
+        for w in [24, 12] {
+            let s = screen_from(&t, youtube_trail(), None, w, 40, true);
+            assert!(s.contains("q  Quit"), "{s}");
+        }
+    }
+
+    #[test]
+    fn while_it_stops_the_keys_say_so() {
+        let mut live = listening();
+        live.going = Going::Stopping;
+        let s = working_screen_from(&live, 59, 40, true);
+        assert!(s.contains("Stopping…"), "{s}");
+        assert!(!s.contains("go back"), "{s}");
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn q_always_quits_and_esc_goes_back_only_if_there_is_somewhere() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for has_home in [true, false] {
+            for quit in [press(KeyCode::Char('q')), ctrl_c] {
+                assert_eq!(working_key(&quit, has_home), WorkingKey::Quit);
+                assert_eq!(leaving(&quit, has_home), Some(Left::Quit));
+            }
+            for other in [KeyCode::Char('c'), KeyCode::Enter, KeyCode::Down] {
+                assert_eq!(working_key(&press(other), has_home), WorkingKey::Other);
+                assert_eq!(leaving(&press(other), has_home), None);
+            }
+        }
+        for back in [KeyCode::Esc, KeyCode::Backspace] {
+            assert_eq!(working_key(&press(back), true), WorkingKey::Back);
+            assert_eq!(working_key(&press(back), false), WorkingKey::Quit);
+            assert_eq!(leaving(&press(back), true), Some(Left::Back));
+            assert_eq!(leaving(&press(back), false), Some(Left::Quit));
+        }
     }
 
     #[test]
@@ -933,9 +1464,9 @@ mod tests {
         live.sources[1] = SourceState::Checking;
         let s = working_screen(&live, 59, 40);
         for want in [
-            "1 ✗ Human-written captions",
+            concat!("1 ", cross!(), " The video's own captions"),
             "none",
-            "2 ⠋ YouTube's automatic transcript",
+            concat!("2 ", spin0!(), " YouTube's automatic transcript"),
             "checking…",
             "Channel name · 15:00",
         ] {
@@ -948,19 +1479,19 @@ mod tests {
     fn listening_on_this_mac_shows_every_stage_and_one_spinner() {
         let s = working_screen(&listening(), 59, 40);
         for want in [
-            "3 ⠋ Listening on this Mac",
+            concat!("3 ", spin0!(), " Listening on ", here!()),
             "step 3 of 5",
             "Model: NVIDIA Parakeet 0.6B, English",
-            "✓ Downloaded audio",
+            concat!(tick!(), " Downloaded audio"),
             "12 MB",
-            "✓ Prepared audio",
+            concat!(tick!(), " Prepared audio"),
             "▸ Loading speech model",
             "○ Transcribe",
             "○ Copy to your clipboard",
         ] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
-        assert_eq!(s.matches('⠋').count(), 1, "{s}");
+        assert_eq!(s.matches(SPINNER[0]).count(), 1, "{s}");
     }
 
     #[test]
@@ -973,7 +1504,7 @@ mod tests {
         };
         let wide = video_box_rows(&working_screen(&live, 59, 40));
         let s = working_screen(&live, 45, 40);
-        for want in ["▸ Transcribing", "40%", "step 4 of 5", "ready.", "q  Stop"] {
+        for want in ["▸ Transcribing", "40%", "step 4 of 5", "q  Stop and quit"] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
         // Only the sources whose result moved underneath add rows.
@@ -1009,22 +1540,12 @@ mod tests {
     }
 
     #[test]
-    fn cut_ends_with_an_ellipsis_only_when_it_cuts() {
-        assert_eq!(cut("Wes Roth", 20), "Wes Roth");
-        assert_eq!(cut("Wes Roth", 8), "Wes Roth");
-        assert_eq!(cut("Wes Roth", 7), "Wes Ro…");
-        // No space left dangling before the "…".
-        assert_eq!(cut("Wes Roth", 5), "Wes…");
-        assert_eq!(cut("Wes Roth", 0), "…");
-    }
-
-    #[test]
     fn a_short_screen_still_shows_every_stage_and_stop() {
-        let s = working_screen(&listening(), 59, 18);
+        let s = working_screen(&listening(), 59, 14);
         for want in [
             "▸ Loading speech model",
             "○ Copy to your clipboard",
-            "q  Stop",
+            "q  Stop and quit",
         ] {
             assert!(s.contains(want), "missing {want:?} in:\n{s}");
         }
@@ -1043,12 +1564,12 @@ mod tests {
         for want in [
             "VIDEO",
             "TRANSCRIPTION TAKEN FROM",
-            "1 ✗ Human-written captions",
-            "2 ✓ YouTube's automatic transcript (en)",
+            concat!("1 ", cross!(), " The video's own captions"),
+            concat!("2 ", tick!(), " YouTube's automatic transcript (en)"),
             "USED",
-            "3 – Listening on this Mac",
+            concat!("3 – Listening on ", here!()),
             "not needed",
-            "✓ Copied to your clipboard",
+            concat!(tick!(), " Copied to your clipboard"),
             "TRANSCRIPT",
             "9 words",
             "A bridge is always doing two jobs at once.",
@@ -1072,7 +1593,7 @@ mod tests {
         for want in [
             "CREATED USING",
             "no punctuation",
-            "3 ✓ Listening on this Mac",
+            concat!("3 ", tick!(), " Listening on ", here!()),
             "Model: NVIDIA Parakeet 0.6B, English",
             "Transcribed 15:00 of audio in 0:30",
         ] {
@@ -1172,5 +1693,731 @@ mod tests {
         let inside = bottom - top - 1;
         assert!(inside >= 4, "{s}");
         assert!(s.contains("USED"), "{s}");
+    }
+
+    /// A saved one, on the finished screen. `delete` says how deleting went.
+    struct SavedOne {
+        t: Transcript,
+        matches: Vec<(usize, Range<usize>)>,
+        said: &'static str,
+        timestamps: bool,
+        has_home: bool,
+        delete: Result<(), String>,
+    }
+
+    impl SavedOne {
+        fn new() -> SavedOne {
+            let mut t = transcript(Source::AutoCaptions("en".into()));
+            let para = |start, text: &str| text::Block::Para {
+                start,
+                text: text.into(),
+            };
+            t.blocks = vec![
+                text::Block::Heading("What cables are for".into()),
+                para(
+                    0.0,
+                    "So the first question an engineer asks is where the weight wants to go. On a beam bridge it presses straight down into the piers.",
+                ),
+                para(
+                    190.0,
+                    "Suspension bridges turn the whole idea around. The deck hangs from cables, the cables pull on the towers, and the towers push the load down into the rock.",
+                ),
+                para(400.0, &"Wind is the part people forget. ".repeat(40)),
+                para(700.0, "And that is why the cables matter."),
+            ];
+            SavedOne {
+                matches: find(&t, "cables"),
+                t,
+                said: "\"cables\"",
+                timestamps: false,
+                has_home: true,
+                delete: Ok(()),
+            }
+        }
+
+        fn with<T>(&self, then: impl FnOnce(&mut App) -> T) -> T {
+            let mut delete = || self.delete.clone();
+            let mut app = App {
+                t: &self.t,
+                opts: Options {
+                    text_only: false,
+                    timestamps: self.timestamps,
+                    trail: Trail {
+                        captions: Outcome::NotNeeded,
+                        auto: Outcome::Used,
+                        mac: Outcome::NotNeeded,
+                    },
+                    transcribed_in: None,
+                    save_dir: None,
+                    saved: None,
+                    unknown_language: false,
+                },
+                from_history: Some(FromHistory {
+                    when: "Mon 23rd November 2026, 15:02".into(),
+                    model: None,
+                    matches: Some(Matches {
+                        said: self.said.into(),
+                        at: self.matches.clone(),
+                    }),
+                    delete: &mut delete,
+                }),
+                at_match: 0,
+                go_to_match: true,
+                on_match: false,
+                deleting: false,
+                scroll: 0,
+                wrapped_for: 0,
+                lines: Vec::new(),
+                page: 1,
+                status: (format!("{TICK} Copied to your clipboard"), GREEN),
+                copied: true,
+                saved_here: None,
+                has_home: self.has_home,
+            };
+            then(&mut app)
+        }
+    }
+
+    /// Every place with this word in it.
+    fn find(t: &Transcript, word: &str) -> Vec<(usize, Range<usize>)> {
+        let mut at = Vec::new();
+        for (i, block) in t.blocks.iter().enumerate() {
+            at.extend(
+                block
+                    .words()
+                    .match_indices(word)
+                    .map(|(from, _)| (i, from..from + word.len())),
+            );
+        }
+        at
+    }
+
+    /// The screen, and what's on it in amber: on its own, and behind words.
+    fn drawn(app: &mut App, w: u16, h: u16) -> (String, String, String) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let all = || (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let amber = all()
+            .filter(|at| buf[*at].fg == AMBER)
+            .map(|at| buf[at].symbol())
+            .collect();
+        let behind = all()
+            .filter(|at| buf[*at].bg == AMBER)
+            .map(|at| buf[at].symbol())
+            .collect();
+        (as_text(&term), amber, behind)
+    }
+
+    #[test]
+    fn a_saved_one_says_so_and_shows_only_where_it_came_from() {
+        let mut one = SavedOne::new();
+        one.matches.clear();
+        one.with(|app| {
+            let (s, _, _) = drawn(app, 59, 40);
+            for want in [
+                "How bridges hold themselves up",
+                "Channel name · 15:00",
+                "From your history: Mon 23rd November 2026, 15:02",
+                "TRANSCRIPTION TAKEN FROM",
+                concat!("2 ", tick!(), " YouTube's automatic transcript (en)"),
+                "USED",
+                "Copied to your clipboard",
+                // Found by its title alone, or not by a search at all.
+                "words",
+                "Delete",
+                "Back",
+                "Quit",
+            ] {
+                assert!(s.contains(want), "missing {want:?} in:\n{s}");
+            }
+            for not in ["own captions", "Listening on", "Next match", "matches"] {
+                assert!(!s.contains(not), "{not:?} in:\n{s}");
+            }
+        });
+    }
+
+    /// One made by listening here, to a video of unknown language: just
+    /// made (`saved` false) or opened from the history.
+    fn unknown_language(app: &mut App, saved: bool) {
+        app.opts.trail.auto = Outcome::NotNeeded;
+        app.opts.trail.mac = Outcome::Used;
+        app.opts.unknown_language = true;
+        app.from_history.as_mut().unwrap().matches = None;
+        if !saved {
+            app.from_history = None;
+        }
+    }
+
+    const UNKNOWN: &str = "! YouTube didn't say the language; the model only understands English";
+    const UNKNOWN_NARROW: &str = "! Language not given; English-only model";
+    const UNKNOWN_SHORT: &str = "! language unknown";
+
+    #[test]
+    fn an_unknown_language_is_warned_about_under_the_model() {
+        for saved in [false, true] {
+            let one = SavedOne::new();
+            one.with(|app| {
+                unknown_language(app, saved);
+                for (w, h, want) in [
+                    (80, 24, UNKNOWN),
+                    (100, 30, UNKNOWN),
+                    (50, 30, UNKNOWN_NARROW),
+                ] {
+                    let (s, amber, _) = drawn(app, w, h);
+                    let rows: Vec<&str> = s.lines().collect();
+                    let model = rows.iter().position(|r| r.contains("Parakeet")).unwrap();
+                    assert!(rows[model + 1].contains(want), "{saved} {w}x{h}:\n{s}");
+                    assert_eq!(s.matches('!').count(), 1, "{saved} {w}x{h}:\n{s}");
+                    assert_eq!(
+                        amber.replace(' ', ""),
+                        want.replace(' ', ""),
+                        "{saved} {w}x{h}:\n{s}"
+                    );
+                    let top = rows.iter().find(|r| r.contains("TRANSCRIPT")).unwrap();
+                    assert!(!top.contains("language"), "{saved} {w}x{h}:\n{s}");
+                }
+            });
+        }
+    }
+
+    /// Too narrow for either: the narrow one wraps, and none of it is lost.
+    #[test]
+    fn a_very_narrow_screen_wraps_the_warning() {
+        let one = SavedOne::new();
+        one.with(|app| {
+            unknown_language(app, false);
+            let (s, amber, _) = drawn(app, 30, 40);
+            assert_eq!(
+                amber.replace(' ', ""),
+                UNKNOWN_NARROW.replace(' ', ""),
+                "{s}"
+            );
+        });
+    }
+
+    /// A short screen leaves the model out, so the warning goes on the
+    /// TRANSCRIPT box's top edge, after what's there, and takes no row.
+    #[test]
+    fn a_short_screen_warns_on_the_transcript_s_edge() {
+        for saved in [false, true] {
+            for h in [16, 13] {
+                let one = SavedOne::new();
+                let shown = |warn: bool| {
+                    one.with(|app| {
+                        unknown_language(app, saved);
+                        app.opts.unknown_language = warn;
+                        drawn(app, 50, h)
+                    })
+                };
+                let (s, amber, _) = shown(true);
+                let (without, _, _) = shown(false);
+                let words = text::thousands(one.t.words());
+                let top = s.lines().find(|r| r.contains("TRANSCRIPT")).unwrap();
+                let edge = format!("TRANSCRIPT  {words} words · {UNKNOWN_SHORT} ─");
+                assert!(top.contains(&edge), "{saved} {h}:\n{s}");
+                assert_eq!(
+                    amber.replace(' ', ""),
+                    UNKNOWN_SHORT.replace(' ', ""),
+                    "{saved} {h}:\n{s}"
+                );
+                assert!(!s.contains("Parakeet"), "{saved} {h}:\n{s}");
+                // Nothing else moved.
+                let rest = |s: &str| -> Vec<String> {
+                    s.lines()
+                        .filter(|r| !r.contains("TRANSCRIPT"))
+                        .map(String::from)
+                        .collect()
+                };
+                assert_eq!(rest(&s), rest(&without), "{saved} {h}:\n{s}");
+            }
+        }
+    }
+
+    /// Room for the warning but not for what's there too: the warning, as
+    /// what's there is about the words, which may not make sense.
+    #[test]
+    fn a_short_narrow_screen_keeps_the_warning_on_the_edge() {
+        let one = SavedOne::new();
+        one.with(|app| {
+            unknown_language(app, true);
+            let (s, amber, _) = drawn(app, 36, 16);
+            let top = s.lines().find(|r| r.contains("TRANSCRIPT")).unwrap();
+            assert!(
+                top.contains(&format!("TRANSCRIPT  {UNKNOWN_SHORT} ─")),
+                "{s}"
+            );
+            assert_eq!(
+                amber.replace(' ', ""),
+                UNKNOWN_SHORT.replace(' ', ""),
+                "{s}"
+            );
+        });
+    }
+
+    /// Opened from a search on a short screen: the matches and the warning
+    /// when there's room for both, else the warning, else what was there.
+    #[test]
+    fn a_short_screen_from_a_search_keeps_what_fits_on_the_edge() {
+        for (w, matches, warned) in [(100, true, true), (50, false, true), (35, true, false)] {
+            let one = SavedOne::new();
+            one.with(|app| {
+                let found = app.from_history.as_mut().unwrap().matches.take();
+                unknown_language(app, true);
+                app.from_history.as_mut().unwrap().matches = found;
+                let (s, amber, _) = drawn(app, w, 16);
+                let top = s.lines().find(|r| r.contains("TRANSCRIPT")).unwrap();
+                assert_eq!(top.contains("of 4 matches"), matches, "{w}:\n{s}");
+                assert_eq!(top.contains(UNKNOWN_SHORT), warned, "{w}:\n{s}");
+                assert!(!s.contains("Parakeet"), "{w}:\n{s}");
+                if !warned {
+                    assert!(!s.contains('!'), "{w}:\n{s}");
+                    assert!(top.contains("1 of 4"), "{w}:\n{s}");
+                    assert!(!amber.contains('!'), "{w}:\n{s}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_known_language_is_not_warned_about() {
+        for saved in [false, true] {
+            for (w, h) in [(80, 24), (50, 30), (50, 16)] {
+                let one = SavedOne::new();
+                one.with(|app| {
+                    unknown_language(app, saved);
+                    app.opts.unknown_language = false;
+                    let (s, amber, _) = drawn(app, w, h);
+                    assert!(!s.contains('!'), "{saved} {w}x{h}:\n{s}");
+                    assert!(!s.contains("language"), "{saved} {w}x{h}:\n{s}");
+                    assert_eq!(amber, "", "{saved} {w}x{h}:\n{s}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn one_made_here_names_the_model_that_made_it() {
+        let one = SavedOne::new();
+        one.with(|app| {
+            app.opts.trail.auto = Outcome::NotNeeded;
+            app.opts.trail.mac = Outcome::Used;
+            for (model, want) in [
+                (transcribe::MODEL, MODEL[0]),
+                ("an-older-model", "Model: an-older-model"),
+            ] {
+                app.from_history.as_mut().unwrap().model = Some(model.into());
+                let (s, _, _) = drawn(app, 59, 40);
+                assert!(s.contains(want), "{s}");
+                assert!(s.contains("CREATED USING"), "{s}");
+            }
+        });
+    }
+
+    #[test]
+    fn opens_at_the_first_match_and_n_goes_to_the_next() {
+        for (w, h, timestamps) in [
+            (59, 40, false),
+            (59, 24, true),
+            (100, 30, true),
+            (30, 20, false),
+        ] {
+            let one = SavedOne {
+                timestamps,
+                ..SavedOne::new()
+            };
+            assert_eq!(one.matches.len(), 4);
+            one.with(|app| {
+                for at in [1, 2, 3, 4, 1] {
+                    let (s, amber, behind) = drawn(app, w, h);
+                    if w >= 59 {
+                        let note = format!("{at} of 4 matches for \"cables\"");
+                        assert!(s.contains(&note), "{s}");
+                    }
+                    // The one gone to stands out, and is in view.
+                    assert_eq!(behind, "cables", "{w}x{h}, {at}: {s}");
+                    let others = amber.matches("cables").count();
+                    assert_eq!(amber.len(), others * "cables".len(), "{amber}");
+                    app.next_match();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_match_stays_in_view_when_the_window_changes_until_it_is_scrolled_away_from() {
+        let one = SavedOne::new();
+        one.with(|app| {
+            for _ in 0..3 {
+                app.next_match();
+            }
+            for (w, h) in [(100, 24), (30, 24), (59, 14), (59, 40), (24, 16), (100, 30)] {
+                let (s, _, behind) = drawn(app, w, h);
+                assert_eq!(behind, "cables", "{w}x{h}: {s}");
+            }
+            // Scrolled away from, it stays where it was put.
+            app.scroll_by(isize::MIN / 2);
+            assert_eq!(app.scroll, 0);
+            for (w, h) in [(30, 24), (59, 24)] {
+                drawn(app, w, h);
+                assert_eq!(app.scroll, 0, "{w}x{h}");
+            }
+            // And back to it.
+            app.next_match();
+            app.at_match = 3;
+            app.go_to_match = true;
+            assert_eq!(drawn(app, 59, 24).2, "cables");
+        });
+    }
+
+    /// Each on its own: a different width wraps what's above it differently,
+    /// and a different height leaves less room to show it in.
+    #[test]
+    fn the_match_stays_in_view_when_only_one_of_them_changes() {
+        let mut one = SavedOne::new();
+        let para = |text: String| text::Block::Para { start: 0.0, text };
+        one.t.blocks = vec![
+            para("Wind is the part people forget. ".repeat(60)),
+            para("The cables matter.".into()),
+            para("Wind is the part people forget. ".repeat(60)),
+        ];
+        one.matches = find(&one.t, "cables");
+        for (from, to) in [
+            ((99, 30), (60, 30)),
+            ((60, 30), (99, 30)),
+            ((80, 50), (80, 21)),
+            ((80, 21), (80, 50)),
+        ] {
+            one.with(|app| {
+                for (w, h) in [from, to] {
+                    let (s, _, behind) = drawn(app, w, h);
+                    assert_eq!(behind, "cables", "{w}x{h}: {s}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn thousands_of_matches_do_not_take_long() {
+        let mut one = SavedOne::new();
+        let para = |start| text::Block::Para {
+            start,
+            text: "cables and cables ".repeat(20),
+        };
+        one.t.blocks = (0..1500).map(|i| para(i as f32)).collect();
+        one.matches = find(&one.t, "cables");
+        assert_eq!(one.matches.len(), 60_000);
+        one.with(|app| {
+            let started = Instant::now();
+            for w in [59, 60, 61] {
+                drawn(app, w, 40);
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[test]
+    fn a_match_across_two_lines_is_lit_on_both() {
+        let mut one = SavedOne::new();
+        one.matches = find(&one.t, "presses straight down into the piers");
+        one.said = "\"presses straight down into the piers\"";
+        for w in 20..80 {
+            one.with(|app| {
+                let (s, _, behind) = drawn(app, w, 60);
+                let words: String = behind.split_whitespace().collect();
+                assert_eq!(words, "pressesstraightdownintothepiers", "{w}: {s}");
+            });
+        }
+    }
+
+    /// Lines split again for emoji drawn wider than they're counted still have
+    /// the match lit where it is.
+    #[test]
+    fn a_match_among_wide_emoji_is_lit_where_it_is() {
+        let mut one = SavedOne::new();
+        one.t.blocks = vec![text::Block::Para {
+            start: 0.0,
+            text: "I love it ❤️❤️❤️❤️ and 1️⃣ more ⚠️ as the deck hangs from cables 👍 ❤️❤️ too."
+                .into(),
+        }];
+        one.matches = find(&one.t, "deck hangs from cables");
+        one.said = "\"deck hangs from cables\"";
+        for w in 20..60 {
+            one.with(|app| {
+                let (s, _, behind) = drawn(app, w, 40);
+                let words: String = behind.split_whitespace().collect();
+                assert_eq!(words, "deckhangsfromcables", "{w}: {s}");
+            });
+        }
+    }
+
+    #[test]
+    fn one_match_is_not_called_matches() {
+        let mut one = SavedOne::new();
+        one.matches.truncate(1);
+        one.with(|app| {
+            let (s, _, _) = drawn(app, 59, 40);
+            assert!(s.contains("1 of 1 match for"), "{s}");
+            app.next_match();
+            assert_eq!(app.at_match, 0);
+        });
+        // A long search doesn't push the box's corner off.
+        one.said = "\"a very long thing to have searched for, far too long for a phone\"";
+        one.with(|app| {
+            let (s, _, _) = drawn(app, 59, 40);
+            let top = s.lines().find(|l| l.contains("TRANSCRIPT ")).unwrap();
+            assert!(top.trim_end().ends_with('╮') && top.contains('…'), "{s}");
+        });
+    }
+
+    #[test]
+    fn deleting_asks_first() {
+        let one = SavedOne::new();
+        one.with(|app| {
+            app.deleting = true;
+            for w in [30, 59, 100] {
+                let (s, _, _) = drawn(app, w, 40);
+                let words: Vec<&str> = s.split_whitespace().filter(|w| *w != "│").collect();
+                let words = words.join(" ");
+                assert!(
+                    words.contains("Delete this transcript? It can't be undone."),
+                    "{s}"
+                );
+                assert!(s.contains("Delete") && s.contains("Keep"), "{s}");
+                assert!(!s.contains("Copied to"), "{s}");
+            }
+            assert!(app.delete());
+        });
+        let one = SavedOne {
+            delete: Err("another program is using it".into()),
+            ..one
+        };
+        one.with(|app| {
+            app.deleting = true;
+            assert!(!app.delete());
+            let (s, _, _) = drawn(app, 59, 40);
+            assert!(s.contains("Couldn't delete it: another program is"), "{s}");
+            assert!(s.contains("Back"), "{s}");
+        });
+    }
+
+    #[test]
+    fn a_saved_ones_keys_fit_and_the_way_out_is_always_there() {
+        for has_home in [true, false] {
+            for found in [true, false] {
+                let mut one = SavedOne {
+                    has_home,
+                    ..SavedOne::new()
+                };
+                if !found {
+                    one.matches.clear();
+                }
+                one.with(|app| {
+                    for w in 12..120 {
+                        let line = saved_keys(app, w);
+                        let keys = line.to_string();
+                        assert!(line.width() <= w || w < 20, "{w}: {keys}");
+                        let out = if has_home { "Back" } else { "Quit" };
+                        assert!(keys.contains(out), "{w}: {keys}");
+                        assert!(has_home || !keys.contains("Back"), "{keys}");
+                    }
+                    // On a phone, everything but Scroll.
+                    let keys = saved_keys(app, 59).to_string();
+                    for key in ["Copy", "Save", "Delete", "Quit"] {
+                        assert!(keys.contains(key), "{keys}");
+                    }
+                    assert_eq!(keys.contains("Next"), found, "{keys}");
+                    let all = saved_keys(app, 100).to_string();
+                    assert!(all.contains("Scroll") && all.contains("Save"), "{all}");
+                });
+            }
+        }
+    }
+
+    fn made_here() -> Trail {
+        Trail {
+            captions: Outcome::Nothing("none"),
+            auto: Outcome::Nothing("no punctuation"),
+            mac: Outcome::Used,
+        }
+    }
+
+    #[test]
+    fn the_model_s_language_is_never_cut_off() {
+        for w in 24..=70 {
+            let s = working_screen(&listening(), w, 60);
+            let flat = s.replace(['│', '\n'], " ");
+            assert!(flat.contains("English"), "{w}:\n{s}");
+        }
+        // On one line where there's room, with less said on a phone.
+        for (w, want) in [
+            (59, "Model: NVIDIA Parakeet 0.6B, English"),
+            (40, "Model: Parakeet 0.6B, English"),
+            (30, "Parakeet 0.6B, English"),
+        ] {
+            let s = working_screen(&listening(), w, 60);
+            assert!(s.contains(want), "missing {want:?} at {w} in:\n{s}");
+        }
+    }
+
+    #[test]
+    fn how_long_it_took_is_never_cut_off() {
+        let mut t = transcript(Source::Parakeet);
+        t.duration = Some(5025.0);
+        for w in 26..=70 {
+            let s = screen(&t, made_here(), Some(161.0), w, 60);
+            assert!(s.contains("2:41"), "{w}:\n{s}");
+            assert!(s.contains("English"), "{w}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn the_first_copy_is_not_again() {
+        assert_eq!(copied_words(false), "Copied to your clipboard");
+        assert_eq!(copied_words(true), "Copied again");
+    }
+
+    /// Scrolled from top to bottom, at any width, the screen shows every
+    /// character of the transcript, in order, once.
+    #[test]
+    fn scrolling_shows_all_of_it_at_any_width() {
+        let mut t = transcript(Source::Parakeet);
+        let long = "pneumonoultramicroscopicsilicovolcanoconiosis";
+        let words = format!(
+            "So that that was very very good. It's $10,000, or 3.5% at 10:30am, on \
+             https://example.com/{long}?a=b&c=d#{long} — a well-known, twenty-first-century \
+             café, 日本語のテキスト 👍 “quoted” naïve e\u{301}toile ❤️❤️❤️❤️ and ⚠️ 1️⃣ 2️⃣ too. "
+        );
+        t.blocks = vec![
+            text::Block::Heading("A heading that is long enough to need wrapping".into()),
+            text::Block::Para {
+                start: 0.0,
+                text: words.repeat(4),
+            },
+            text::Block::Heading("The end".into()),
+            text::Block::Para {
+                start: 61.0,
+                text: format!("{long} and the very last words."),
+            },
+        ];
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        let want: String = t
+            .blocks
+            .iter()
+            .map(|b| match b {
+                text::Block::Heading(s) | text::Block::Para { text: s, .. } => squash(s),
+            })
+            .collect();
+        for (w, h) in [
+            (120, 40),
+            (80, 24),
+            (45, 30),
+            (40, 24),
+            (30, 20),
+            (24, 16),
+            (16, 14),
+        ] {
+            let opts = Options {
+                text_only: false,
+                timestamps: false,
+                trail: made_here(),
+                transcribed_in: None,
+                save_dir: None,
+                saved: None,
+                unknown_language: false,
+            };
+            let mut app = App {
+                t: &t,
+                opts,
+                scroll: 0,
+                wrapped_for: 0,
+                lines: Vec::new(),
+                page: 1,
+                from_history: None,
+                at_match: 0,
+                go_to_match: false,
+                on_match: false,
+                deleting: false,
+                status: (String::new(), GREEN),
+                copied: false,
+                saved_here: None,
+                has_home: false,
+            };
+            // Each line as it's drawn at the top of the box, and then, at the
+            // bottom, the rest of the box.
+            let mut seen = String::new();
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps < 1000, "never gets to the end: {w} by {h}");
+                // A new screen each time: this one leaves what was there
+                // before in the hidden half of a wide character.
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let s = as_text(&term);
+                let rows: Vec<&str> = s.lines().collect();
+                let top = rows.iter().position(|r| r.contains("TRANSCRIPT ")).unwrap();
+                let inside: Vec<String> = rows[top + 1..]
+                    .iter()
+                    .take_while(|r| !r.trim_start().starts_with('╰'))
+                    .map(|r| r.trim().trim_matches('│').to_string())
+                    .collect();
+                if app.scroll < app.max_scroll() {
+                    seen += &inside[0];
+                    app.scroll_by(1);
+                } else {
+                    seen += &inside.concat();
+                    break;
+                }
+            }
+            assert_eq!(squash(&seen), want, "{w} by {h}");
+        }
+    }
+
+    /// However narrow, no line is drawn wider than there's room for.
+    #[test]
+    fn lines_are_never_too_wide() {
+        let says = "I love this ❤️❤️❤️❤️ and 1️⃣ more word, ⚠️ 日本語 👍 at the end of it all.";
+        let mut t = transcript(Source::Parakeet);
+        t.blocks = vec![text::Block::Para {
+            start: 0.0,
+            text: says.into(),
+        }];
+        for width in 2..60 {
+            let mut app = App {
+                t: &t,
+                opts: Options {
+                    text_only: false,
+                    timestamps: false,
+                    trail: made_here(),
+                    transcribed_in: None,
+                    save_dir: None,
+                    saved: None,
+                    unknown_language: false,
+                },
+                scroll: 0,
+                wrapped_for: 0,
+                lines: Vec::new(),
+                page: 1,
+                from_history: None,
+                at_match: 0,
+                go_to_match: false,
+                on_match: false,
+                deleting: false,
+                status: (String::new(), GREEN),
+                copied: false,
+                saved_here: None,
+                has_home: false,
+            };
+            app.rewrap(width);
+            for line in &app.lines {
+                let line = &line.words;
+                let drawn = Line::from(line.as_str()).width();
+                assert!(drawn <= width as usize, "{line} is {drawn}, not {width}");
+            }
+            let all: String = app.lines.iter().map(|l| l.words.as_str()).collect();
+            let squash = |s: &str| s.split_whitespace().collect::<String>();
+            assert_eq!(squash(&all), squash(says));
+        }
     }
 }

@@ -10,12 +10,23 @@ pub const RED: &str = "\x1b[31m";
 pub const MUTED: &str = "\x1b[38;2;120;140;160m";
 pub const RESET: &str = "\x1b[0m";
 
+/// See `tick!` in main.rs.
+pub const TICK: &str = tick!();
+pub const CROSS: &str = cross!();
+
+/// A spinner's frames. Windows 10's console font has no braille, so Windows
+/// gets plain ones.
+#[cfg(not(windows))]
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+#[cfg(windows)]
+pub const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
+
 pub fn spinner(msg: impl Into<String>) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
     pb.set_style(
         ProgressStyle::with_template("{spinner:.cyan} {msg}")
             .expect("valid template")
-            .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
+            .tick_strings(&[SPINNER.as_slice(), &[" "]].concat()),
     );
     pb.set_message(msg.into());
     pb.enable_steady_tick(Duration::from_millis(100));
@@ -69,7 +80,7 @@ impl Glide {
 }
 
 pub fn done(pb: &ProgressBar, msg: impl AsRef<str>) {
-    finish(pb, format!("{GREEN}✓{RESET} {}", msg.as_ref()));
+    finish(pb, format!("{GREEN}{TICK}{RESET} {}", msg.as_ref()));
 }
 
 pub fn warn(pb: &ProgressBar, msg: impl AsRef<str>) {
