@@ -63,4 +63,4 @@ jobs:
             exit 1
           fi
       - name: Licence notices can be made
-        run: python3 .github/scripts/notices.py --fetch > /dev/null
+        run: python3 .github/scripts/notices.py > /dev/null

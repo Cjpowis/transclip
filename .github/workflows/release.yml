@@ -112,7 +112,7 @@ jobs:
             exit 1
           fi
       - name: Licence notices
-        run: python3 .github/scripts/notices.py --fetch > THIRD-PARTY-NOTICES.txt
+        run: python3 .github/scripts/notices.py > THIRD-PARTY-NOTICES.txt
       - name: Package
         run: |
           set -euo pipefail

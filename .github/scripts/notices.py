@@ -3,15 +3,16 @@
 
 Run from the repository root after the build (so Cargo has the sources):
 
-    python3 .github/scripts/notices.py [--fetch] > THIRD-PARTY-NOTICES.txt
+    python3 .github/scripts/notices.py > THIRD-PARTY-NOTICES.txt
 
 It lists the Rust libraries `cargo tree` says are compiled into the binary for
 Apple Silicon Macs, each with its licence, followed by every distinct licence
 text found in those libraries' packages (shared texts are printed once). It
 then adds ONNX Runtime, the speech engine that ort-sys links in as a
-prebuilt library: with --fetch, its LICENSE and ThirdPartyNotices.txt are
-downloaded from Microsoft's repository at the exact version linked; without,
-a pointer to them is printed instead.
+prebuilt library, with its own LICENSE and ThirdPartyNotices.txt for the
+exact version linked. Those are kept in .github/notices/onnxruntime-<version>/
+(SOURCE.txt there says where they came from), so nothing is downloaded; a
+version with no folder there is an error.
 
 Uses only Python's standard library. Fails (exit 1) rather than print a
 partial list.
@@ -23,7 +24,6 @@ import os
 import re
 import subprocess
 import sys
-import urllib.request
 
 TARGET = "aarch64-apple-darwin"
 LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.I)
@@ -122,15 +122,23 @@ def onnxruntime_version(by_key):
     return found.pop()
 
 
-def fetch(url):
-    with urllib.request.urlopen(url, timeout=60) as r:
-        if r.status != 200:
-            sys.exit(f"notices: {url} answered {r.status}")
-        return r.read().decode("utf-8", errors="replace").strip() + "\n"
+def onnxruntime_texts(version):
+    """ONNX Runtime's LICENSE and ThirdPartyNotices.txt, kept in the repo."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "notices", f"onnxruntime-{version}")
+    texts = []
+    for name in ("LICENSE", "ThirdPartyNotices.txt"):
+        path = os.path.normpath(os.path.join(folder, name))
+        if not os.path.isfile(path):
+            sys.exit(f"notices: the build links ONNX Runtime {version}, but {path} is missing. "
+                     "Add that version's LICENSE and ThirdPartyNotices.txt, as Microsoft ships them.")
+        with open(path, encoding="utf-8") as f:
+            texts.append((name, f.read().strip() + "\n"))
+    return texts
 
 
 def main():
-    fetch_ort = "--fetch" in sys.argv[1:]
+    if sys.argv[1:]:
+        sys.exit(f"notices: takes no arguments (got {' '.join(sys.argv[1:])})")
     crates = built_in()
     by_key, root_pkg = packages()
     crates.discard((root_pkg["name"], root_pkg["version"]))
@@ -180,12 +188,8 @@ def main():
         f"Transclip links ONNX Runtime {ort_version} (Copyright (c) Microsoft\n"
         "Corporation, MIT License), the engine that runs the speech model.\n\n"
     )
-    base = f"https://raw.githubusercontent.com/microsoft/onnxruntime/v{ort_version}"
-    if fetch_ort:
-        out.write("ONNX Runtime LICENSE:\n\n" + fetch(f"{base}/LICENSE") + "\n")
-        out.write("ONNX Runtime ThirdPartyNotices.txt:\n\n" + fetch(f"{base}/ThirdPartyNotices.txt") + "\n")
-    else:
-        out.write(f"Its licence and third-party notices:\n  {base}/LICENSE\n  {base}/ThirdPartyNotices.txt\n\n")
+    for name, text in onnxruntime_texts(ort_version):
+        out.write(f"ONNX Runtime {name}:\n\n{text}\n")
 
     out.write(f"Part 2: Rust libraries ({len(rows)})\n" + "-" * 60 + "\n\n")
     for name, expr, repo, refs in rows:
@@ -201,7 +205,7 @@ def main():
     out.write("[MIT (standard text)] for a library whose package has no licence file\n\n" + MIT_TEXT)
 
     print(f"notices: {len(rows)} libraries, {len(texts)} distinct texts, "
-          f"ONNX Runtime {ort_version}{' (fetched)' if fetch_ort else ''}", file=sys.stderr)
+          f"ONNX Runtime {ort_version}", file=sys.stderr)
 
 
 if __name__ == "__main__":

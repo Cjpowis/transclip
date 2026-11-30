@@ -1,0 +1,17 @@
+ONNX Runtime 1.28.0's own licence and third-party notices, as Microsoft
+ships them, for .github/scripts/notices.py.
+
+Taken on 30 November 2026 from Microsoft's onnxruntime 1.28.0 package on
+PyPI: onnxruntime-1.28.0-cp312-cp312-macosx_14_0_arm64.whl (SHA-256
+26ff0fdd06efb6c155bae95387a09db1a2be89c7a03e4d0bffd5a171cc2826da), its
+members onnxruntime/LICENSE and onnxruntime/ThirdPartyNotices.txt,
+unchanged. Microsoft's GitHub repository (github.com/microsoft/onnxruntime)
+answered "not found" that day, so the release no longer downloads them.
+
+1.28.0 is the version ort-sys 2.0.0-rc.13 links for aarch64-apple-darwin
+(its build/download/dist.tsv). If ort-sys changes it, notices.py stops and
+asks for a folder like this one for the new version.
+
+SHA-256 of the files here:
+2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c  LICENSE
+0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2  ThirdPartyNotices.txt
