@@ -15,11 +15,13 @@ use crate::show::{Show, Stage};
 pub struct VideoInfo {
     pub title: Option<String>,
     pub channel: Option<String>,
+    /// Text from YouTube, but other sites may give anything.
+    pub channel_id: Option<serde_json::Value>,
     pub uploader: Option<String>,
     pub duration: Option<f64>,
     pub language: Option<String>,
     pub webpage_url: Option<String>,
-    /// Human-made captions only.
+    /// Captions uploaded with the video, made by a person or not.
     pub subtitles: Option<HashMap<String, serde_json::Value>>,
     /// YouTube's automatic transcripts. The video's own language is listed
     /// as e.g. "en-orig"; the other languages are machine translations.
@@ -79,10 +81,10 @@ pub fn read_link(link: &str) -> Link {
     }
 }
 
-fn yt_dlp() -> Command {
-    let mut c = Command::new("yt-dlp");
+fn yt_dlp() -> Result<Command> {
+    let mut c = crate::program::command("yt-dlp").map_err(not_found)?;
     c.args(["--no-playlist", "--no-warnings", "--color", "never"]);
-    c
+    Ok(c)
 }
 
 fn not_found(e: std::io::Error) -> anyhow::Error {
@@ -115,8 +117,12 @@ fn update_hint(stderr: &str) -> Option<String> {
         let age = SystemTime::now().duration_since(built).ok()?.as_secs() as i64 / 86_400;
         (age, format!("was built {age} days ago"))
     } else {
-        let out = Command::new("yt-dlp").arg("--version").output().ok()?;
-        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let out = crate::program::command("yt-dlp")
+            .ok()?
+            .arg("--version")
+            .output()
+            .ok()?;
+        let version = crate::text::strip_controls(String::from_utf8_lossy(&out.stdout).trim());
         let (y, m, d) = release_date(&version)?;
         let today = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64 / 86_400;
         let age = today - days_from_civil(y, m, d);
@@ -134,7 +140,7 @@ fn update_hint(stderr: &str) -> Option<String> {
 /// Errors about the video itself, or about the connection, which a newer
 /// yt-dlp wouldn't fix.
 fn not_a_yt_dlp_problem(stderr: &str) -> bool {
-    const SIGNS: [&str; 20] = [
+    const SIGNS: [&str; 21] = [
         "http error 429",
         "too many requests",
         "private video",
@@ -151,6 +157,7 @@ fn not_a_yt_dlp_problem(stderr: &str) -> bool {
         "unsupported url",
         "is not a valid url",
         "failed to resolve",
+        "getaddrinfo failed",
         "nodename nor servname",
         "name or service not known",
         "network is unreachable",
@@ -188,10 +195,9 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// that updates it, for `--report`.
 pub fn installed() -> (Option<String>, String) {
     let real = installed_path();
-    let version = Command::new("yt-dlp")
-        .arg("--version")
-        .output()
+    let version = crate::program::command("yt-dlp")
         .ok()
+        .and_then(|mut c| c.arg("--version").output().ok())
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|v| !v.is_empty());
@@ -203,6 +209,11 @@ pub fn installed() -> (Option<String>, String) {
 
 /// Where the yt-dlp on the PATH really lives, with symlinks resolved.
 fn installed_path() -> String {
+    // On Windows, the one program::command would run (absolute PATH entries
+    // only), so the advice is for the yt-dlp actually used.
+    #[cfg(windows)]
+    let found = crate::program::locate("yt-dlp");
+    #[cfg(not(windows))]
     let found = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|p| p.join("yt-dlp"))
@@ -232,14 +243,33 @@ fn interpreter(path: &str) -> Option<String> {
 }
 
 fn update_command_for(real_path: &str, python: Option<&str>) -> String {
-    if real_path.contains("/Cellar/yt-dlp/HEAD-") {
+    // Windows paths use backslashes, and their folder names' case varies.
+    let path = real_path.replace('\\', "/");
+    let lower = path.to_lowercase();
+    if path.contains("/Cellar/yt-dlp/HEAD-") {
         "brew upgrade --fetch-HEAD yt-dlp".into()
-    } else if real_path.contains("/Cellar/yt-dlp/") {
+    } else if path.contains("/Cellar/yt-dlp/") {
         "brew upgrade yt-dlp".into()
-    } else if real_path.contains("/uv/tools/") {
+    } else if lower.contains("/microsoft/winget/") {
+        "winget upgrade yt-dlp.yt-dlp".into()
+    } else if lower.contains("/scoop/") {
+        "scoop update yt-dlp".into()
+    } else if lower.contains("/uv/tools/") {
         "uv tool upgrade yt-dlp".into()
-    } else if real_path.contains("/pipx/") {
+    } else if lower.contains("/pipx/") {
         "pipx upgrade yt-dlp".into()
+    } else if lower.contains("/transclip/tools/yt-dlp.exe") {
+        // The copy Transclip's Windows installer put in its tools folder,
+        // which isn't on PATH, so it's named in full. It updates itself.
+        let shown = real_path.strip_prefix(r"\\?\").unwrap_or(real_path);
+        crate::program::as_typed(shown, "-U")
+    } else if lower.ends_with("/scripts/yt-dlp.exe") {
+        // pip on Windows puts a small yt-dlp.exe in Python's Scripts folder.
+        // Update with that Python, not whichever "python" comes first on PATH.
+        match windows_pip_python(real_path) {
+            Some(py) => crate::program::as_typed(&py, "-m pip install -U \"yt-dlp[default]\""),
+            None => "python -m pip install -U \"yt-dlp[default]\"".into(),
+        }
     } else if let Some(python) = python {
         format!("{python} -m pip install -U \"yt-dlp[default]\"")
     } else {
@@ -247,12 +277,43 @@ fn update_command_for(real_path: &str, python: Option<&str>) -> String {
     }
 }
 
-/// The last couple of meaningful lines of yt-dlp's error output.
+/// The Python a Windows pip launcher (Scripts\yt-dlp.exe) belongs to: in a
+/// virtual environment, Scripts\python.exe beside it; otherwise python.exe in
+/// the folder above Scripts.
+fn windows_pip_python(launcher: &str) -> Option<String> {
+    let launcher = launcher.strip_prefix(r"\\?\").unwrap_or(launcher);
+    let scripts = std::path::Path::new(launcher).parent()?;
+    [
+        scripts.join("python.exe"),
+        scripts.parent()?.join("python.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// yt-dlp has finished. If that's because the run is being stopped, it goes
+/// no further (see `cleanup::after_helper`). yt-dlp catches Ctrl-C itself,
+/// says so, and ends as if it had failed.
+fn stopped_or_on(status: std::process::ExitStatus, stderr: &[u8]) {
+    let interrupted =
+        !status.success() && String::from_utf8_lossy(stderr).contains("Interrupted by user");
+    crate::cleanup::after_helper(status, interrupted);
+}
+
+/// The last couple of meaningful lines of yt-dlp's error output, without
+/// control codes: it can repeat what a web server said.
 fn last_lines(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b);
+    let s = crate::text::strip_controls(&String::from_utf8_lossy(b));
     let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = &lines[lines.len().saturating_sub(2)..];
     tail.join(" / ").replace("ERROR: ", "")
+}
+
+/// yt-dlp worked but saved no json3 file, as when it fell back to another
+/// format: asking again gets the same answer.
+pub fn nothing_saved(e: &anyhow::Error) -> bool {
+    format!("{e:#}").starts_with("no json3")
 }
 
 /// YouTube refused the request for coming too often (HTTP 429).
@@ -279,29 +340,162 @@ impl Origin<'_> {
     }
 }
 
+/// YouTube's reasons for not playing a video to us, as yt-dlp passes them on
+/// (in lower case), and the plain answer to each. The first that fits is used.
+const ANSWERS: &[(&str, &str)] = &[
+    ("private video", "That video is private."),
+    ("video is private", "That video is private."),
+    (
+        "members-only",
+        "That video is only for the channel's members.",
+    ),
+    (
+        "this channel's members",
+        "That video is only for the channel's members.",
+    ),
+    (
+        "join this channel",
+        "That video is only for the channel's members.",
+    ),
+    (
+        "confirm your age",
+        "YouTube only shows that video to signed-in adults.",
+    ),
+    (
+        "age-restricted",
+        "YouTube only shows that video to signed-in adults.",
+    ),
+    ("has been removed", "That video has been removed."),
+    ("no longer available", "That video has been removed."),
+    ("premieres in", "That premiere hasn't started yet."),
+    (
+        "live event will begin in",
+        "This is a scheduled livestream that hasn't started yet.",
+    ),
+    (
+        "copyright grounds",
+        "That video is blocked for copyright reasons.",
+    ),
+    (
+        "music premium",
+        "That video requires YouTube Music Premium.",
+    ),
+];
+
+/// What YouTube says when it gives no reason, and the plain answer to that, the
+/// first that's there. Only when there's nothing more to it: it puts these in
+/// front of a reason too ("in the United Kingdom", "on this app"), and that may
+/// be one not known here.
+const NO_REASON: &[(&str, &str)] = &[
+    (
+        "video unavailable",
+        "That video is unavailable. Please check the link.",
+    ),
+    (
+        "this video is unavailable",
+        "That video is unavailable. Please check the link.",
+    ),
+    (
+        "this video is not available",
+        "This video isn't available to Transclip. It may have been removed, restricted, or require signing in to YouTube.",
+    ),
+];
+
+/// YouTube refusing us, not the video: asked too often, taken for a program,
+/// or not playing it to the kind of player yt-dlp asked as. It says "Video
+/// unavailable" then too, but the link is fine.
+const REFUSING_US: [&str; 8] = [
+    "content isn't available",
+    "try again later",
+    "rate-limited",
+    "captcha",
+    "not a bot",
+    "playback on other websites",
+    "on this app",
+    "on this device",
+];
+
+/// The plain answer to what yt-dlp says about a video YouTube won't play to
+/// us. None if it's something going wrong.
+fn plain_answer(stderr: &str) -> Option<String> {
+    let stderr = crate::text::strip_controls(stderr);
+    // Only YouTube's own reason about a video, not a link repeated back.
+    let said = stderr
+        .lines()
+        .find(|l| l.trim_start().starts_with("ERROR: [youtube] "))?
+        .replace('’', "'");
+    let lower = said.to_ascii_lowercase();
+    if REFUSING_US.iter().any(|sign| lower.contains(sign)) {
+        return None;
+    }
+    if let Some(place) = not_shown_in(&said, &lower) {
+        return Some(format!("That video isn't available in {place}."));
+    }
+    if let Some((_, answer)) = ANSWERS.iter().find(|(sign, _)| lower.contains(sign)) {
+        return Some(answer.to_string());
+    }
+    // "ERROR: [youtube] the video's id: the reason"
+    let reason = lower.trim().splitn(3, ": ").nth(2)?;
+    let sentences = || reason.split('.').map(str::trim).filter(|s| !s.is_empty());
+    if sentences().any(|s| NO_REASON.iter().all(|(words, _)| *words != s)) {
+        return None;
+    }
+    NO_REASON
+        .iter()
+        .find(|(words, _)| sentences().any(|s| s == *words))
+        .map(|(_, answer)| answer.to_string())
+}
+
+/// The country a video isn't available in, when that's the reason: as yt-dlp
+/// names it, which is nearly always "your country".
+fn not_shown_in<'a>(said: &'a str, lower: &str) -> Option<&'a str> {
+    let at = [
+        "not made this video available in ",
+        "not available in ",
+        "blocked it in ",
+    ]
+    .iter()
+    .find_map(|sign| lower.find(sign).map(|at| at + sign.len()))?;
+    let place = said[at..].split(['.', ',', ';']).next()?;
+    let place = place.split(" on copyright").next()?.trim();
+    match place.trim_start_matches("the ") {
+        "your country" => Some("your country"),
+        "United Kingdom" => Some("the UK"),
+        "United States" => Some("the US"),
+        other => other
+            .starts_with(|c: char| c.is_ascii_uppercase())
+            .then_some(place),
+    }
+}
+
 /// Look the video up once. Returns what we need from the answer, and the
 /// answer itself so the downloads can reuse it (see `Origin::Lookup`).
 pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
-    let out = yt_dlp()
+    let out = yt_dlp()?
         // --flat-playlist: for a playlist or channel link, just list it
         // (so it can be refused quickly) instead of looking up every video.
         .args(["-J", "--skip-download", "--flat-playlist", "--", url])
         .output()
         .map_err(not_found)?;
+    stopped_or_on(out.status, &out.stderr);
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(answer) = plain_answer(&stderr) {
+            return Err(crate::plain(answer));
+        }
         return Err(failed(
             format!(
                 "yt-dlp couldn't read that link: {}",
                 last_lines(&out.stderr)
             ),
-            &String::from_utf8_lossy(&out.stderr),
+            &stderr,
         ));
     }
     let info = serde_json::from_slice(&out.stdout).context("yt-dlp gave unexpected output")?;
     Ok((info, out.stdout))
 }
 
-/// Pick a human-made caption track: the wanted language first (exact, then
+/// Pick an uploaded caption track: the wanted language first (exact, then
 /// regional variants like en-GB), then the video's own language, or English
 /// when that isn't known.
 pub fn pick_caption_lang(info: &VideoInfo, want: &str) -> Option<String> {
@@ -334,20 +528,22 @@ pub fn pick_caption_lang(info: &VideoInfo, want: &str) -> Option<String> {
             let base = base_lang(lang);
             if base == yt_want { None } else { find(&base) }
         }
-        // With no language to go on, English captions written by a person
-        // still beat this Mac's model, which only does English anyway.
+        // With no language to go on, English captions uploaded
+        // with the video come before this Mac's model, which only does
+        // English anyway.
         None if yt_want != "en" => find("en"),
         None => None,
     })
 }
 
 pub fn download_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf> {
-    let mut cmd = yt_dlp();
+    let mut cmd = yt_dlp()?;
     cmd.args(["--skip-download", "--write-subs", "--sub-langs", lang])
         .args(["--sub-format", "json3", "-o"])
         .arg(dir.join("captions.%(ext)s"));
     from.add_to(&mut cmd);
     let out = cmd.output().map_err(not_found)?;
+    stopped_or_on(out.status, &out.stderr);
     if !out.status.success() {
         bail!("{}", last_lines(&out.stderr));
     }
@@ -412,12 +608,13 @@ fn base_lang(code: &str) -> String {
 }
 
 pub fn download_auto_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf> {
-    let mut cmd = yt_dlp();
+    let mut cmd = yt_dlp()?;
     cmd.args(["--skip-download", "--write-auto-subs", "--sub-langs", lang])
         .args(["--sub-format", "json3", "-o"])
         .arg(dir.join("auto.%(ext)s"));
     from.add_to(&mut cmd);
     let out = cmd.output().map_err(not_found)?;
+    stopped_or_on(out.status, &out.stderr);
     if !out.status.success() {
         bail!("{}", last_lines(&out.stderr));
     }
@@ -435,7 +632,7 @@ pub fn download_auto_captions(from: Origin, lang: &str, dir: &Path) -> Result<Pa
 pub fn download_audio(from: Origin, dir: &Path, show: &Show) -> Result<PathBuf> {
     const TEMPLATE: &str = "download:YTT|%(progress.downloaded_bytes)s|%(progress.total_bytes)s\
                             |%(progress.total_bytes_estimate)s|%(progress.speed)s";
-    let mut cmd = yt_dlp();
+    let mut cmd = yt_dlp()?;
     cmd.args([
         "-f",
         "ba/b",
@@ -485,8 +682,13 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show) -> Result<PathBuf> 
 
     let status = child.wait()?;
     let err = err_reader.join().unwrap_or_default();
+    stopped_or_on(status, err.as_bytes());
     if !status.success() {
         show.clear();
+        // YouTube can say so here too, when the video is looked up afresh.
+        if let Some(answer) = plain_answer(&err) {
+            return Err(crate::plain(answer));
+        }
         return Err(failed(
             format!(
                 "Couldn't download the audio: {}",
@@ -568,6 +770,7 @@ mod tests {
 
     fn info(langs: &[&str], video_lang: Option<&str>) -> VideoInfo {
         VideoInfo {
+            channel_id: None,
             title: None,
             channel: None,
             uploader: None,
@@ -638,6 +841,58 @@ mod tests {
     }
 
     #[test]
+    fn suggests_the_right_update_command_on_windows() {
+        let winget = r"\\?\C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe\yt-dlp.exe";
+        assert_eq!(
+            update_command_for(winget, None),
+            "winget upgrade yt-dlp.yt-dlp"
+        );
+        let scoop = r"C:\Users\me\scoop\apps\yt-dlp\current\yt-dlp.exe";
+        assert_eq!(update_command_for(scoop, None), "scoop update yt-dlp");
+        // No python.exe beside it (not a real install here): plain python.
+        let pip = r"C:\Users\me\AppData\Local\Programs\Python\Python313\Scripts\yt-dlp.exe";
+        assert_eq!(
+            update_command_for(pip, None),
+            "python -m pip install -U \"yt-dlp[default]\""
+        );
+        let ours = r"\\?\C:\Users\me\AppData\Local\Programs\Transclip\tools\yt-dlp.exe";
+        assert_eq!(
+            update_command_for(ours, None),
+            r"C:\Users\me\AppData\Local\Programs\Transclip\tools\yt-dlp.exe -U"
+        );
+        let spaced = r"\\?\C:\Users\Jane Doe\AppData\Local\Programs\Transclip\tools\yt-dlp.exe";
+        assert_eq!(
+            update_command_for(spaced, None),
+            r#"powershell -Command "& 'C:\Users\Jane Doe\AppData\Local\Programs\Transclip\tools\yt-dlp.exe' -U""#
+        );
+        let standalone = r"C:\Tools\yt-dlp.exe";
+        assert_eq!(update_command_for(standalone, None), "yt-dlp -U");
+    }
+
+    #[test]
+    fn finds_the_python_a_windows_pip_launcher_belongs_to() {
+        // Python312's yt-dlp.exe, whichever python comes first on PATH.
+        let dir = tempfile::tempdir().unwrap();
+        let py312 = dir.path().join("Python312");
+        std::fs::create_dir_all(py312.join("Scripts")).unwrap();
+        std::fs::write(py312.join("python.exe"), b"").unwrap();
+        let launcher = py312.join("Scripts").join("yt-dlp.exe");
+        let launcher = launcher.to_str().unwrap();
+        assert_eq!(
+            windows_pip_python(launcher).as_deref(),
+            py312.join("python.exe").to_str()
+        );
+        // A virtual environment: Scripts\python.exe beside the launcher.
+        let venv = dir.path().join("venv").join("Scripts");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(venv.join("python.exe"), b"").unwrap();
+        assert_eq!(
+            windows_pip_python(venv.join("yt-dlp.exe").to_str().unwrap()).as_deref(),
+            venv.join("python.exe").to_str()
+        );
+    }
+
+    #[test]
     fn reads_the_python_a_script_runs_with() {
         let dir = tempfile::tempdir().unwrap();
         let pip = dir.path().join("pip-yt-dlp");
@@ -671,6 +926,238 @@ mod tests {
         assert!(!not_a_yt_dlp_problem(
             "ERROR: unable to download video data: HTTP Error 403: Forbidden"
         ));
+    }
+
+    /// Audit C1: what yt-dlp repeats of a web server's answer can't set the
+    /// terminal's title or clear its screen.
+    #[test]
+    fn error_text_comes_without_control_codes() {
+        let said = b"ERROR: [generic] Unable to download webpage: HTTP Error 404: Not\x1b]0;SET\x07 Found\x1b[2J\n";
+        let got = last_lines(said);
+        assert!(!got.contains(['\x1b', '\x07']), "{got:?}");
+        assert!(got.starts_with("[generic] Unable to download webpage: HTTP Error 404: Not"));
+        let place = "ERROR: [youtube] abcdefghijk: The uploader has not made this video available in Fr\x1b]0;x\x07ance";
+        let got = plain_answer(place).unwrap();
+        assert!(!got.contains(['\x1b', '\x07']), "{got:?}");
+    }
+
+    #[test]
+    fn says_plainly_why_youtube_will_not_play_a_video() {
+        for (said, answer) in [
+            (
+                "Private video. Sign in if you've been granted access to this video",
+                "That video is private.",
+            ),
+            (
+                "Join this channel to get access to members-only content like this video",
+                "That video is only for the channel's members.",
+            ),
+            (
+                "This video is available to this channel’s members on level: Friend",
+                "That video is only for the channel's members.",
+            ),
+            (
+                "Sign in to confirm your age. This video may be inappropriate for some users",
+                "YouTube only shows that video to signed-in adults.",
+            ),
+            (
+                "Video unavailable. This video has been removed by the uploader",
+                "That video has been removed.",
+            ),
+            (
+                "This video is no longer available because the YouTube account associated with this video has been terminated.",
+                "That video has been removed.",
+            ),
+            (
+                "The uploader has not made this video available in your country\nThis video is available in United States, Canada.\nYou might want to use a VPN",
+                "That video isn't available in your country.",
+            ),
+            (
+                "Video unavailable. This video contains content from SME, who has blocked it in your country on copyright grounds",
+                "That video isn't available in your country.",
+            ),
+            (
+                "Video unavailable. This video is not available in the United Kingdom.",
+                "That video isn't available in the UK.",
+            ),
+        ] {
+            let stderr = format!("ERROR: [youtube] abc123XYZ_0: {said}\n");
+            assert_eq!(plain_answer(&stderr).as_deref(), Some(answer), "{said}");
+        }
+    }
+
+    fn answer(said: &str) -> Option<String> {
+        plain_answer(&format!("ERROR: [youtube] abc123XYZ_0: {said}\n"))
+    }
+
+    #[test]
+    fn an_unavailable_video_may_be_a_mistyped_link() {
+        for said in [
+            "This video is unavailable",
+            "Video unavailable",
+            "Video unavailable. This video is not available",
+            "Video unavailable. This video is unavailable",
+        ] {
+            assert_eq!(
+                answer(said).as_deref(),
+                Some("That video is unavailable. Please check the link."),
+                "{said}"
+            );
+        }
+    }
+
+    /// Its reason might be one worth hearing about.
+    #[test]
+    fn a_reason_not_known_here_is_kept() {
+        for said in [
+            "Video unavailable. Something new",
+            "Something new. Video unavailable",
+            "This video is unavailable. Something new.",
+            "Video unavailable. This video is not available. Something new",
+            "Video unavailable: something new",
+            "Video unavailable; please report this issue on GitHub",
+            "This video is unavailable in a new way",
+        ] {
+            assert_eq!(answer(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_premiere_has_not_started() {
+        for said in ["Premieres in 2 hours", "Premieres in 45 seconds"] {
+            assert_eq!(
+                answer(said).as_deref(),
+                Some("That premiere hasn't started yet."),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_livestream_has_not_started() {
+        for said in [
+            "This live event will begin in 5 hours.",
+            "This live event will begin in a few moments.",
+            "Video unavailable. This live event will begin in 2 days.",
+        ] {
+            assert_eq!(
+                answer(said).as_deref(),
+                Some("This is a scheduled livestream that hasn't started yet."),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_can_be_unavailable_without_a_reason() {
+        for said in [
+            "This video is not available",
+            "This video is not available.",
+            "This video is not available \nWARNING: something else",
+        ] {
+            assert_eq!(
+                answer(said).as_deref(),
+                Some(
+                    "This video isn't available to Transclip. It may have been removed, restricted, or require signing in to YouTube."
+                ),
+                "{said}"
+            );
+        }
+        // With a reason, that reason.
+        for (said, want) in [
+            (
+                "This video is not available in your country",
+                "That video isn't available in your country.",
+            ),
+            (
+                "This video is not available in the United Kingdom.",
+                "That video isn't available in the UK.",
+            ),
+            (
+                "This video is not available. This video has been removed by the uploader",
+                "That video has been removed.",
+            ),
+            (
+                "Video unavailable. This video is not available",
+                "That video is unavailable. Please check the link.",
+            ),
+        ] {
+            assert_eq!(answer(said).as_deref(), Some(want), "{said}");
+        }
+        // And with one that isn't known, what it says is kept.
+        for said in [
+            "This video is not available on this app",
+            "This video is not available on this device.",
+            "This video is not available. Something new",
+            "This video is not available; please report this issue on GitHub",
+            "Unable to download API page: This video is not available",
+        ] {
+            assert_eq!(answer(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_video_can_be_blocked_for_copyright() {
+        assert_eq!(
+            answer("This video contains content from SME, who has blocked it on copyright grounds")
+                .as_deref(),
+            Some("That video is blocked for copyright reasons.")
+        );
+    }
+
+    #[test]
+    fn a_video_can_need_music_premium() {
+        assert_eq!(
+            answer("This video is only available to Music Premium members").as_deref(),
+            Some("That video requires YouTube Music Premium.")
+        );
+    }
+
+    /// Whichever comes first in what's said.
+    #[test]
+    fn a_better_reason_wins_over_unavailable() {
+        for (sign, want) in ANSWERS {
+            for said in [
+                format!("Video unavailable. {sign}"),
+                format!("This video is unavailable. {sign}"),
+                format!("{sign}. Video unavailable"),
+                format!("{sign}. This video is unavailable"),
+            ] {
+                assert_eq!(answer(&said).as_deref(), Some(*want), "{said}");
+            }
+        }
+        assert!(ANSWERS.len() >= 13);
+        // And where it's blocked is better still than why.
+        for said in [
+            "Video unavailable. This video contains content from SME, who has blocked it in your country on copyright grounds",
+            "Video unavailable. The uploader has not made this video available in your country",
+        ] {
+            assert_eq!(
+                answer(said).as_deref(),
+                Some("That video isn't available in your country."),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn something_going_wrong_gets_no_plain_answer() {
+        for stderr in [
+            "ERROR: [youtube] abc123XYZ_0: Sign in to confirm you’re not a bot. Use --cookies",
+            "ERROR: [youtube] abc123XYZ_0: Unable to download API page: HTTP Error 403: Forbidden",
+            "ERROR: [youtube] abc123XYZ_0: Failed to extract any player response",
+            "ERROR: [generic] 'my private video' is not a valid URL",
+            // YouTube refusing us, in words that also mean a missing video.
+            "ERROR: [youtube] abc123XYZ_0: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.",
+            "ERROR: [youtube] abc123XYZ_0: Video unavailable. YouTube is requiring a captcha challenge before playback",
+            "ERROR: [youtube] abc123XYZ_0: Video unavailable. This content isn’t available.",
+            "ERROR: [youtube] abc123XYZ_0: Video unavailable. Playback on other websites has been disabled by the video owner",
+            "ERROR: [youtube] abc123XYZ_0: Video unavailable. The following content is not available on this app",
+            "ERROR: [generic] 'this video is unavailable' is not a valid URL",
+            "",
+        ] {
+            assert_eq!(plain_answer(stderr), None, "{stderr}");
+        }
     }
 
     #[test]
@@ -784,7 +1271,7 @@ mod tests {
         assert_eq!(pick_caption_lang(&info(&["de"], Some("fr")), "en"), None);
         assert_eq!(pick_caption_lang(&info(&["live_chat"], None), "en"), None);
         // Someone reading French, a video of unknown language: English
-        // captions written by a person are still used.
+        // captions uploaded with it are still used.
         assert_eq!(
             pick_caption_lang(&info(&["en"], None), "fr").as_deref(),
             Some("en")

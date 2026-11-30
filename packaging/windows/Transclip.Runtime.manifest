@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- Installed in {app}\Transclip.Runtime with the files it names: the parts of
+       Microsoft's C++ runtime transclip.exe imports. Every file named here must be
+       installed beside it, or transclip.exe won't start; transclip.iss installs
+       these same files, and CI checks the two lists agree. -->
+  <assemblyIdentity type="win32" name="Transclip.Runtime" version="1.0.0.0" processorArchitecture="amd64"/>
+  <file name="vcruntime140.dll"/>
+  <file name="vcruntime140_1.dll"/>
+  <file name="msvcp140.dll"/>
+  <file name="msvcp140_1.dll"/>
+</assembly>
