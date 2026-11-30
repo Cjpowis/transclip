@@ -51,8 +51,8 @@ Transclip takes the first of these that works:
    (English only). The first time, it downloads the model once (about
    650 MB). After that, a 15-minute video takes about 30 seconds.
 
-Want the most accurate text for names and numbers? Use `transclip -t` to go
-straight to step 3.
+Want a fresh transcript made on your Mac? Use `transclip -t` to skip YouTube's
+captions and automatic transcript and go straight to step 3. English only.
 
 If YouTube says captions were asked for too often, Transclip goes straight to
 step 3 for the next 30 minutes rather than asking again. (Videos in other
@@ -95,12 +95,12 @@ and update it now and then with `brew upgrade --fetch-HEAD yt-dlp`.
   single video.
 - For videos in other languages, Transclip uses YouTube's own transcript;
   the speech model on your Mac only understands English.
-- What's saved on your Mac: your History (only once you say yes), the speech
-  model, and in `~/Library/Caches/transclip` the last error message (for
-  `--report`) and, if YouTube says captions were asked for too often, a note
-  of when to try them again. Downloads go in a temporary folder that's deleted
-  afterwards, even if you press `q` or Ctrl-C partway through, or the SSH
-  connection drops.
+- What's saved on your Mac: your History (it keeps no transcripts until you
+  say yes), the speech model, and in `~/Library/Caches/transclip` the last
+  error message (for `--report`) and, if YouTube says captions were asked for
+  too often, a note of when to try them again. Downloads go in a temporary
+  folder that's deleted afterwards, even if you press `q` or Ctrl-C partway
+  through, or the SSH connection drops.
 - No account, no cloud, no tracking. Everything runs on your Mac.
 - Please respect creators' rights when you use transcripts.
 
