@@ -4,7 +4,7 @@ import type { SourceId } from "@/content/transclip"
  * How the recording at the top of the page behaves.
  *
  *  - `startWith` is the recording that plays when the page opens.
- *    "captions" is the quickest (about 15 seconds).
+ *    "captions" is the quickest (about 20 seconds).
  *    "auto" is the middle path, about the same length.
  *    "mac" is the longest and most impressive: about 40 seconds, most of
  *    it the Mac listening to nine minutes of audio.
