@@ -39,8 +39,9 @@ export function Showcases() {
           <TidyArt />
           <TileText title="Private by default.">
             Your Mac does the transcribing itself, with an AI speech model kept
-            on your Mac, so nothing is uploaded. History is optional: Transclip
-            asks first, and keeps nothing until you say yes. Your History
+            on your Mac, so your audio and transcripts aren't uploaded to a
+            cloud transcription service. History is optional: Transclip asks
+            first, and keeps no transcripts until you say yes. Your History
             stays on your Mac, in a file only your user account can read, and
             you can delete any transcript in it. Apart from History and any
             transcript you save as a file, Transclip keeps just the speech
