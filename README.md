@@ -95,11 +95,12 @@ and update it now and then with `brew upgrade --fetch-HEAD yt-dlp`.
   single video.
 - For videos in other languages, Transclip uses YouTube's own transcript;
   the speech model on your Mac only understands English.
-- Nothing is saved except the speech model, the last error message (for
-  `--report`), a tiny note of when to try captions again if YouTube says
-  they were asked for too often, and any transcript you choose to save.
-  Downloads go in a temporary folder that's deleted afterwards, even if you
-  press `q` or Ctrl-C partway through.
+- What's saved on your Mac: your History (only once you say yes), the speech
+  model, and in `~/Library/Caches/transclip` the last error message (for
+  `--report`) and, if YouTube says captions were asked for too often, a note
+  of when to try them again. Downloads go in a temporary folder that's deleted
+  afterwards, even if you press `q` or Ctrl-C partway through, or the SSH
+  connection drops.
 - No account, no cloud, no tracking. Everything runs on your Mac.
 - Please respect creators' rights when you use transcripts.
 
