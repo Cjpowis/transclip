@@ -52,7 +52,8 @@ export function Install() {
             This also installs{" "}
             <strong className="font-semibold text-ink">yt-dlp</strong> and{" "}
             <strong className="font-semibold text-ink">ffmpeg</strong>, which
-            Transclip uses.
+            Transclip uses, and NVIDIA's speech model (about 650 MB), so it's
+            ready for the first video that needs it.
           </p>
         </Step>
 
@@ -62,11 +63,14 @@ export function Install() {
             <span className="ml-px inline-block h-[1.1em] w-[0.58em] translate-y-[0.2em] bg-term-ink motion-safe:animate-caret" />
           </div>
           <p>
-            Press Return, then paste a YouTube link and press Return. The
-            transcript is copied to your clipboard straight away and shown on
-            screen. Press <InlineCode>c</InlineCode> to copy it again,{" "}
+            Press Return. The first time, it asks whether to keep your
+            transcripts in History: press <InlineCode>1</InlineCode> or{" "}
+            <InlineCode>2</InlineCode>. Then paste a YouTube link and press
+            Return. The transcript is copied to your clipboard straight away and
+            shown on screen. Press <InlineCode>c</InlineCode> to copy it again,{" "}
             <InlineCode>s</InlineCode> to save it as a text file,{" "}
-            <InlineCode>q</InlineCode> to quit.
+            <InlineCode>q</InlineCode> to quit, or <Kbd>Esc</Kbd> for the next
+            video.
           </p>
         </Step>
       </ol>
@@ -215,7 +219,7 @@ export function GoodToKnow() {
                   className="mt-2.5 size-2 shrink-0 rounded-full bg-coral"
                   aria-hidden
                 />
-                {item}
+                <span>{withCode(item)}</span>
               </li>
             ))}
           </ul>
@@ -277,7 +281,7 @@ export function Footer() {
               For a problem, run{" "}
               <code className="font-mono text-paper">transclip --report</code>{" "}
               and paste what it copies into the issue. It leaves out links,
-              video IDs and your folder names.
+              video and playlist IDs, channel names and your folder names.
             </p>
             <p>
               Made by{" "}
@@ -295,6 +299,10 @@ export function Footer() {
               ,{" "}
               <a className={link} href={LINKS.parakeetRs}>
                 parakeet-rs
+              </a>
+              ,{" "}
+              <a className={link} href={LINKS.onnxRuntime}>
+                ONNX Runtime
               </a>{" "}
               and NVIDIA's{" "}
               <a className={link} href={LINKS.model}>
@@ -310,5 +318,18 @@ export function Footer() {
         </div>
       </div>
     </footer>
+  )
+}
+
+/** A "Good to know" line, with `backticked` commands shown as code that never splits across lines. */
+function withCode(text: string): ReactNode[] {
+  return text.split("`").map((part, i) =>
+    i % 2 === 1 ? (
+      <span key={i} className="whitespace-nowrap">
+        <InlineCode>{part}</InlineCode>
+      </span>
+    ) : (
+      part
+    )
   )
 }

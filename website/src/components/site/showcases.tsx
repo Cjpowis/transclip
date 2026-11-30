@@ -15,7 +15,7 @@ export function Showcases() {
         eyebrow="The details"
         title="Small things, done properly."
       >
-        No account, no cloud, no tracking. Everything runs on your Mac.
+        No account, no cloud, no tracking. The transcribing runs on your Mac.
       </SectionHeading>
 
       <div className="mx-auto mt-14 grid max-w-6xl gap-5 lg:grid-cols-6">
@@ -24,6 +24,8 @@ export function Showcases() {
           <TileText title="It reaches your phone too.">
             Run Transclip over SSH from a phone app such as Termius and the
             transcript lands on your <em>phone's</em> clipboard, not the Mac's.
+            Inside tmux it works without changing any setting; long copies need
+            tmux 3.3 or newer.
           </TileText>
         </Tile>
 

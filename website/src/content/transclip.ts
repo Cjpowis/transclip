@@ -1,6 +1,6 @@
 /**
  * Every fact and sentence on the site lives here, taken from Transclip's
- * README and source (transclip 0.1.1). Nothing on the page should claim
+ * README and source (transclip 0.3.0). Nothing on the page should claim
  * more than this file does.
  */
 
@@ -17,6 +17,7 @@ export const LINKS = {
   ytdlp: "https://github.com/yt-dlp/yt-dlp",
   ffmpeg: "https://ffmpeg.org",
   parakeetRs: "https://github.com/altunenes/parakeet-rs",
+  onnxRuntime: "https://onnxruntime.ai",
   model: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b",
   modelLicence:
     "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
@@ -39,20 +40,20 @@ export const SOURCES: {
     id: "captions",
     name: "The video's own captions",
     short: "Captions",
-    blurb: "Written by a person. Instant, and usually the most accurate.",
+    blurb: "Instant, and only as good as whoever, or whatever, made them.",
   },
   {
     id: "auto",
     name: "YouTube's automatic transcript",
     short: "Auto transcript",
-    blurb: "Used if it has punctuation. Also instant.",
+    blurb: "In the video's own language, if it has punctuation. Also instant.",
   },
   {
     id: "mac",
     name: "Listening on your Mac",
     short: "On your Mac",
     blurb:
-      "NVIDIA's speech model transcribes the audio on your own computer. A 15-minute video takes about 30 seconds.",
+      "NVIDIA's speech model transcribes the audio on your own computer (English only). A 15-minute video takes about 30 seconds.",
   },
 ]
 
@@ -80,9 +81,12 @@ export const OPTIONS: { flag: string; does: string }[] = [
   },
   {
     flag: "--save [FOLDER]",
-    does: "Also save it as a text file, in Downloads or the folder given",
+    does: "Also save it as a text file, in Downloads or the folder given (made if it's missing)",
   },
-  { flag: "--delete-model", does: "Delete the downloaded speech model" },
+  {
+    flag: "--delete-model",
+    does: "Delete a speech model Transclip downloaded (about 650 MB). The one Homebrew installed goes when you uninstall",
+  },
   {
     flag: "--report",
     does: "Copy a short report to paste into a GitHub issue",
@@ -90,9 +94,13 @@ export const OPTIONS: { flag: string; does: string }[] = [
 ]
 
 export const GOOD_TO_KNOW: string[] = [
-  "Early preview, version 0.2. For Macs with Apple Silicon (M1 or later).",
+  "Early preview, version 0.3. For Macs with Apple Silicon: M1, M2, M3, M4 and later. Not Intel Macs. Windows and Linux: not yet.",
+  "Needs macOS 13.4 (Ventura) or newer. On an older macOS, Homebrew won't install it, and macOS won't start it.",
+  "Already have Transclip 0.2? Run `brew upgrade transclip`, then `transclip --delete-model` to free the 650 MB the old version downloaded.",
+  "History is optional: Transclip asks first, and keeps no transcripts until you say yes. Then you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest five are on the home screen.",
+  "Once you stop a video (Esc, `q` or Ctrl-C), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
   "Live streams, playlists and channel links aren't supported. Give it a single video.",
-  "For videos in other languages, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English.",
-  "The first time it listens on your Mac, it downloads the speech model once (about 650 MB).",
+  "For a video YouTube says is in another language, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English. YouTube often doesn't say, and then Transclip warns you that a video that isn't in English comes out as nonsense.",
+  "`brew uninstall transclip` removes Transclip and the speech model Homebrew installed. Your History stays; the README says how to delete it too.",
   "Please respect creators' rights when you use transcripts.",
 ]
