@@ -37,11 +37,16 @@ export function Showcases() {
 
         <Tile className="bg-sky lg:col-span-3">
           <TidyArt />
-          <TileText title="Nothing kept, nothing sent.">
-            Downloads go in a temporary folder that's deleted afterwards, even
-            if you stop it partway. The only things kept are the speech model,
-            the last error message, a tiny note of when to try captions again,
-            and any transcript you choose to save.
+          <TileText title="Private by default.">
+            Your Mac does the transcribing itself, with an AI speech model kept
+            on your Mac, so your audio and transcripts aren't uploaded to a
+            cloud transcription service. History is optional: Transclip asks
+            first, and keeps no transcripts until you say yes. Your History
+            stays on your Mac, in a file only your user account can read, and
+            you can delete any transcript in it. Apart from History and any
+            transcript you save as a file, Transclip keeps just the speech
+            model, the last error message and a note of when to try captions
+            again. Downloads are deleted afterwards, even if you stop partway.
           </TileText>
         </Tile>
 

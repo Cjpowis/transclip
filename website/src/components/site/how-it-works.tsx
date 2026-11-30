@@ -221,9 +221,11 @@ export function HowItWorks() {
       <Reveal className="mx-auto mt-14 grid max-w-4xl gap-4 text-base text-ink-soft sm:grid-cols-2">
         <p className="rounded-2xl bg-paper p-5 ring-1 ring-line">
           <strong className="font-semibold text-ink">
-            Want the most accurate text for names and numbers?
+            Want a fresh transcript made on your Mac?
           </strong>{" "}
-          Use <InlineCode>transclip -t</InlineCode> to go straight to step 3.
+          Use <InlineCode>transclip -t</InlineCode> to skip YouTube's captions
+          and automatic transcript and go straight to step 3: NVIDIA's Parakeet
+          speech model transcribes the audio on your Mac. English only.
         </p>
         <p className="rounded-2xl bg-paper p-5 ring-1 ring-line">
           <strong className="font-semibold text-ink">
