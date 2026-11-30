@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (30 November 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and **macOS 13.4 or newer**.
 0.2.0 didn't say; it was built for macOS 11, but the speech engine inside it
