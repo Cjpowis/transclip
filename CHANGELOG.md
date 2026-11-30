@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Needs a Mac with Apple Silicon (M1 or later) and **macOS 13.4 or newer**.
+0.2.0 didn't say; it was built for macOS 11, but the speech engine inside it
+needed 13.4.
+
+- **A home screen.** Type `transclip` on its own and paste a link into the
+  box. When a video is done, Esc goes back to the box for the next one.
+  While one is being worked on, Esc stops it and goes back, and nothing is
+  kept from it. `transclip <link>` still goes straight to the video.
+- **History**, if you want it. The first time the home screen opens, it asks
+  whether to keep your transcripts on this Mac; nothing is kept until you say
+  yes, and neither answer is chosen for you. Kept transcripts can be opened
+  again straight away, searched (titles and words) and deleted. The newest
+  five are on the home screen. Pasting a video you already have asks whether
+  to open the saved one or make it again. They're kept in
+  `~/Library/Application Support/transclip/transclip.db`, which only your user
+  can read.
+- **NVIDIA's speech model is installed with Transclip** by Homebrew, so it's
+  there for the first video without captions. If 0.2.0 downloaded it into
+  your home folder, `transclip --delete-model` frees those 650 MB.
+- **Stopping stops everything.** Once you press Ctrl-C (or the SSH connection
+  drops), nothing more is copied, printed, saved or kept, and no new download
+  starts. Your clipboard is left as it was.
+- **When a download of captions or the automatic transcript fails**, it's
+  tried once more a few seconds later, then Transclip goes on to the next
+  place the words can come from, and says so. It doesn't try again after
+  YouTube says it's been asked too often.
+- **A warning when YouTube doesn't say what language a video is in** and
+  Transclip listens to it. The speech model only understands English, and a
+  video in another language comes out as nonsense. The warning is on the
+  transcript screen, and again when the transcript is opened from History;
+  with `--print`, or into a file or another program, it comes first, on
+  standard error. Parts in another language, such as an interview in an
+  English video, still come out wrong, with no warning.
+- **Every word the speech model writes is kept**: a word said twice running,
+  and numbers and addresses like 3.5 and example.com, came out short before.
+  A word or phrase it gets stuck on and writes three or more times in the same
+  instant is written once. Its `<unk>` mark for a sound it has no letters for
+  is left out.
+- A line of captions said twice running is kept twice. A chapter heading comes
+  at the nearest sentence end to the chapter's mark, not in the middle of a
+  sentence.
+- Captions that come with the video are called its **own** captions, as
+  there's no telling whether a person wrote them.
+- **Copying inside tmux** works without changing any setting. Long copies need
+  tmux 3.3 or newer.
+- Over SSH, a dropped connection no longer crashes a run; it tidies up as if
+  you'd pressed Ctrl-C.
+- When YouTube itself is the reason a video can't be done (private, removed,
+  for members only, not in your country, a premiere that hasn't started, and
+  so on), Transclip says so in one plain line.
+- yt-dlp and ffmpeg no longer run in the folder you're in, so a `yt-dlp.conf`
+  there is ignored. Your own yt-dlp settings still apply.
+- A missing ffmpeg is said before the speech model and the audio are
+  downloaded, not after.
+- `--delete-model` deletes only Transclip's own speech models, never anything
+  else in the folder an older Transclip used.
+- `--report` also leaves out playlist ids and channel names. Control codes in
+  yt-dlp's error messages are left out.
+- **For scripts:** the transcript printed with `--print` (or into a file or
+  another program) changed in four ways, on purpose: every word kept, repeated
+  caption lines kept, headings at sentence ends, and no `<unk>`. A few
+  messages on standard error changed too. The README's "In scripts" section
+  lists them.
+
 ## 0.2.0 (22 November 2026)
 
 - A new screen: you watch Transclip look the video up and try each place

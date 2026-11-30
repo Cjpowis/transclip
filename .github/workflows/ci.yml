@@ -21,7 +21,7 @@ jobs:
   check:
     name: Format, Clippy, tests and build
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45 # the end-to-end tests in tests/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,9 +34,33 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --locked --all-targets
-      - name: Release build, run once
+      - name: Tests, in a throwaway home
         run: |
+          set -euo pipefail
+          # rustup and cargo find their own folders through HOME: keep the real
+          # ones before the tests get a home of their own, and check the
+          # pinned toolchain is the one used.
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cargo --version | grep -q '^cargo 1\.99\.1 '
+          cargo test --locked --all-targets
+      - name: Release build, run once
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.4' # as release.yml
+        run: |
+          set -euo pipefail
           cargo build --locked --release
           ./target/release/transclip --version
+      # The same changelog rule release.yml applies on tag day, so a pull
+      # request learns early. A section headed "(unreleased)" is fine here.
+      - name: Changelog has a section for this version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if ! awk -v v="$version" 'index($0, "## " v " (") == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version (Cargo.toml's version)."
+            exit 1
+          fi
+      - name: Licence notices can be made
+        run: python3 .github/scripts/notices.py > /dev/null

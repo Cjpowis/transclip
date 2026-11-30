@@ -1,7 +1,15 @@
-# Publishes a release when a version tag (v0.1.0 and so on) is pushed: builds
-# the Apple Silicon binary on GitHub's Mac runner and attaches it, with its
-# SHA-256, to a GitHub release. The Homebrew formula in Cjpowis/homebrew-tap
-# downloads from there.
+# Prepares a release when a version tag (v0.3.0 and so on) is pushed. It
+# checks the tag, runs every test, builds the Apple Silicon binary on GitHub's
+# Mac runner and attaches it, with its SHA-256 and the licence notices, to a
+# DRAFT GitHub release. Nothing is public until the owner opens the draft,
+# tries the download and presses Publish. The Homebrew formula in
+# Cjpowis/homebrew-tap downloads from the published release.
+#
+# It refuses, before building anything:
+# - a tag whose commit is not on main (a tag pushed from a stale checkout);
+# - a tag that does not match the version in Cargo.toml;
+# - a CHANGELOG.md with no section for the version, or one still headed
+#   "(unreleased)" or with no date.
 name: Release
 
 on:
@@ -11,46 +19,121 @@ on:
 permissions:
   contents: read
 
+# One release at a time; a second tag waits rather than cancelling the first.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # The oldest macOS the download is built for. The speech engine Transclip
+  # links (ONNX Runtime) is itself built for 13.4, so the binary says so too
+  # and macOS refuses to start it on anything older, instead of failing later.
+  MACOSX_DEPLOYMENT_TARGET: '13.4'
+
 jobs:
   release:
-    name: Build and publish
+    name: Check, test, build and draft
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
-      contents: write # create the release and upload its files
+      contents: write # create the draft release and upload its files
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # main's history, to check the tag is on it
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable 2026-10-16
         with:
           toolchain: 1.99.1
+      - name: Check the tag, the version and the changelog
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          commit="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($commit) is not on main. Push main first, then tag a commit on it."
+            exit 1
+          fi
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$cargo_version" != "$version" ]; then
+            echo "::error::The tag says $version but Cargo.toml says $cargo_version."
+            exit 1
+          fi
+          heading="$(awk -v v="$version" 'index($0, "## " v " (") == 1 { print; exit }' CHANGELOG.md)"
+          if [ -z "$heading" ]; then
+            echo "::error::CHANGELOG.md has no section for $version."
+            exit 1
+          fi
+          case "$heading" in
+            *[Uu]nreleased*)
+              echo "::error::CHANGELOG.md still says \"$heading\". Put the release date in its heading first."
+              exit 1 ;;
+          esac
+          if ! printf '%s\n' "$heading" | grep -Eq '^## [0-9.]+ \([0-9]{1,2} [A-Z][a-z]+ [0-9]{4}\)$'; then
+            echo "::error::The CHANGELOG.md heading \"$heading\" has no date like \"(2 December 2026)\"."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME, commit $commit, on main; $heading"
+      # The tests run on the release build itself, so the program that ships
+      # is the one they ran (checked by its SHA-256 after the build below).
+      - name: Tests on the release build, in a throwaway home
+        run: |
+          set -euo pipefail
+          # rustup and cargo find their own folders through HOME: keep the real
+          # ones before the tests get a home of their own, and check the
+          # pinned toolchain is the one used.
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cargo --version | grep -q '^cargo 1\.99\.1 '
+          cargo test --release --locked --all-targets
+          shasum -a 256 target/release/transclip | tee "$RUNNER_TEMP/tested.sha256"
       - name: Build
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           cargo build --locked --release
-          ./target/release/transclip --version
+          shasum -a 256 -c "$RUNNER_TEMP/tested.sha256" ||
+            { echo "::error::The release build isn't the program the tests ran."; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          ./target/release/transclip --version | grep -Fq "$version"
+          minos="$(otool -l target/release/transclip | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+          echo "The binary needs macOS $minos or newer."
+          test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
+          # Rust keeps the folders it compiled from in the program's text. Built
+          # here, the only home folder in it can be this runner's (/Users/runner,
+          # which ONNX Runtime's ready-made library also names, as it is built on
+          # GitHub's machines too), never anyone's own Mac.
+          strings target/release/transclip > "$RUNNER_TEMP/strings.txt"
+          others="$(grep -o '/Users/[^/[:space:]]*' "$RUNNER_TEMP/strings.txt" | sort -u | grep -v -x "$HOME" || true)"
+          if [ -n "$others" ]; then
+            echo "::error::The binary names a home folder other than this runner's: $(echo $others)"
+            exit 1
+          fi
+      - name: Licence notices
+        run: python3 .github/scripts/notices.py > THIRD-PARTY-NOTICES.txt
       - name: Package
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          grep -q "^version = \"$version\"" Cargo.toml
-          mkdir -p dist
-          tar -czf "dist/transclip-$version-aarch64-apple-darwin.tar.gz" -C target/release transclip
+          mkdir -p dist pkg
+          cp target/release/transclip LICENSE THIRD-PARTY-NOTICES.txt pkg/
+          tar -czf "dist/transclip-$version-aarch64-apple-darwin.tar.gz" -C pkg transclip LICENSE THIRD-PARTY-NOTICES.txt
           (cd dist && shasum -a 256 ./*.tar.gz | sed 's# \./# #' > SHA256SUMS)
           cat dist/SHA256SUMS
-      # The release notes are this version's section of CHANGELOG.md, so a
-      # version with no changelog entry is never published.
-      - name: Publish the release
+      # The release notes are this version's section of CHANGELOG.md.
+      # --draft: nothing is public until the owner publishes it by hand.
+      # --verify-tag: never create a tag here, only use the one pushed.
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          notes="$(awk -v v="$version" 'index($0, "## " v " ") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md)"
+          notes="$(awk -v v="$version" 'index($0, "## " v " (") == 1 { on = 1; next } /^## / && on { exit } on' CHANGELOG.md)"
           if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
-            echo "::error::CHANGELOG.md has no section for $version"
+            echo "::error::The CHANGELOG.md section for $version is empty."
             exit 1
           fi
           {
@@ -60,5 +143,8 @@ jobs:
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
             --title "Transclip $GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/notes.md"
+          echo "Draft release created. It is not public until it is published by hand."
