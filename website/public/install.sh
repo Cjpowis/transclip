@@ -13,7 +13,9 @@
 #      need one.
 #
 # What it never does: ask for your password itself (only Homebrew's installer
-# does that), send anything anywhere, or change anything without asking.
+# does that), or change anything without asking. It sends nothing anywhere
+# itself. Homebrew keeps its own anonymous usage statistics, which you can
+# turn off with:  brew analytics off
 #
 # To rehearse it without changing anything:   bash install.sh --practice
 
@@ -49,15 +51,15 @@ stop() {
 }
 
 # ask "Question?" Y   (or N): Y or N is what pressing Return means.
-# Succeeds if the answer is yes.
+# Succeeds if the answer is yes. With no Terminal to ask in, the answer is
+# always no: nothing is changed without a real yes.
 ask() {
   local reply="" hint="[y/N]"
   [ "$2" = Y ] && hint="[Y/n]"
-  if [ "$CAN_ASK" = 1 ]; then
-    printf '%s?%s %s %s ' "$AMBER" "$PLAIN" "$1" "$hint"
-    read -r reply <&3 || reply=""
-    [ -t 3 ] || printf '\n'
-  fi
+  [ "$CAN_ASK" = 1 ] || return 1
+  printf '%s?%s %s %s ' "$AMBER" "$PLAIN" "$1" "$hint"
+  read -r reply <&3 || reply=""
+  [ -t 3 ] || printf '\n'
   case "$reply" in
     [Yy]*) return 0 ;;
     [Nn]*) return 1 ;;
@@ -72,6 +74,11 @@ check_mac() {
   [ "$(id -u)" != 0 ] || stop "Please run this as yourself, without sudo."
   [ "$(sysctl -n hw.optional.arm64 2> /dev/null)" = 1 ] ||
     stop "Transclip needs a Mac with Apple Silicon (M1 or later). This Mac has an Intel chip."
+  # Terminal can be set to pretend to be an Intel Mac, which sends Homebrew
+  # to the wrong place.
+  if [ "$(sysctl -n sysctl.proc_translated 2> /dev/null)" = 1 ]; then
+    stop "Terminal is running under Rosetta. In Finder, open Applications, then Utilities, click Terminal once, press ⌘I, untick \"Open using Rosetta\", then quit Terminal, open it again and run this again."
+  fi
 
   local version major minor
   version="$(sw_vers -productVersion)"
@@ -116,6 +123,8 @@ get_homebrew() {
     stop "Homebrew's installer didn't finish. Its message is above. Nothing else was changed."
   [ -x "$BREW" ] || stop "Homebrew's installer finished, but Homebrew isn't at $PREFIX."
   FRESH_HOMEBREW=1
+  say "  Homebrew's \"Next steps\" above are already done for you: there's nothing to paste."
+  say "  Homebrew keeps anonymous usage statistics. To turn that off: brew analytics off"
 }
 
 # ---------- 3. can Terminal find Homebrew?
@@ -185,15 +194,28 @@ offer_updates() {
 
 install_transclip() {
   say "${BOLD}Installing Transclip and what it uses:${PLAIN} yt-dlp, ffmpeg and NVIDIA's speech model (about 650 MB)."
+  [ "$FRESH_HOMEBREW" = 0 ] && say "  If your yt-dlp or ffmpeg are out of date, Homebrew updates them too."
+  # If an older Transclip is here, Homebrew has to refresh its list first, or
+  # it won't know there's a newer one (by itself it only looks once a day).
+  local had=""
+  [ -x "$BREW" ] && had="$("$BREW" list --versions transclip 2> /dev/null)"
   if [ "$PRACTICE" = 1 ]; then
+    [ -n "$had" ] && say "  (practice) would run: brew update"
     say "  (practice) would run: brew install cjpowis/tap/transclip"
     return 0
+  fi
+  if [ -n "$had" ]; then
+    "$BREW" update || note "Homebrew couldn't refresh its list. Carrying on."
   fi
   "$BREW" install cjpowis/tap/transclip ||
     stop "Homebrew couldn't install Transclip. Its message is above."
   local version
   version="$("$BREW" list --versions transclip 2> /dev/null | cut -d' ' -f2)"
   done_ "Transclip ${version:+$version }is installed"
+  # Version 0.2 downloaded its own copy of the speech model. It isn't needed now.
+  if [ -d "$HOME/Library/Application Support/transclip/models" ]; then
+    note "An older Transclip left its speech model behind. To free about 650 MB: transclip --delete-model"
+  fi
 }
 
 # ---------- 6. what next

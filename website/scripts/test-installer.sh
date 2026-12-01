@@ -28,7 +28,7 @@ setup() {
   : > "$SANDBOX/answers"
   export TRANSCLIP_BREW_PREFIX="$SANDBOX/homebrew"
   export TRANSCLIP_TTY="$SANDBOX/answers"
-  export FAKE_OS=Darwin FAKE_ARM=1 FAKE_MACOS=15.2 FAKE_OUTDATED=0 FAKE_INSTALL_EXIT=0 FAKE_CURL_FAIL=0
+  export FAKE_OS=Darwin FAKE_ARM=1 FAKE_ROSETTA=0 FAKE_MACOS=15.2 FAKE_OUTDATED=0 FAKE_INSTALL_EXIT=0 FAKE_CURL_FAIL=0
   RUN_PATH="$SANDBOX/bin:/usr/bin:/bin"
   RUN_SHELL=/bin/zsh
   RUN_TERM=Apple_Terminal
@@ -39,7 +39,10 @@ case "$1" in -s) echo "$FAKE_OS" ;; -m) echo arm64 ;; esac
 EOF
   cat > "$SANDBOX/bin/sysctl" <<'EOF'
 #!/bin/bash
-echo "$FAKE_ARM"
+case "$*" in
+  *hw.optional.arm64*) echo "$FAKE_ARM" ;;
+  *sysctl.proc_translated*) echo "$FAKE_ROSETTA" ;;
+esac
 EOF
   cat > "$SANDBOX/bin/sw_vers" <<'EOF'
 #!/bin/bash
@@ -70,8 +73,16 @@ case "$1" in
     i=0
     while [ "$i" -lt "$FAKE_OUTDATED" ]; do echo "app$i"; i=$((i + 1)); done
     ;;
-  install) exit "$FAKE_INSTALL_EXIT" ;;
-  list) echo "transclip 0.3.0" ;;
+  update) touch "$SANDBOX/tap-is-fresh" ;;
+  install)
+    [ "$FAKE_INSTALL_EXIT" = 0 ] || exit "$FAKE_INSTALL_EXIT"
+    # Like the real one: a Transclip that's already there is only upgraded
+    # once Homebrew has refreshed its list with `brew update`.
+    if [ ! -e "$SANDBOX/installed" ] || [ -e "$SANDBOX/tap-is-fresh" ]; then
+      echo 0.3.0 > "$SANDBOX/installed"
+    fi
+    ;;
+  list) [ -e "$SANDBOX/installed" ] && echo "transclip $(cat "$SANDBOX/installed")" ;;
 esac
 exit 0
 EOF
@@ -85,6 +96,9 @@ EOF
       ;;
   esac
 }
+
+# Pretend an older Transclip is already installed.
+has_old_transclip() { echo 0.2.0 > "$SANDBOX/installed"; }
 
 # answers y n ...   (one per question, in order; "" means just pressing Return)
 answers() { printf '%s\n' "$@" > "$SANDBOX/answers"; }
@@ -270,6 +284,60 @@ TEST="other shells are told the line instead"
 setup off-path; RUN_SHELL=/opt/homebrew/bin/fish; answers n; run
 check "prints the line" says "brew shellenv"
 check "writes no profile" no_profile
+
+# ---------- found by Compatibility & Release's read-through
+
+TEST="Terminal is running under Rosetta"
+setup missing; FAKE_ROSETTA=1; answers y; run
+check "stops" exit_is 1
+check "says why" says "Rosetta"
+check "says how to turn it off" says "Open using Rosetta"
+check "does nothing" did_nothing
+
+TEST="moving up from Transclip 0.2"
+setup on-path; has_old_transclip; run
+check "refreshes Homebrew's list first" before "brew update" "brew install"
+check "ends up on the new version" says "Transclip 0.3.0 is installed"
+check "never claims the old one" never_says "0.2.0 is installed"
+
+TEST="a first install doesn't need the refresh"
+setup on-path; run
+check "no brew update" never_did "brew update"
+
+TEST="Homebrew not found by Terminal, and nowhere to ask"
+setup off-path; export TRANSCLIP_TTY="$SANDBOX/no-such-terminal"; run
+check "does not touch the profile" no_profile
+check "still installs Transclip" did "brew install cjpowis/tap/transclip"
+check "says how to run it" says "$TRANSCLIP_BREW_PREFIX/bin/transclip"
+check "opens nothing" never_did "open "
+
+TEST="other apps have updates, and nowhere to ask"
+setup on-path; FAKE_OUTDATED=4; export TRANSCLIP_TTY="$SANDBOX/no-such-terminal"; run
+check "does not update them" never_did "brew upgrade"
+check "succeeds" exit_is 0
+
+TEST="the old version's speech model is still on the Mac"
+setup on-path; has_old_transclip; mkdir -p "$SANDBOX/home/Library/Application Support/transclip/models"; run
+check "says how to free the space" says "transclip --delete-model"
+check "says how much" says "650 MB"
+
+TEST="no old speech model"
+setup on-path; run
+check "says nothing about it" never_says "delete-model"
+
+TEST="a brand-new Homebrew: its own instructions, and its statistics"
+setup missing; answers y n; run
+check "says Homebrew's Next steps are done" says "already done"
+check "says Homebrew has its own statistics" says "brew analytics off"
+
+TEST="Homebrew was already there: no word about statistics"
+setup on-path; run
+check "stays quiet" never_says "analytics"
+
+TEST="practice, moving up from 0.2"
+setup on-path; has_old_transclip; run --practice
+check "does not refresh" never_did "brew update"
+check "does not install" never_did "brew install"
 
 # ---------- practice mode changes nothing
 
