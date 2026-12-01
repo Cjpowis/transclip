@@ -1,0 +1,164 @@
+# The installer, for real, on a clean Mac borrowed from GitHub for a few
+# minutes. Nothing here runs on Colin's Mac or touches his Transclip.
+#
+#   fresh:   removes the Homebrew that GitHub's Mac comes with, so it is like
+#            a brand-new Mac, then runs the installer the way a visitor would.
+#   upgrade: keeps Homebrew, installs the real Transclip 0.2.0 with an
+#            out-of-date Homebrew list, then lets the installer move it up.
+#
+# Run by hand only (and on pushes to the test branch while it exists).
+
+name: Installer, real test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [installer-real-test]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-real-test
+  cancel-in-progress: true
+
+env:
+  # The tap commit that added Transclip 0.2.0 (Cjpowis/homebrew-tap).
+  OLD_TAP_COMMIT: 6c9e597a3
+  OLD_VERSION: 0.2.0
+
+jobs:
+  fresh:
+    name: Brand-new Mac, no Homebrew
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What Transclip version Homebrew will install
+        run: |
+          brew tap cjpowis/tap
+          want="$(brew info --json=v2 cjpowis/tap/transclip | jq -r '.formulae[0].versions.stable')"
+          echo "WANT=$want" >> "$GITHUB_ENV"
+          echo "Expecting Transclip $want"
+
+      - name: Remove Homebrew, like a Mac that never had it
+        run: |
+          NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)"
+          sudo rm -rf /opt/homebrew
+          for f in ~/.zprofile ~/.zshrc ~/.bash_profile ~/.bashrc ~/.profile; do
+            if [ -f "$f" ]; then sed -i '' '/brew shellenv/d;/[Hh]omebrew/d' "$f"; fi
+          done
+          if env -i HOME="$HOME" TERM=xterm /bin/zsh -l -c 'command -v brew'; then
+            echo "::error::brew is still there"; exit 1
+          fi
+          echo "No Homebrew. Ready."
+
+      - name: Practice run changes nothing
+        run: |
+          printf 'y\ny\n' > "$RUNNER_TEMP/answers"
+          env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh TERM=xterm \
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin NO_COLOR=1 \
+            TRANSCLIP_TTY="$RUNNER_TEMP/answers" \
+            /bin/bash website/public/install.sh --practice | tee practice.log
+          grep -q "Nothing was changed" practice.log
+          test ! -e /opt/homebrew
+          if grep -qs "brew shellenv" ~/.zprofile; then echo "::error::practice wrote the profile"; exit 1; fi
+
+      - name: The real thing, as a visitor would run it
+        run: |
+          set -o pipefail
+          # Yes to Homebrew, no to opening a new Terminal window (there is
+          # no screen here to open it on).
+          printf 'y\nn\n' > "$RUNNER_TEMP/answers"
+          cat website/public/install.sh | env -i HOME="$HOME" USER="$USER" \
+            SHELL=/bin/zsh TERM=xterm TERM_PROGRAM=Apple_Terminal \
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin NO_COLOR=1 \
+            TRANSCLIP_TTY="$RUNNER_TEMP/answers" /bin/bash | tee install.log
+
+      - name: Check what it did
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          test -x /opt/homebrew/bin/brew || fail "Homebrew not installed"
+          [ "$(grep -c 'brew shellenv' ~/.zprofile)" = 1 ] || fail "~/.zprofile should have the line exactly once"
+          grep -q "Transclip $WANT is installed" install.log || fail "didn't say Transclip $WANT is installed"
+          grep -q "already done" install.log || fail "didn't say Homebrew's Next steps are done"
+          grep -q "brew analytics off" install.log || fail "didn't mention Homebrew's statistics"
+          grep -q "can't find transclip yet" install.log || fail "didn't explain the new window"
+          grep -q "Open a new Terminal window now?" install.log || fail "didn't offer a new window"
+          ! grep -qi "other Homebrew apps" install.log || fail "mentioned other apps"
+          # A new Terminal window: a fresh login shell must find both.
+          got="$(env -i HOME="$HOME" TERM=xterm /bin/zsh -l -c 'command -v brew >/dev/null && transclip --version' | cut -d' ' -f2)"
+          [ "$got" = "$WANT" ] || fail "a new window found transclip '$got', expected $WANT"
+          echo "A new window finds brew and Transclip $got."
+
+      - name: Running it again is harmless
+        run: |
+          set -o pipefail
+          printf '\n\n' > "$RUNNER_TEMP/answers"
+          env -i HOME="$HOME" TERM=xterm TERM_PROGRAM=Apple_Terminal NO_COLOR=1 \
+            TRANSCLIP_TTY="$RUNNER_TEMP/answers" \
+            /bin/zsh -l -c 'cat website/public/install.sh | /bin/bash' | tee again.log
+          [ "$(grep -c 'brew shellenv' ~/.zprofile)" = 1 ]
+          grep -q "All done. Type transclip" again.log
+          if grep -q "Homebrew isn't installed" again.log; then echo "::error::lost Homebrew"; exit 1; fi
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fresh-logs
+          path: "*.log"
+          if-no-files-found: ignore
+
+  upgrade:
+    name: Moving up from Transclip 0.2.0
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the real 0.2.0, with an out-of-date Homebrew list
+        run: |
+          brew tap cjpowis/tap
+          want="$(brew info --json=v2 cjpowis/tap/transclip | jq -r '.formulae[0].versions.stable')"
+          echo "WANT=$want" >> "$GITHUB_ENV"
+          tap="$(brew --repo cjpowis/tap)"
+          git -C "$tap" reset --hard "$OLD_TAP_COMMIT"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install cjpowis/tap/transclip
+          old="$(transclip --version | cut -d' ' -f2)"
+          [ "$old" = "$OLD_VERSION" ] || { echo "::error::got $old, wanted $OLD_VERSION"; exit 1; }
+          # 0.2.0 kept its speech model here; the installer should mention it.
+          mkdir -p "$HOME/Library/Application Support/transclip/models"
+          echo "Transclip $old installed; Homebrew's list is stale."
+
+      - name: Run the installer
+        run: |
+          set -o pipefail
+          printf '\n\n' > "$RUNNER_TEMP/answers"
+          cat website/public/install.sh | env -u HOMEBREW_NO_AUTO_UPDATE \
+            NO_COLOR=1 SHELL=/bin/zsh TRANSCLIP_TTY="$RUNNER_TEMP/answers" \
+            /bin/bash | tee upgrade.log
+
+      - name: Check it moved up
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          got="$(transclip --version | cut -d' ' -f2)"
+          [ "$got" = "$WANT" ] || fail "still on $got, expected $WANT"
+          grep -q "Transclip $WANT is installed" upgrade.log || fail "didn't say $WANT is installed"
+          ! grep -q "$OLD_VERSION is installed" upgrade.log || fail "claimed the old version"
+          grep -q "transclip --delete-model" upgrade.log || fail "didn't mention the old speech model"
+          ! grep -qi "other Homebrew apps" upgrade.log || fail "mentioned other apps"
+          echo "Moved up from $OLD_VERSION to $got."
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-logs
+          path: "*.log"
+          if-no-files-found: ignore
