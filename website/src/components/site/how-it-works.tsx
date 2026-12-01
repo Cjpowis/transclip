@@ -407,7 +407,8 @@ function StateChip({ state, last }: { state: CardState; last: boolean }) {
   return (
     <span
       className={cn(
-        "inline-flex w-24 shrink-0 justify-center rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap transition-colors duration-500",
+        // One width on phones, so a new label never re-wraps the title beside it.
+        "inline-flex shrink-0 justify-center rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap transition-colors duration-500 max-lg:w-24 max-lg:px-2",
         look
       )}
     >
