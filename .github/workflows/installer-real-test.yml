@@ -62,7 +62,11 @@ jobs:
       - name: What Transclip version Homebrew will install
         run: |
           brew tap cjpowis/tap
-          want="$(brew info --json=v2 cjpowis/tap/transclip | jq -r '.formulae[0].versions.stable')"
+          # Read the version from the formula file itself: newer Homebrew refuses to
+          # load a formula from a tap it hasn't been told to trust (installing it
+          # by its full name is fine, which is what the installer does).
+          want="$(grep -o 'releases/download/v[0-9][0-9.]*/' "$(brew --repo cjpowis/tap)/Formula/transclip.rb" | head -1 | sed 's|.*/v||; s|/$||')"
+          [ -n "$want" ] || { echo "::error::couldn't read the formula's version"; exit 1; }
           echo "WANT=$want" >> "$GITHUB_ENV"
           echo "Expecting Transclip $want"
 
@@ -157,7 +161,11 @@ jobs:
       - name: Install the real 0.2.0, with an out-of-date Homebrew list
         run: |
           brew tap cjpowis/tap
-          want="$(brew info --json=v2 cjpowis/tap/transclip | jq -r '.formulae[0].versions.stable')"
+          # Read the version from the formula file itself: newer Homebrew refuses to
+          # load a formula from a tap it hasn't been told to trust (installing it
+          # by its full name is fine, which is what the installer does).
+          want="$(grep -o 'releases/download/v[0-9][0-9.]*/' "$(brew --repo cjpowis/tap)/Formula/transclip.rb" | head -1 | sed 's|.*/v||; s|/$||')"
+          [ -n "$want" ] || { echo "::error::couldn't read the formula's version"; exit 1; }
           echo "WANT=$want" >> "$GITHUB_ENV"
           tap="$(brew --repo cjpowis/tap)"
           git -C "$tap" reset --hard "$OLD_TAP_COMMIT"
