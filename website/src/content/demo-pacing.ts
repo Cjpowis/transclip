@@ -21,4 +21,6 @@ export const DEMO_PACING: { startWith: SourceId; speed: number } = {
 export const TIMING = {
   explainerHold: 5600,
   explainerStep: 850,
+  /** After someone picks a kind of video, how long before it plays by itself again. */
+  explainerResume: 8000,
 } as const

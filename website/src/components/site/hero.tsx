@@ -1,7 +1,7 @@
 import { ArrowDown } from "lucide-react"
 import { motion } from "motion/react"
 
-import { INSTALL_COMMAND, LINKS } from "@/content/transclip"
+import { INSTALLER_COMMAND, LINKS } from "@/content/transclip"
 
 import { CopyCommand, GitHubMark } from "./bits"
 import { RecordingDemo } from "./recording-demo"
@@ -12,7 +12,7 @@ export function Header() {
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
         <a
           href="#top"
-          className="inline-flex items-center gap-2.5"
+          className="inline-flex items-center gap-2.5 max-sm:min-h-11"
           aria-label="Transclip, back to the top"
         >
           <span className="grid size-8 place-items-center rounded-[0.6rem] bg-coral shadow-[0_6px_14px_-6px_var(--coral)]">
@@ -45,7 +45,7 @@ export function Header() {
           </a>
           <a
             href={LINKS.repo}
-            className="ml-1 inline-flex h-10 items-center gap-2 rounded-full bg-ink px-4 text-sm font-semibold text-paper transition-transform hover:-translate-y-0.5"
+            className="ml-1 inline-flex h-10 items-center gap-2 rounded-full bg-ink px-4 text-sm font-semibold text-paper transition-transform hover:-translate-y-0.5 max-sm:h-11"
           >
             <GitHubMark className="size-4" />
             GitHub
@@ -60,7 +60,7 @@ export function Hero() {
   return (
     <section
       id="top"
-      className="relative scroll-mt-20 overflow-hidden px-5 pt-10 pb-20 sm:px-8 sm:pt-14 lg:pb-28"
+      className="relative overflow-hidden px-5 pt-10 pb-20 sm:px-8 sm:pt-14 lg:pb-28"
     >
       {/* One soft wash of colour behind the headline; nothing else. */}
       <div
@@ -134,14 +134,22 @@ export function Hero() {
           className="mt-8 flex flex-col items-center gap-3.5"
         >
           <CopyCommand
-            command={INSTALL_COMMAND}
+            command={INSTALLER_COMMAND}
             label="Install command"
             size="lg"
-            className="w-full max-w-[30rem]"
+            stacked
+            wrap
+            className="w-full max-w-[34rem]"
           />
+          <p className="max-w-[30rem] text-sm text-pretty text-ink-soft">
+            One line does it all. It checks your Mac, sets up{" "}
+            <strong className="font-semibold text-ink">Homebrew</strong> if you
+            need it, then installs Transclip. It asks before it changes
+            anything.
+          </p>
           <a
             href="#install"
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-ink-soft hover:text-ink"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-ink-soft hover:text-ink max-sm:min-h-11"
           >
             Never used Terminal? It's three steps
             <ArrowDown className="size-3.5" aria-hidden />

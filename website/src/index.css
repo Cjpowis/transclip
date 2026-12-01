@@ -104,7 +104,7 @@
   --card: #fffdf9;
   --ink: #2a1c15;
   --ink-soft: #6b574b;
-  --line: rgb(42 28 21 / 0.12);
+  --line: color-mix(in srgb, var(--ink) 12%, transparent);
   --coral: #f0603f;
   --coral-deep: #c43a22;
   --apricot: #ffe2cf;
@@ -151,6 +151,8 @@
   html {
     @apply font-sans;
     scroll-behavior: smooth;
+    /* Room for the sticky header, so nothing linked to or tabbed to lands under it. */
+    scroll-padding-top: 5rem;
     -webkit-text-size-adjust: 100%;
   }
   body {

@@ -1,5 +1,3 @@
-import { Search } from "lucide-react"
-import { motion, useReducedMotion } from "motion/react"
 import type { ReactNode } from "react"
 
 import {
@@ -7,23 +5,21 @@ import {
   HOMEBREW_COMMAND,
   INSTALL_COMMAND,
   LINKS,
+  REQUIREMENTS,
 } from "@/content/transclip"
 
 import {
   CopyCommand,
   GitHubMark,
   InlineCode,
-  Kbd,
   Reveal,
   SectionHeading,
 } from "./bits"
+import { InstallSteps } from "./install-steps"
 
 export function Install() {
   return (
-    <section
-      id="install"
-      className="scroll-mt-16 bg-paper-deep px-5 py-20 sm:px-8 lg:py-28"
-    >
+    <section id="install" className="bg-paper-deep px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading
         eyebrow="Install"
         title="Never used Terminal? It's three steps."
@@ -32,176 +28,70 @@ export function Install() {
         and it does the rest.
       </SectionHeading>
 
-      <ol className="mx-auto mt-14 grid max-w-6xl grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-3">
-        <Step number={1} title="Open Terminal">
-          <SpotlightArt />
-          <p>
-            Press <Kbd>⌘</Kbd> and <Kbd>Space</Kbd>, type{" "}
-            <strong className="font-semibold text-ink">Terminal</strong>, press{" "}
-            <Kbd>Return</Kbd>.
-          </p>
-        </Step>
+      <Reveal className="mt-6 flex justify-center">
+        <p className="inline-flex items-center gap-2 rounded-2xl bg-card px-4 py-1.5 text-left text-sm font-medium text-ink-soft ring-1 ring-line sm:rounded-full">
+          <span className="size-2 shrink-0 rounded-full bg-coral" aria-hidden />
+          {REQUIREMENTS}
+        </p>
+      </Reveal>
 
-        <Step number={2} title="Paste this and press Return" delay={0.08}>
-          <CopyCommand
-            command={INSTALL_COMMAND}
-            label="Install command"
-            stacked
-          />
-          <p>
-            This also installs{" "}
-            <strong className="font-semibold text-ink">yt-dlp</strong> and{" "}
-            <strong className="font-semibold text-ink">ffmpeg</strong>, which
-            Transclip uses, and NVIDIA's speech model (about 650 MB), so it's
-            ready for the first video that needs it.
-          </p>
-        </Step>
-
-        <Step number={3} title="Type transclip" delay={0.16}>
-          <div className="rounded-xl bg-term px-4 py-3 font-mono text-sm text-term-ink">
-            <span className="text-term-muted">~ % </span>transclip
-            <span className="ml-px inline-block h-[1.1em] w-[0.58em] translate-y-[0.2em] bg-term-ink motion-safe:animate-caret" />
-          </div>
-          <p>
-            Press Return. The first time, it asks whether to keep your
-            transcripts in History: press <InlineCode>1</InlineCode> or{" "}
-            <InlineCode>2</InlineCode>. Then paste a YouTube link and press
-            Return. The transcript is copied to your clipboard straight away and
-            shown on screen. Press <InlineCode>c</InlineCode> to copy it again,{" "}
-            <InlineCode>s</InlineCode> to save it as a text file,{" "}
-            <InlineCode>q</InlineCode> to quit, or <Kbd>Esc</Kbd> for the next
-            video.
-          </p>
-        </Step>
-      </ol>
+      <InstallSteps />
 
       <Reveal className="mx-auto mt-5 max-w-6xl rounded-[2rem] bg-card p-6 ring-1 ring-line sm:p-9">
-        <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:items-center lg:gap-12">
+        <div
+          id="by-hand"
+          className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:gap-12"
+        >
           <div>
             <h3 className="font-display text-3xl leading-tight font-medium">
-              Step 2 says it can't find “brew”?
+              Already use Homebrew, or rather do it yourself?
             </h3>
             <p className="mt-3 text-ink-soft">
-              Then you need Homebrew first. Paste this line (it's the one from{" "}
-              <a
-                className="font-medium text-coral-deep underline underline-offset-4"
-                href={LINKS.homebrew}
-              >
-                brew.sh
-              </a>
-              ) and press Return, then do step 2 again.
+              These two lines are all the installer does for you. If you already
+              have Homebrew, you only need the second.
             </p>
           </div>
-          <div>
-            <CopyCommand
-              command={HOMEBREW_COMMAND}
-              label="Homebrew install command"
-            />
-            <ul className="mt-4 space-y-2 text-sm text-ink-soft">
-              <li className="flex gap-2">
-                <Dot />
-                It asks for your Mac password. Nothing shows as you type, which
-                is normal.
-              </li>
-              <li className="flex gap-2">
-                <Dot />
-                When it finishes it prints “Next steps” with a couple of lines
-                to paste. Paste them, or Terminal won't find brew.
-              </li>
-            </ul>
-          </div>
+          <ol className="space-y-5">
+            <li>
+              <p className="mb-2.5 text-sm text-ink-soft">
+                <strong className="font-semibold text-ink">1. Homebrew</strong>,
+                from{" "}
+                <a
+                  className="font-medium text-coral-deep underline underline-offset-4"
+                  href={LINKS.homebrew}
+                >
+                  brew.sh
+                </a>
+                . It asks for your Mac password (nothing shows as you type) and
+                ends with “Next steps”: paste those lines too, or Terminal won't
+                find brew.
+              </p>
+              <CopyCommand
+                command={HOMEBREW_COMMAND}
+                label="Homebrew install command"
+                wrap
+              />
+            </li>
+            <li>
+              <p className="mb-2.5 text-sm text-ink-soft">
+                <strong className="font-semibold text-ink">2. Transclip</strong>
+              </p>
+              <CopyCommand
+                command={INSTALL_COMMAND}
+                label="Transclip install command"
+                wrap
+              />
+            </li>
+          </ol>
         </div>
       </Reveal>
     </section>
   )
 }
 
-function Dot() {
-  return (
-    <span
-      className="mt-2 size-1.5 shrink-0 rounded-full bg-coral"
-      aria-hidden
-    />
-  )
-}
-
-function Step({
-  number,
-  title,
-  children,
-  delay,
-}: {
-  number: number
-  title: string
-  children: ReactNode
-  delay?: number
-}) {
-  return (
-    <li className="list-none">
-      <Reveal
-        delay={delay}
-        className="flex h-full flex-col gap-5 rounded-[2rem] bg-card p-6 ring-1 ring-line sm:p-8"
-      >
-        <div className="flex items-center gap-4">
-          <span className="grid size-11 shrink-0 place-items-center rounded-full bg-coral font-display text-2xl font-medium text-white">
-            {number}
-          </span>
-          <h3 className="text-xl leading-snug font-semibold">{title}</h3>
-        </div>
-        <div className="flex flex-1 flex-col gap-4 text-ink-soft [&>p]:leading-relaxed">
-          {children}
-        </div>
-      </Reveal>
-    </li>
-  )
-}
-
-/** ⌘ and Space being pressed, and "Terminal" appearing in Spotlight. */
-function SpotlightArt() {
-  const still = useReducedMotion() ?? false
-  const press = (delay: number) =>
-    still
-      ? {}
-      : {
-          animate: {
-            y: [0, 3, 0],
-            boxShadow: [
-              "0 3px 0 rgb(42 28 21 / 0.2)",
-              "0 0px 0 rgb(42 28 21 / 0.2)",
-              "0 3px 0 rgb(42 28 21 / 0.2)",
-            ],
-          },
-          transition: {
-            duration: 0.5,
-            delay,
-            repeat: Infinity,
-            repeatDelay: 3.3,
-          },
-        }
-  const key =
-    "grid h-11 place-items-center rounded-xl bg-paper text-base font-medium ring-1 ring-line shadow-[0_3px_0_rgb(42_28_21/0.2)]"
-
-  return (
-    <div className="flex flex-col gap-3" aria-hidden>
-      <div className="flex gap-2">
-        <motion.span {...press(0)} className={`${key} w-12`}>
-          ⌘
-        </motion.span>
-        <motion.span {...press(0.12)} className={`${key} flex-1 text-sm`}>
-          Space
-        </motion.span>
-      </div>
-      <div className="flex h-11 items-center gap-2.5 rounded-xl bg-paper px-3.5 ring-1 ring-line">
-        <Search className="size-4 text-ink-soft" />
-        <span className="text-ink">Terminal</span>
-      </div>
-    </div>
-  )
-}
-
 export function GoodToKnow() {
   return (
-    <section className="px-5 py-24 sm:px-8">
+    <section className="bg-paper-deep px-5 py-24 sm:px-8">
       <div className="mx-auto grid max-w-6xl gap-10 lg:grid-cols-[1fr_1.4fr] lg:gap-16">
         <Reveal>
           <h2 className="font-display text-4xl leading-[1.05] font-medium sm:text-5xl">
@@ -254,7 +144,7 @@ export function Footer() {
         </div>
 
         <div className="mt-10 grid gap-8 text-sm text-paper/70 lg:grid-cols-[auto_1fr] lg:gap-16 [&_a]:text-paper [&_a:focus-visible]:outline-paper">
-          <ul className="flex flex-wrap gap-x-6 gap-y-2 font-medium lg:flex-col">
+          <ul className="flex flex-wrap gap-x-6 gap-y-2 font-medium max-sm:gap-y-0 lg:flex-col max-sm:[&_a]:inline-flex max-sm:[&_a]:min-h-11 max-sm:[&_a]:items-center">
             <li>
               <a className={link} href={LINKS.discussions}>
                 Ask a question

@@ -3,7 +3,7 @@ import { MotionConfig } from "motion/react"
 import { Header, Hero } from "@/components/site/hero"
 import { HowItWorks } from "@/components/site/how-it-works"
 import { Footer, GoodToKnow, Install } from "@/components/site/install"
-import { Showcases } from "@/components/site/showcases"
+import { GoingFurther, Showcases } from "@/components/site/showcases"
 
 export function App() {
   return (
@@ -22,6 +22,7 @@ export function App() {
         <HowItWorks />
         <Showcases />
         <Install />
+        <GoingFurther />
         <GoodToKnow />
       </main>
       <Footer />
