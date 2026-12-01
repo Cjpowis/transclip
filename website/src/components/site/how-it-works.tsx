@@ -47,12 +47,24 @@ export function HowItWorks() {
   const [target, setTarget] = useState(0)
   const [probe, setProbe] = useState(0)
   const [auto, setAuto] = useState(true)
+  // Goes up with every choice made by hand, to restart the wait below.
+  const [picks, setPicks] = useState(0)
 
-  const choose = (index: number, byHand: boolean) => {
-    if (byHand) setAuto(false)
+  // Someone picked a kind of video: show its answer at once, without
+  // stepping through the sources before it, and stop playing for a while.
+  const choose = (index: number) => {
+    setAuto(false)
+    setPicks((n) => n + 1)
     setTarget(index)
-    setProbe(0)
+    setProbe(index)
   }
+
+  // Left alone for a while after a pick, it plays by itself again.
+  useEffect(() => {
+    if (auto) return undefined
+    const id = window.setTimeout(() => setAuto(true), TIMING.explainerResume)
+    return () => window.clearTimeout(id)
+  }, [auto, picks])
 
   const wide = useMediaQuery("(min-width: 1024px)")
   const step = still ? target : Math.min(probe, target)
@@ -69,8 +81,12 @@ export function HowItWorks() {
     }
     if (!auto) return undefined
     const id = window.setTimeout(() => {
-      setTarget((t) => (t + 1) % CASES.length)
-      setProbe(0)
+      // The next kind of video carries on from the source in use: that one
+      // comes back empty and the link moves on. Only the wrap back to the
+      // first kind starts from the top.
+      const next = (target + 1) % CASES.length
+      setTarget(next)
+      if (next === 0) setProbe(0)
     }, TIMING.explainerHold)
     return () => window.clearTimeout(id)
   }, [still, inView, probe, target, auto])
@@ -104,7 +120,7 @@ export function HowItWorks() {
               key={c.id}
               type="button"
               aria-pressed={i === target}
-              onClick={() => choose(i, true)}
+              onClick={() => choose(i)}
               className={cn(
                 "relative rounded-[0.85rem] px-1.5 py-2 text-[13px] leading-tight font-medium transition-colors sm:rounded-full sm:px-4 sm:text-sm",
                 i === target ? "text-paper" : "text-ink-soft hover:text-ink"
