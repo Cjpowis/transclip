@@ -3,7 +3,9 @@ import {
   ArrowRight,
   Check,
   Eye,
+  Pause,
   PenLine,
+  Play,
   RotateCcw,
   Search,
 } from "lucide-react"
@@ -11,6 +13,7 @@ import {
   AnimatePresence,
   motion,
   useInView,
+  useIsPresent,
   useReducedMotion,
 } from "motion/react"
 import {
@@ -29,8 +32,10 @@ import { CopyCommand, InlineCode, Kbd } from "./bits"
 
 /*
  * The three install steps, one at a time: a list beside a picture on a
- * laptop, a list that folds open on a phone. Back and Next move between
- * steps; nothing moves on by itself. Each picture is drawn straight from the
+ * laptop, a list that folds open on a phone. It plays through by itself: each
+ * picture plays once, the finished step holds for 1.5 s, then the next opens,
+ * stopping on the last. Back, Next, a copy or a click in a step hands control
+ * to the visitor; the round button pauses and resumes. Each picture is drawn straight from the
  * time since its step opened, so it can loop, and so a still frame (for
  * visitors who ask for less motion) is just one moment of it.
  */
@@ -89,17 +94,38 @@ function drawKey(key: HTMLElement, p: number, glow = 0) {
   key.style.boxShadow = `0 ${((1 - p) * 2).toFixed(2)}px 0 ${fade(INK, 0.2)},0 0 0 1px ${fade(INK, 0.12)}${ring}`
 }
 
+/** How the walkthrough wants a step's picture played. */
+type Run = {
+  /** Play it once and stop on its finished frame (automatic mode), or loop. */
+  once: boolean
+  /** Changes whenever the picture should start again from the beginning. */
+  runKey: number
+  /** Called once per run, from the frame loop, on the frame where it finishes. */
+  onDone: () => void
+}
+
 /**
- * Calls `draw(root, seconds)` every frame while `playing`, starting from 0.
- * When `still`, draws the single moment `stillAt` instead.
+ * Calls `draw(root, seconds)` every frame while `playing`. Pausing (or
+ * scrolling away) keeps its place; a new `runKey` starts it from 0. With
+ * `once`, it stops on the frame where `end` (the scene's last movement) is
+ * reached and reports that. When `still`, draws the single moment `stillAt`.
  */
 function useScene(
   root: RefObject<HTMLDivElement | null>,
   playing: boolean,
   still: boolean,
   stillAt: number,
-  draw: (root: HTMLElement, t: number) => void
+  end: number,
+  draw: (root: HTMLElement, t: number) => void,
+  { once, runKey, onDone }: Run
 ) {
+  const time = useRef(0)
+  const lastRun = useRef(runKey)
+  const reported = useRef(-1)
+  const done = useRef(onDone)
+  useEffect(() => {
+    done.current = onDone
+  })
   useEffect(() => {
     const el = root.current
     if (!el) return undefined
@@ -110,19 +136,38 @@ function useScene(
       resized.observe(el)
       return () => resized.disconnect()
     }
+    if (lastRun.current !== runKey) {
+      lastRun.current = runKey
+      time.current = 0
+    }
     if (!playing) return undefined
+    const finish = () => {
+      time.current = end
+      draw(el, end)
+      if (reported.current !== runKey) {
+        reported.current = runKey
+        done.current()
+      }
+    }
+    if (once && time.current >= end) {
+      finish()
+      return undefined
+    }
     let frame = 0
-    const start = performance.now()
+    const start = performance.now() - time.current * 1000
     const tick = (now: number) => {
-      draw(el, (now - start) / 1000)
+      const t = (now - start) / 1000
+      if (once && t >= end) return finish() // holds the finished frame
+      time.current = t
+      draw(el, t)
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(frame)
-  }, [root, playing, still, stillAt, draw])
+  }, [root, playing, still, stillAt, end, draw, once, runKey])
 }
 
-type ArtProps = { playing: boolean; still: boolean }
+type ArtProps = { playing: boolean; still: boolean; run: Run }
 
 function WindowBar({
   title,
@@ -195,6 +240,8 @@ const S1_MOVES: [number, number][] = [
   [1.85, 4.3],
   [4.3, 5.4],
 ]
+/** Step 1 is finished once its last movement (the pill, the last tick) is over. */
+const S1_END = Math.max(S1.pillIn + 0.3, S1_MOVES[2][1] + 0.3) * SLOW
 const SEARCH = "terminal"
 const letterAt = (i: number) => S1.typeStart + i * S1.letter
 
@@ -264,9 +311,19 @@ function drawOpenTerminal(root: HTMLElement, real: number) {
   })
 }
 
-function OpenTerminalArt({ playing, still }: ArtProps) {
+function OpenTerminalArt({ playing, still, run }: ArtProps) {
   const root = useRef<HTMLDivElement>(null)
-  useScene(root, playing, still, 7 * SLOW, drawOpenTerminal)
+  // A step folding shut on a phone stops at once, so two never play together.
+  const present = useIsPresent()
+  useScene(
+    root,
+    playing && present,
+    still,
+    7 * SLOW,
+    S1_END,
+    drawOpenTerminal,
+    run
+  )
   const moves: ReactNode[] = [
     <>
       Hold <Key k="cmd">⌘</Key> and press <Key k="space">Space</Key>
@@ -473,6 +530,9 @@ const LINES: Line[] = [
   },
 ]
 const NEW_WINDOW = 13.2
+const WINDOW_IN = 0.45
+/** Step 2 is finished once the new window has settled in. */
+const S2_END = NEW_WINDOW + WINDOW_IN
 const INSTALLER_LOOP = 17.5
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 const CURSOR =
@@ -530,17 +590,26 @@ function drawInstaller(root: HTMLElement, real: number) {
   const offset =
     overflow(last - 1) + (overflow(last) - overflow(last - 1)) * move
   one(root, "scroll").style.transform = `translateY(${(-offset).toFixed(2)}px)`
-  const win = ramp(t, NEW_WINDOW, 0.45)
+  const win = ramp(t, NEW_WINDOW, WINDOW_IN)
   const newWindow = one(root, "newwin")
   newWindow.style.opacity = (win * fade).toFixed(3)
   newWindow.style.transform = `translateY(${((1 - win) * 18).toFixed(2)}px) scale(${(0.96 + 0.04 * win).toFixed(4)})`
   all(root, "cursor").forEach((c) => (c.style.opacity = blink(real)))
 }
 
-function InstallerArt({ playing, still }: ArtProps) {
+function InstallerArt({ playing, still, run }: ArtProps) {
   const root = useRef<HTMLDivElement>(null)
   // The still is the moment after "All done", before the new window covers the log.
-  useScene(root, playing, still, NEW_WINDOW - 0.2, drawInstaller)
+  const present = useIsPresent()
+  useScene(
+    root,
+    playing && present,
+    still,
+    NEW_WINDOW - 0.2,
+    S2_END,
+    drawInstaller,
+    run
+  )
   return (
     <div ref={root} className="flex flex-col gap-3.5">
       <CopyCommand
@@ -618,6 +687,9 @@ function InstallerArt({ playing, still }: ArtProps) {
 // ---------- Step 3: type transclip, paste a link.
 
 const S3_LOOP = 7.5
+const S3_COPIED = 3.9
+/** Step 3 is finished once the "copied" pill has risen. */
+const S3_END = S3_COPIED + 0.3
 const COMMAND = "transclip"
 function drawTypeTransclip(root: HTMLElement, real: number) {
   const t = real % S3_LOOP
@@ -634,16 +706,17 @@ function drawTypeTransclip(root: HTMLElement, real: number) {
   const pasted = t >= 3.2
   one(root, "hint").style.display = pasted ? "none" : ""
   one(root, "link").textContent = pasted ? "https://youtu.be/Sempwv5MPMQ" : ""
-  const copied = ramp(t, 3.9, 0.3)
+  const copied = ramp(t, S3_COPIED, 0.3)
   const pill = one(root, "copied")
   pill.style.opacity = (copied * fade).toFixed(3)
   pill.style.transform = `translateX(-50%) translateY(${((1 - copied) * 6).toFixed(2)}px)`
   all(root, "cursor").forEach((c) => (c.style.opacity = blink(real)))
 }
 
-function TypeTransclipArt({ playing, still }: ArtProps) {
+function TypeTransclipArt({ playing, still, run }: ArtProps) {
   const root = useRef<HTMLDivElement>(null)
-  useScene(root, playing, still, 5.5, drawTypeTransclip)
+  const present = useIsPresent()
+  useScene(root, playing && present, still, 5.5, S3_END, drawTypeTransclip, run)
   return (
     <div
       ref={root}
@@ -749,24 +822,66 @@ function Badge({ i, state }: { i: number; state: "done" | "open" | "later" }) {
 
 /** How long a step takes to fold open or shut on a phone. */
 const FOLD_MS = 400
+/** How long a finished step stays on screen before the next one opens. */
+const HOLD_MS = 1500
+
+/**
+ * auto: plays through by itself. paused: frozen by the visitor. manual: the
+ * visitor took over (Back, Next, a copy, a click in the step), so pictures
+ * loop as before and nothing moves on. done: played through, stopped at the end.
+ */
+type Mode = "auto" | "paused" | "manual" | "done"
+
+const PLAY_LABEL: Record<Mode, string> = {
+  auto: "Pause the walkthrough",
+  paused: "Resume the walkthrough",
+  manual: "Play the walkthrough from here",
+  done: "Play the walkthrough again",
+}
 
 function StepNav({
   open,
   go,
   holdFocus = false,
+  mode,
+  onPlay,
+  playRef,
 }: {
   open: number
   go: (i: number) => void
   /** Laptop layout: Back vanishes on step 1, so hand its focus to Next. */
   holdFocus?: boolean
+  /** Omitted when motion is reduced: then there is nothing to play. */
+  mode?: Mode
+  onPlay?: () => void
+  playRef?: (el: HTMLButtonElement | null) => void
 }) {
   const last = open === STEPS.length - 1
   const next = useRef<HTMLButtonElement>(null)
   return (
     <div className="flex items-center gap-2.5">
-      <span className="mr-auto hidden text-sm text-ink-soft sm:inline">
-        Step {open + 1} of {STEPS.length}
-      </span>
+      <div className="mr-auto flex items-center gap-3">
+        {mode && onPlay && (
+          <button
+            ref={playRef}
+            type="button"
+            data-autoplay
+            onClick={onPlay}
+            aria-label={PLAY_LABEL[mode]}
+            title={PLAY_LABEL[mode]}
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-full text-ink-soft ring-1 ring-line transition-colors hover:text-ink"
+          >
+            {mode === "auto" ? (
+              <Pause className="size-4" aria-hidden />
+            ) : (
+              <Play className="size-4" aria-hidden />
+            )}
+          </button>
+        )}
+        <span className="hidden text-sm text-ink-soft sm:inline">
+          Step {open + 1} of {STEPS.length}
+        </span>
+      </div>
       {open > 0 && (
         <button
           type="button"
@@ -775,7 +890,7 @@ function StepNav({
             if (holdFocus && open === 1)
               requestAnimationFrame(() => next.current?.focus())
           }}
-          className="ml-auto inline-flex h-11 items-center gap-1.5 rounded-xl px-4 text-sm font-semibold text-ink-soft ring-1 ring-line transition-colors hover:text-ink sm:ml-0"
+          className="inline-flex h-11 items-center gap-1.5 rounded-xl px-4 text-sm font-semibold text-ink-soft ring-1 ring-line transition-colors hover:text-ink"
         >
           <ArrowLeft className="size-4" aria-hidden />
           Back
@@ -785,10 +900,7 @@ function StepNav({
         ref={next}
         type="button"
         onClick={() => go(last ? 0 : open + 1)}
-        className={cn(
-          "inline-flex h-11 items-center gap-1.5 rounded-xl bg-ink px-4 text-sm font-semibold text-paper transition-[background-color,transform] hover:bg-ink/90 active:scale-[0.97]",
-          open === 0 && "ml-auto"
-        )}
+        className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-ink px-4 text-sm font-semibold text-paper transition-[background-color,transform] hover:bg-ink/90 active:scale-[0.97]"
       >
         {last ? (
           <>
@@ -812,9 +924,76 @@ export function InstallSteps() {
   const inView = useInView(ref, { amount: 0.2 })
   const still = useReducedMotion() ?? false
   const wide = useMediaQuery("(min-width: 1024px)")
-  const playing = inView && !still
+  const [mode, setMode] = useState<Mode>("auto")
+  // The step whose picture finished in automatic mode (this run), if any.
+  const [finished, setFinished] = useState<number | null>(null)
+  // Goes up whenever the open step's picture should start from the beginning.
+  const [runKey, setRunKey] = useState(0)
+  const playing = inView && !still && mode !== "paused"
   const stateOf = (i: number) =>
     i < open ? "done" : i === open ? "open" : "later"
+
+  const show = (i: number, restart: boolean) => {
+    setFinished(null)
+    if (restart) setRunKey((k) => k + 1)
+    setOpen(i)
+  }
+
+  // The visitor took over: whatever was pending is cancelled (the hold
+  // timer below depends on `mode`), and nothing moves on by itself.
+  const takeOver = () => {
+    if (!still) setMode((m) => (m === "paused" ? m : "manual"))
+  }
+  const navigate = (i: number) => {
+    takeOver()
+    if (i !== open) show(i, true)
+  }
+
+  // A picture finished in automatic mode: the last one ends the walkthrough;
+  // otherwise the hold below moves on.
+  const done = (i: number) => {
+    if (i !== open || mode !== "auto") return
+    setFinished(i)
+    if (i === STEPS.length - 1) setMode("done")
+  }
+
+  // Folding list: if focus is on the play control when a step folds shut by
+  // itself, it moves to the same control in the step that opens.
+  const plays = useRef<(HTMLButtonElement | null)[]>([])
+  const handOff = useRef(false)
+
+  // Hold the finished step, then open the next one. One timer at most: any
+  // change (manual navigation, pause, scrolling away) cancels it.
+  useEffect(() => {
+    if (still || mode !== "auto" || finished !== open || !inView)
+      return undefined
+    if (open >= STEPS.length - 1) return undefined
+    const id = window.setTimeout(() => {
+      handOff.current =
+        !wide && plays.current.includes(document.activeElement as never)
+      setFinished(null)
+      setRunKey((k) => k + 1)
+      setOpen(open + 1)
+    }, HOLD_MS)
+    return () => window.clearTimeout(id)
+  }, [still, mode, finished, open, inView, wide])
+
+  useEffect(() => {
+    if (!handOff.current) return
+    handOff.current = false
+    plays.current[open]?.focus({ preventScroll: true })
+  }, [open])
+
+  const onPlay = () => {
+    if (mode === "auto") return setMode("paused")
+    if (mode === "paused") return setMode("auto")
+    // From a step the visitor chose, or from the start once it has finished.
+    if (mode === "done") {
+      moved.current = !wide
+      show(0, true)
+    } else show(open, true)
+    setMode("auto")
+  }
 
   // Folding list: Back and Next live inside the step that closes, so after
   // either one, focus goes to the opened step's title, and once the fold has
@@ -823,7 +1002,7 @@ export function InstallSteps() {
   const moved = useRef(false)
   const goFromNav = (i: number) => {
     moved.current = true
-    setOpen(i)
+    navigate(i)
   }
   useEffect(() => {
     if (!moved.current) return undefined
@@ -844,8 +1023,27 @@ export function InstallSteps() {
     return () => window.clearTimeout(id)
   }, [open, still])
 
+  const run = (i: number): Run => ({
+    once: mode !== "manual",
+    runKey,
+    onDone: () => done(i),
+  })
+  const control = still ? {} : { mode, onPlay }
+  // Copying the command, following a link or selecting text in a step.
+  const interacting = {
+    onPointerDownCapture: takeOver,
+    onKeyDownCapture: takeOver,
+  }
+
   return (
-    <div ref={ref} className="mx-auto mt-14 max-w-6xl">
+    <div
+      ref={ref}
+      data-walkthrough
+      data-step={open}
+      data-mode={still ? "off" : mode}
+      data-complete={finished === open ? "yes" : "no"}
+      className="mx-auto mt-14 max-w-6xl"
+    >
       {wide ? (
         <div className="grid grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] items-start gap-7">
           <ol className="flex flex-col gap-1">
@@ -854,7 +1052,7 @@ export function InstallSteps() {
                 <button
                   type="button"
                   aria-current={i === open ? "step" : undefined}
-                  onClick={() => setOpen(i)}
+                  onClick={() => navigate(i)}
                   className={cn(
                     "flex w-full items-start gap-3.5 rounded-[1.25rem] px-[18px] pt-[18px] pb-5 text-left transition-[background-color,box-shadow] duration-500",
                     i === open
@@ -886,6 +1084,7 @@ export function InstallSteps() {
               {STEPS.map(({ title, Art, note }, i) => (
                 <motion.div
                   key={title}
+                  data-art={i}
                   inert={i !== open}
                   initial={false}
                   animate={{
@@ -897,8 +1096,13 @@ export function InstallSteps() {
                     "flex flex-col gap-4",
                     i !== open && "pointer-events-none"
                   )}
+                  {...interacting}
                 >
-                  <Art playing={playing && i === open} still={still} />
+                  <Art
+                    playing={playing && i === open}
+                    still={still}
+                    run={run(i)}
+                  />
                   {note && (
                     <p className="leading-relaxed text-pretty text-ink-soft">
                       {note}
@@ -907,7 +1111,7 @@ export function InstallSteps() {
                 </motion.div>
               ))}
             </div>
-            <StepNav open={open} go={setOpen} holdFocus />
+            <StepNav open={open} go={navigate} holdFocus {...control} />
           </div>
         </div>
       ) : (
@@ -923,7 +1127,7 @@ export function InstallSteps() {
                 }}
                 type="button"
                 aria-expanded={i === open}
-                onClick={() => setOpen(i)}
+                onClick={() => navigate(i)}
                 className="flex w-full items-center gap-3 px-4 py-3.5 text-left"
               >
                 <Badge i={i} state={stateOf(i)} />
@@ -949,13 +1153,26 @@ export function InstallSteps() {
                     }}
                   >
                     <div className="flex flex-col gap-3.5 px-4 pt-0.5 pb-[18px]">
-                      <Art playing={playing} still={still} />
-                      {note && (
-                        <p className="text-[15px] leading-relaxed text-pretty text-ink-soft">
-                          {note}
-                        </p>
-                      )}
-                      <StepNav open={open} go={goFromNav} />
+                      <div
+                        data-art={i}
+                        className="flex flex-col gap-3.5"
+                        {...interacting}
+                      >
+                        <Art playing={playing} still={still} run={run(i)} />
+                        {note && (
+                          <p className="text-[15px] leading-relaxed text-pretty text-ink-soft">
+                            {note}
+                          </p>
+                        )}
+                      </div>
+                      <StepNav
+                        open={open}
+                        go={goFromNav}
+                        playRef={(el) => {
+                          plays.current[i] = el
+                        }}
+                        {...control}
+                      />
                     </div>
                   </motion.div>
                 )}
