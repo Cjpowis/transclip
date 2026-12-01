@@ -5,7 +5,7 @@ import {
   useInView,
   useReducedMotion,
 } from "motion/react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 
 import { TIMING } from "@/content/demo-pacing"
 import { SOURCES, type SourceId } from "@/content/transclip"
@@ -67,6 +67,8 @@ export function HowItWorks() {
   }, [auto, picks])
 
   const wide = useMediaQuery("(min-width: 1024px)")
+  const list = useRef<HTMLOListElement>(null)
+  useNoShrink(list, !wide)
   const step = still ? target : Math.min(probe, target)
   const settled = step === target
 
@@ -98,10 +100,7 @@ export function HowItWorks() {
   }
 
   return (
-    <section
-      id="how"
-      className="scroll-mt-16 bg-paper-deep px-5 py-20 sm:px-8 lg:py-28"
-    >
+    <section id="how" className="bg-paper-deep px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading eyebrow="How it works" title="Where the words come from">
         Transclip takes the first of these that works.
       </SectionHeading>
@@ -150,18 +149,22 @@ export function HowItWorks() {
                   <li
                     key={source.id}
                     className={cn(
-                      "flex items-start gap-4 rounded-[1.25rem] px-5 py-4 transition-[background-color,box-shadow,opacity] duration-500",
-                      i === step
-                        ? "bg-card shadow-[0_14px_30px_-22px_rgb(42_28_21/0.45),0_0_0_1px_rgb(42_28_21/0.12)]"
-                        : state === "spare" && "opacity-55"
+                      "flex items-start gap-4 rounded-[1.25rem] px-5 py-4 transition-[background-color,box-shadow] duration-500",
+                      i === step &&
+                        "bg-card shadow-[0_14px_30px_-22px_rgb(42_28_21/0.45),0_0_0_1px_rgb(42_28_21/0.12)]"
                     )}
                   >
-                    <span className="font-display text-4xl leading-none font-medium text-coral">
+                    <span className="font-display text-4xl leading-none font-medium text-coral-deep">
                       {i + 1}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-start justify-between gap-3">
-                        <h3 className="text-lg leading-snug font-semibold">
+                        <h3
+                          className={cn(
+                            "text-lg leading-snug font-semibold transition-colors duration-500",
+                            state === "spare" && "text-ink-soft"
+                          )}
+                        >
                           {source.name}
                         </h3>
                         <StateChip
@@ -192,6 +195,7 @@ export function HowItWorks() {
                     index={step}
                     state={stateOf(step)}
                     still={still}
+                    inView={inView}
                     tall
                   />
                 </motion.div>
@@ -204,22 +208,26 @@ export function HowItWorks() {
             </div>
           </div>
         ) : (
-          <ol className="flex flex-col gap-2.5">
+          <ol ref={list} className="flex flex-col gap-2.5">
             {SOURCES.map((source, i) => {
               const state = stateOf(i)
               return (
                 <li
                   key={source.id}
                   className={cn(
-                    "overflow-hidden rounded-[1.4rem] bg-card ring-1 ring-line transition-opacity duration-500",
-                    state === "spare" && "opacity-60"
+                    "overflow-hidden rounded-[1.4rem] bg-card ring-1 ring-line"
                   )}
                 >
                   <div className="flex items-center gap-3 px-4 py-3.5">
-                    <span className="font-display text-3xl leading-none font-medium text-coral">
+                    <span className="font-display text-3xl leading-none font-medium text-coral-deep">
                       {i + 1}
                     </span>
-                    <h3 className="min-w-0 flex-1 leading-snug font-semibold">
+                    <h3
+                      className={cn(
+                        "min-w-0 flex-1 leading-snug font-semibold transition-colors duration-500",
+                        state === "spare" && "text-ink-soft"
+                      )}
+                    >
                       {source.name}
                     </h3>
                     <StateChip state={state} last={i === SOURCES.length - 1} />
@@ -234,10 +242,28 @@ export function HowItWorks() {
                         transition={{ duration: 0.4, ease: [0.65, 0, 0.35, 1] }}
                       >
                         <div className="flex flex-col gap-3 px-4 pb-4">
-                          <SourceArt index={i} state={state} still={still} />
-                          <p className="text-[15px] text-ink-soft">
-                            {source.blurb}
-                          </p>
+                          <SourceArt
+                            index={i}
+                            state={state}
+                            still={still}
+                            inView={inView}
+                          />
+                          {/* All three descriptions share one space (only this
+                              one shows), so every step opens to the same height. */}
+                          <div className="grid [&>*]:[grid-area:1/1]">
+                            {SOURCES.map((other, k) => (
+                              <p
+                                key={other.id}
+                                aria-hidden={k !== i}
+                                className={cn(
+                                  "text-[15px] text-ink-soft",
+                                  k !== i && "invisible"
+                                )}
+                              >
+                                {other.blurb}
+                              </p>
+                            ))}
+                          </div>
                         </div>
                       </motion.div>
                     )}
@@ -270,22 +296,56 @@ export function HowItWorks() {
   )
 }
 
+/**
+ * Lets `ref`'s box grow but never shrink while its width stays the same.
+ * Every step of the folding list opens to the same height, but the closing
+ * step starts a frame before the opening one, which would make the page below
+ * dip and spring back each time.
+ */
+function useNoShrink(ref: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    const el = ref.current
+    if (!el || !active) return undefined
+    let width = -1
+    const fit = () => {
+      if (el.clientWidth !== width) {
+        width = el.clientWidth
+        el.style.minHeight = ""
+      }
+      const height = el.getBoundingClientRect().height
+      if (height > (parseFloat(el.style.minHeight) || 0))
+        el.style.minHeight = `${height}px`
+    }
+    const watch = new ResizeObserver(fit)
+    watch.observe(el)
+    fit()
+    return () => {
+      watch.disconnect()
+      el.style.minHeight = ""
+    }
+  }, [ref, active])
+}
+
 /** One source's little scene, in its tint; grey once that source has come back empty. */
 function SourceArt({
   index,
   state,
   still,
+  inView,
   tall = false,
 }: {
   index: number
   state: CardState
   still: boolean
+  inView: boolean
   tall?: boolean
 }) {
   const id = SOURCES[index].id
-  const playing = state === "used" && !still
+  const playing = state === "used" && !still && inView
   return (
+    // A picture of what the list beside it says, so screen readers skip it.
     <div
+      aria-hidden
       className={cn(
         "relative overflow-hidden rounded-2xl p-4 transition-[filter] duration-500",
         tall ? "h-56" : "h-44",
@@ -312,6 +372,7 @@ function StatusLine({
 }) {
   return (
     <p
+      aria-hidden
       className={cn(
         "flex min-h-11 items-center gap-2 rounded-xl px-3.5 py-2.5 font-mono text-xs transition-colors duration-500",
         state === "used" ? "bg-term text-term-ink" : "bg-ink/[0.07] text-ink",
@@ -340,13 +401,13 @@ function StateChip({ state, last }: { state: CardState; last: boolean }) {
     used: ["✓ Used", "bg-sage-deep text-white"],
     skipped: ["✗ None", "bg-ink/[0.08] text-ink-soft"],
     checking: ["Checking…", "bg-coral/15 text-coral-deep"],
-    waiting: [last ? "If needed" : "Waiting", "bg-ink/[0.05] text-ink-soft/80"],
-    spare: ["Not needed", "bg-ink/[0.05] text-ink-soft/80"],
+    waiting: [last ? "If needed" : "Waiting", "bg-ink/[0.05] text-ink-soft"],
+    spare: ["Not needed", "bg-ink/[0.05] text-ink-soft"],
   }[state]
   return (
     <span
       className={cn(
-        "shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap transition-colors duration-500",
+        "inline-flex w-24 shrink-0 justify-center rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap transition-colors duration-500",
         look
       )}
     >

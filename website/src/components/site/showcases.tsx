@@ -11,7 +11,7 @@ import { InlineCode, Reveal, SectionHeading } from "./bits"
 /** Before installing: the two things that decide whether to trust it. */
 export function Showcases() {
   return (
-    <section id="features" className="scroll-mt-16 px-5 py-20 sm:px-8 lg:py-28">
+    <section id="features" className="px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading
         eyebrow="The details"
         title="Small things, done properly."
@@ -50,7 +50,7 @@ export function Showcases() {
 /** After installing: what else it can do, for anyone who wants more. */
 export function GoingFurther() {
   return (
-    <section id="more" className="scroll-mt-16 px-5 py-20 sm:px-8 lg:py-28">
+    <section id="more" className="px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading eyebrow="Going further" title="More, when you want it." />
 
       <div className="mx-auto mt-14 grid max-w-6xl gap-5 lg:grid-cols-6">
@@ -65,7 +65,7 @@ export function GoingFurther() {
         </Tile>
 
         <Tile className="bg-card ring-1 ring-line lg:col-span-3" delay={0.08}>
-          <h3 className="font-display text-3xl leading-tight font-medium">
+          <h3 className="font-display text-3xl leading-tight font-medium text-balance">
             A few extras, if you want them.
           </h3>
           <p className="mt-2 text-ink-soft">
@@ -112,7 +112,7 @@ function Tile({
 function TileText({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="mt-8 max-w-xl">
-      <h3 className="font-display text-3xl leading-tight font-medium sm:text-4xl">
+      <h3 className="font-display text-3xl leading-tight font-medium text-balance sm:text-4xl">
         {title}
       </h3>
       <p className="mt-3 text-lg text-pretty text-ink/75">{children}</p>

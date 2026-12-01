@@ -46,7 +46,7 @@ export function RecordingDemo() {
               aria-pressed={i === picked}
               onClick={() => setPicked(i)}
               className={cn(
-                "relative rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors",
+                "relative rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors max-sm:min-h-11",
                 i === picked ? "text-paper" : "text-ink-soft hover:text-ink"
               )}
             >
@@ -102,6 +102,11 @@ function Stage({ rec, still }: { rec: Recording; still: boolean }) {
         terminalLineHeight: 1.34,
         poster: `npt:${still ? rec.copiedAt + 1.5 : 0.3}`,
       })
+      // The player makes itself a Tab stop, but it's hidden from screen
+      // readers and shows no outline; Play and From the start do its job.
+      el.querySelectorAll("[tabindex]").forEach((n) =>
+        n.setAttribute("tabindex", "-1")
+      )
       p.addEventListener("playing", () => setStatus("playing"))
       p.addEventListener("pause", () => setStatus("paused"))
       p.addEventListener("ended", () => setStatus("ended"))
@@ -211,7 +216,7 @@ function TextButton({
       type="button"
       onClick={onPress}
       disabled={disabled}
-      className="inline-flex items-center gap-1.5 font-medium text-ink underline decoration-line decoration-2 underline-offset-4 hover:decoration-coral disabled:opacity-50"
+      className="inline-flex items-center gap-1.5 font-medium text-ink underline decoration-line decoration-2 underline-offset-4 hover:decoration-coral disabled:opacity-50 max-sm:min-h-11"
     >
       {children}
     </button>

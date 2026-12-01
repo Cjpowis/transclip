@@ -131,10 +131,15 @@ export function CopyCommand({
         )}
       >
         {wrap
-          ? // A break is allowed after each slash, so the address splits tidily.
+          ? // A break is allowed after each slash, so the address splits
+            // tidily, but "| bash" is never left alone on a line.
             command.split("/").map((part, i, all) => (
               <span key={i}>
-                {part}
+                {part.includes(" | ") ? (
+                  <span className="whitespace-nowrap">{part}</span>
+                ) : (
+                  part
+                )}
                 {i < all.length - 1 && (
                   <>
                     /<wbr />
@@ -148,7 +153,7 @@ export function CopyCommand({
         type="button"
         onClick={copy}
         className={cn(
-          "relative inline-flex h-10 min-w-[6.25rem] shrink-0 items-center justify-center gap-1.5 overflow-hidden rounded-xl bg-coral-deep px-4 text-sm font-semibold text-white transition-[filter,transform] hover:brightness-90 active:scale-[0.97]",
+          "relative inline-flex h-10 min-w-[6.25rem] shrink-0 items-center justify-center gap-1.5 overflow-hidden rounded-xl bg-coral-deep px-4 text-sm font-semibold text-white transition-[filter,transform] hover:brightness-90 active:scale-[0.97] max-sm:h-11",
           size === "lg" && "h-11",
           "max-sm:w-full",
           stacked && "w-full"
@@ -177,7 +182,11 @@ export function CopyCommand({
         </AnimatePresence>
       </button>
       <span className="sr-only" role="status">
-        {state === "copied" ? "Copied to your clipboard" : ""}
+        {state === "copied"
+          ? "Copied to your clipboard"
+          : state === "failed"
+            ? "Couldn't copy. The command is selected: press Command C."
+            : ""}
       </span>
     </div>
   )

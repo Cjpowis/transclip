@@ -105,7 +105,10 @@ function useScene(
     if (!el) return undefined
     if (still) {
       draw(el, stillAt)
-      return undefined
+      // Drawn once, so drawn again if the window is resized or turned.
+      const resized = new ResizeObserver(() => draw(el, stillAt))
+      resized.observe(el)
+      return () => resized.disconnect()
     }
     if (!playing) return undefined
     let frame = 0
@@ -536,7 +539,8 @@ function drawInstaller(root: HTMLElement, real: number) {
 
 function InstallerArt({ playing, still }: ArtProps) {
   const root = useRef<HTMLDivElement>(null)
-  useScene(root, playing, still, 15, drawInstaller)
+  // The still is the moment after "All done", before the new window covers the log.
+  useScene(root, playing, still, NEW_WINDOW - 0.2, drawInstaller)
   return (
     <div ref={root} className="flex flex-col gap-3.5">
       <CopyCommand
@@ -729,7 +733,8 @@ function Badge({ i, state }: { i: number; state: "done" | "open" | "later" }) {
       className={cn(
         "grid size-9 shrink-0 place-items-center rounded-full font-display text-xl font-medium transition-colors duration-500",
         state === "done" && "bg-sage-deep text-white",
-        state === "open" && "bg-coral text-white",
+        // The deeper coral of the Copy buttons: white on it is easy to read.
+        state === "open" && "bg-coral-deep text-white",
         state === "later" && "bg-ink/[0.08] text-ink-soft"
       )}
     >
@@ -742,8 +747,21 @@ function Badge({ i, state }: { i: number; state: "done" | "open" | "later" }) {
   )
 }
 
-function StepNav({ open, go }: { open: number; go: (i: number) => void }) {
+/** How long a step takes to fold open or shut on a phone. */
+const FOLD_MS = 400
+
+function StepNav({
+  open,
+  go,
+  holdFocus = false,
+}: {
+  open: number
+  go: (i: number) => void
+  /** Laptop layout: Back vanishes on step 1, so hand its focus to Next. */
+  holdFocus?: boolean
+}) {
   const last = open === STEPS.length - 1
+  const next = useRef<HTMLButtonElement>(null)
   return (
     <div className="flex items-center gap-2.5">
       <span className="mr-auto hidden text-sm text-ink-soft sm:inline">
@@ -752,7 +770,11 @@ function StepNav({ open, go }: { open: number; go: (i: number) => void }) {
       {open > 0 && (
         <button
           type="button"
-          onClick={() => go(open - 1)}
+          onClick={() => {
+            go(open - 1)
+            if (holdFocus && open === 1)
+              requestAnimationFrame(() => next.current?.focus())
+          }}
           className="ml-auto inline-flex h-11 items-center gap-1.5 rounded-xl px-4 text-sm font-semibold text-ink-soft ring-1 ring-line transition-colors hover:text-ink sm:ml-0"
         >
           <ArrowLeft className="size-4" aria-hidden />
@@ -760,6 +782,7 @@ function StepNav({ open, go }: { open: number; go: (i: number) => void }) {
         </button>
       )}
       <button
+        ref={next}
         type="button"
         onClick={() => go(last ? 0 : open + 1)}
         className={cn(
@@ -792,6 +815,34 @@ export function InstallSteps() {
   const playing = inView && !still
   const stateOf = (i: number) =>
     i < open ? "done" : i === open ? "open" : "later"
+
+  // Folding list: Back and Next live inside the step that closes, so after
+  // either one, focus goes to the opened step's title, and once the fold has
+  // finished that title is brought into view if it's out of sight.
+  const titles = useRef<(HTMLButtonElement | null)[]>([])
+  const moved = useRef(false)
+  const goFromNav = (i: number) => {
+    moved.current = true
+    setOpen(i)
+  }
+  useEffect(() => {
+    if (!moved.current) return undefined
+    moved.current = false
+    const title = titles.current[open]
+    title?.focus({ preventScroll: true })
+    const id = window.setTimeout(() => {
+      if (!title) return
+      const r = title.getBoundingClientRect()
+      const header =
+        document.querySelector("header")?.getBoundingClientRect().bottom ?? 0
+      if (r.top < header || r.bottom > window.innerHeight)
+        title.scrollIntoView({
+          block: "start",
+          behavior: still ? "auto" : "smooth",
+        })
+    }, FOLD_MS + 50)
+    return () => window.clearTimeout(id)
+  }, [open, still])
 
   return (
     <div ref={ref} className="mx-auto mt-14 max-w-6xl">
@@ -856,7 +907,7 @@ export function InstallSteps() {
                 </motion.div>
               ))}
             </div>
-            <StepNav open={open} go={setOpen} />
+            <StepNav open={open} go={setOpen} holdFocus />
           </div>
         </div>
       ) : (
@@ -867,6 +918,9 @@ export function InstallSteps() {
               className="overflow-hidden rounded-[1.4rem] bg-card ring-1 ring-line"
             >
               <button
+                ref={(el) => {
+                  titles.current[i] = el
+                }}
                 type="button"
                 aria-expanded={i === open}
                 onClick={() => setOpen(i)}
@@ -889,7 +943,10 @@ export function InstallSteps() {
                     initial={{ height: 0, opacity: 0 }}
                     animate={{ height: "auto", opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }}
-                    transition={{ duration: 0.4, ease: [0.65, 0, 0.35, 1] }}
+                    transition={{
+                      duration: FOLD_MS / 1000,
+                      ease: [0.65, 0, 0.35, 1],
+                    }}
                   >
                     <div className="flex flex-col gap-3.5 px-4 pt-0.5 pb-[18px]">
                       <Art playing={playing} still={still} />
@@ -898,7 +955,7 @@ export function InstallSteps() {
                           {note}
                         </p>
                       )}
-                      <StepNav open={open} go={setOpen} />
+                      <StepNav open={open} go={goFromNav} />
                     </div>
                   </motion.div>
                 )}

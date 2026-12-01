@@ -19,10 +19,7 @@ import { InstallSteps } from "./install-steps"
 
 export function Install() {
   return (
-    <section
-      id="install"
-      className="scroll-mt-16 bg-paper-deep px-5 py-20 sm:px-8 lg:py-28"
-    >
+    <section id="install" className="bg-paper-deep px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading
         eyebrow="Install"
         title="Never used Terminal? It's three steps."
@@ -40,7 +37,7 @@ export function Install() {
 
       <InstallSteps />
 
-      <Reveal className="mx-auto mt-5 max-w-6xl scroll-mt-24 rounded-[2rem] bg-card p-6 ring-1 ring-line sm:p-9">
+      <Reveal className="mx-auto mt-5 max-w-6xl rounded-[2rem] bg-card p-6 ring-1 ring-line sm:p-9">
         <div
           id="by-hand"
           className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:gap-12"
@@ -72,6 +69,7 @@ export function Install() {
               <CopyCommand
                 command={HOMEBREW_COMMAND}
                 label="Homebrew install command"
+                wrap
               />
             </li>
             <li>
@@ -81,6 +79,7 @@ export function Install() {
               <CopyCommand
                 command={INSTALL_COMMAND}
                 label="Transclip install command"
+                wrap
               />
             </li>
           </ol>
@@ -145,7 +144,7 @@ export function Footer() {
         </div>
 
         <div className="mt-10 grid gap-8 text-sm text-paper/70 lg:grid-cols-[auto_1fr] lg:gap-16 [&_a]:text-paper [&_a:focus-visible]:outline-paper">
-          <ul className="flex flex-wrap gap-x-6 gap-y-2 font-medium lg:flex-col">
+          <ul className="flex flex-wrap gap-x-6 gap-y-2 font-medium max-sm:gap-y-0 lg:flex-col max-sm:[&_a]:inline-flex max-sm:[&_a]:min-h-11 max-sm:[&_a]:items-center">
             <li>
               <a className={link} href={LINKS.discussions}>
                 Ask a question

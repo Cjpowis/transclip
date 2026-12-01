@@ -151,6 +151,8 @@
   html {
     @apply font-sans;
     scroll-behavior: smooth;
+    /* Room for the sticky header, so nothing linked to or tabbed to lands under it. */
+    scroll-padding-top: 5rem;
     -webkit-text-size-adjust: 100%;
   }
   body {
