@@ -123,7 +123,6 @@ get_homebrew() {
     stop "Homebrew's installer didn't finish. Its message is above. Nothing else was changed."
   [ -x "$BREW" ] || stop "Homebrew's installer finished, but Homebrew isn't at $PREFIX."
   FRESH_HOMEBREW=1
-  say "  Homebrew's \"Next steps\" above are already done for you: there's nothing to paste."
   say "  Homebrew keeps anonymous usage statistics. To turn that off: brew analytics off"
 }
 
@@ -137,6 +136,14 @@ profile_file() {
   esac
 }
 
+# Homebrew's installer ends by asking you to paste some lines. Once the line
+# is in place, say so, so that nobody adds it twice.
+next_steps_done() {
+  [ "$FRESH_HOMEBREW" = 1 ] &&
+    say "  Homebrew's \"Next steps\" above are already done for you: there's nothing to paste."
+  return 0
+}
+
 set_up_terminal() {
   case ":$PATH:" in
     *":$PREFIX/bin:"*) return 0 ;; # Terminal already finds it
@@ -147,7 +154,7 @@ set_up_terminal() {
   line="eval \"\$($BREW shellenv)\""
 
   if [ -n "$file" ] && grep -qF "$BREW shellenv" "$file" 2> /dev/null; then
-    : # the line is already there; only this window is behind
+    next_steps_done # the line is already there; only this window is behind
   elif [ -z "$file" ]; then
     NEW_WINDOW=2
     note "Terminal can't find Homebrew yet. Add this line to your shell's start-up file:"
@@ -161,6 +168,7 @@ set_up_terminal() {
     else
       printf '\n# Homebrew (added by the Transclip installer)\n%s\n' "$line" >> "$file" ||
         stop "Couldn't write to $file."
+      next_steps_done
     fi
   else
     NEW_WINDOW=2
@@ -210,7 +218,8 @@ install_transclip() {
   "$BREW" install cjpowis/tap/transclip ||
     stop "Homebrew couldn't install Transclip. Its message is above."
   local version
-  version="$("$BREW" list --versions transclip 2> /dev/null | cut -d' ' -f2)"
+  # Ask the transclip command itself, so this is the version you will run.
+  version="$("$PREFIX/bin/transclip" --version 2> /dev/null | cut -d' ' -f2)"
   done_ "Transclip ${version:+$version }is installed"
   # Version 0.2 downloaded its own copy of the speech model. It isn't needed now.
   if [ -d "$HOME/Library/Application Support/transclip/models" ]; then

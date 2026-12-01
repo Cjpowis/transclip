@@ -78,9 +78,19 @@ case "$1" in
     [ "$FAKE_INSTALL_EXIT" = 0 ] || exit "$FAKE_INSTALL_EXIT"
     # Like the real one: a Transclip that's already there is only upgraded
     # once Homebrew has refreshed its list with `brew update`.
-    if [ ! -e "$SANDBOX/installed" ] || [ -e "$SANDBOX/tap-is-fresh" ]; then
+    if [ ! -e "$SANDBOX/installed" ]; then
       echo 0.3.0 > "$SANDBOX/installed"
+    elif [ -e "$SANDBOX/tap-is-fresh" ]; then
+      # An upgrade can leave the old version's folder behind for a while, so
+      # `brew list --versions` then names both, the old one first.
+      echo "0.2.0 0.3.0" > "$SANDBOX/installed"
     fi
+    # The transclip command itself: it reports the newest version installed.
+    cat > "$(dirname "$0")/transclip" <<TRANSCLIP
+#!/bin/bash
+echo "transclip \$(tr ' ' '\n' < "$SANDBOX/installed" | tail -1)"
+TRANSCLIP
+    chmod +x "$(dirname "$0")/transclip"
     ;;
   list) [ -e "$SANDBOX/installed" ] && echo "transclip $(cat "$SANDBOX/installed")" ;;
 esac
@@ -329,6 +339,11 @@ TEST="a brand-new Homebrew: its own instructions, and its statistics"
 setup missing; answers y n; run
 check "says Homebrew's Next steps are done" says "already done"
 check "says Homebrew has its own statistics" says "brew analytics off"
+
+TEST="a brand-new Homebrew, but a shell whose start-up file it can't set up"
+setup missing; RUN_SHELL=/opt/homebrew/bin/fish; answers y; run
+check "does not claim Homebrew's Next steps are done" never_says "already done"
+check "gives the line to add" says "brew shellenv"
 
 TEST="Homebrew was already there: no word about statistics"
 setup on-path; run
