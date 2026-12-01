@@ -6,7 +6,7 @@
 #   upgrade: keeps Homebrew, installs the real Transclip 0.2.0 with an
 #            out-of-date Homebrew list, then lets the installer move it up.
 #
-# Run by hand only (and on pushes to the test branch while it exists).
+# Runs on pull requests that change the installer (or this file), and by hand.
 #
 # What this cannot test: Homebrew's own questions. Here its installer reads
 # from a file, not a keyboard, so it runs without asking (and sudo needs no
@@ -17,14 +17,17 @@ name: Installer, real test
 
 on:
   workflow_dispatch:
-  push:
-    branches: [installer-real-test]
+  pull_request:
+    paths:
+      - website/public/install.sh
+      - website/scripts/test-installer.sh
+      - .github/workflows/installer-real-test.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: installer-real-test
+  group: installer-real-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +36,19 @@ env:
   OLD_VERSION: 0.2.0
 
 jobs:
+  simulated:
+    name: The installer's 126 checks, with stand-ins
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the checks
+        run: /bin/bash website/scripts/test-installer.sh
+
   fresh:
+    needs: simulated
     name: Brand-new Mac, no Homebrew
     runs-on: macos-15
     # Removing the image's Homebrew, then installing Homebrew, FFmpeg and the
@@ -131,6 +146,7 @@ jobs:
 
   upgrade:
     name: Moving up from Transclip 0.2.0
+    needs: simulated
     runs-on: macos-15
     timeout-minutes: 30
     steps:
