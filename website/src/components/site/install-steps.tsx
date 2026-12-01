@@ -407,6 +407,8 @@ type Line = {
   answer?: string
   indent?: boolean
 }
+// The words are the installer's own (website/public/install.sh), for someone
+// who doesn't have Homebrew yet. Homebrew's own output is summed up in one line.
 const LINES: Line[] = [
   {
     at: 0.3,
@@ -414,80 +416,61 @@ const LINES: Line[] = [
     text: '<span class="text-term-muted">~ %</span> curl -fsSL …/install.sh | bash',
   },
   { at: 0.9, kind: "bold", text: "Transclip installer" },
-  { at: 1.4, kind: "ok", text: "A Mac with Apple Silicon, macOS 15" },
+  { at: 1.4, kind: "ok", text: "A Mac with Apple Silicon, macOS 15.2" },
   {
     at: 1.9,
+    kind: "warn",
+    text: "Homebrew isn't installed yet. Transclip is installed with it.",
+  },
+  {
+    at: 2.4,
     kind: "ask",
-    text: "Homebrew isn't installed yet.",
-    question: "Install it now?",
-    answerAt: 3.1,
+    text: "",
+    question: "Install Homebrew now?",
+    answerAt: 3.4,
     answer: "y",
   },
-  { at: 3.4, kind: "password", text: "Password:", done: 4.4 },
+  { at: 3.7, kind: "password", text: "Password:", done: 4.7 },
   {
-    at: 4.6,
+    at: 4.9,
     kind: "work",
-    text: "Installing Homebrew (a few minutes)",
-    done: 6.2,
+    text: "Homebrew's own installer is running (a few minutes)",
+    done: 6.5,
     after: "Homebrew is installed and set up",
   },
   {
-    at: 6.5,
-    kind: "bold",
-    text: "Installing Transclip 0.3.0 and what it uses:",
+    at: 6.8,
+    kind: "plain",
+    text: "<b>Installing Transclip and what it uses:</b> yt-dlp, ffmpeg and NVIDIA's speech model (about 650 MB).",
   },
   {
-    at: 6.9,
+    at: 7.4,
     kind: "work",
-    indent: true,
-    text: "Transclip, ready-made for Apple Silicon",
-    done: 7.6,
-    after: "Transclip 0.3.0, ready-made (no compiling needed)",
+    text: "Homebrew is downloading and checking each one",
+    done: 9.8,
+    after: "Transclip 0.3.0 is installed",
   },
   {
-    at: 7.7,
-    kind: "work",
-    indent: true,
-    text: "yt-dlp, which fetches the video",
-    done: 8.4,
-  },
-  {
-    at: 8.5,
-    kind: "work",
-    indent: true,
-    text: "ffmpeg, which handles the audio",
-    done: 9.2,
-  },
-  {
-    at: 9.3,
-    kind: "work",
-    indent: true,
-    text: "NVIDIA's speech model (about 650 MB)",
-    done: 10.4,
-  },
-  {
-    at: 10.6,
-    kind: "ok",
-    indent: true,
-    text: "Every download matched its published checksum",
-  },
-  { at: 11.1, kind: "ok", text: "<b>Transclip is installed.</b>" },
-  {
-    at: 11.6,
+    at: 10.3,
     kind: "warn",
-    text: "This window opened before Homebrew was here, so it can't find transclip yet. New windows can.",
+    text: "This window opened before Homebrew was set up, so it can't find transclip yet. New windows can.",
   },
   {
-    at: 12.6,
+    at: 11.3,
     kind: "ask",
     text: "",
     question: "Open a new Terminal window now?",
-    answerAt: 13.6,
+    answerAt: 12.3,
     answer: "y",
   },
+  {
+    at: 12.7,
+    kind: "ok",
+    text: "<b>All done.</b> In the new window, type transclip and press Return.",
+  },
 ]
-const NEW_WINDOW = 14.0
-const INSTALLER_LOOP = 18.5
+const NEW_WINDOW = 13.2
+const INSTALLER_LOOP = 17.5
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 const CURSOR =
   '<span data-x="cursor" class="inline-block h-[1.1em] w-[0.6em] bg-term-ink align-[-0.2em]"></span>'
@@ -553,7 +536,7 @@ function drawInstaller(root: HTMLElement, real: number) {
 
 function InstallerArt({ playing, still }: ArtProps) {
   const root = useRef<HTMLDivElement>(null)
-  useScene(root, playing, still, 16, drawInstaller)
+  useScene(root, playing, still, 15, drawInstaller)
   return (
     <div ref={root} className="flex flex-col gap-3.5">
       <CopyCommand

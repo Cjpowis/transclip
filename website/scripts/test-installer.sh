@@ -1,0 +1,317 @@
+#!/bin/bash
+#
+# Tests for the Transclip installer (website/public/install.sh).
+#
+#   bash website/scripts/test-installer.sh
+#
+# Nothing real is installed or changed. Each test runs the installer in a
+# throwaway folder with stand-ins for the Mac's tools (uname, sw_vers, sysctl),
+# for curl, for `open`, and for Homebrew itself. The stand-ins write down what
+# they were asked to do, and the tests read that list.
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$HERE/../public/install.sh"
+PASSED=0
+FAILED=0
+ROOT="$(mktemp -d "${TMPDIR:-/tmp}/transclip-installer-test.XXXXXX")"
+trap 'rm -rf "$ROOT"' EXIT
+
+# ---------- a fresh pretend Mac for each test
+
+# setup <homebrew: on-path | off-path | missing>
+setup() {
+  SANDBOX="$ROOT/$((PASSED + FAILED))-$RANDOM"
+  export SANDBOX
+  mkdir -p "$SANDBOX/bin" "$SANDBOX/home"
+  : > "$SANDBOX/log"
+  : > "$SANDBOX/answers"
+  export TRANSCLIP_BREW_PREFIX="$SANDBOX/homebrew"
+  export TRANSCLIP_TTY="$SANDBOX/answers"
+  export FAKE_OS=Darwin FAKE_ARM=1 FAKE_MACOS=15.2 FAKE_OUTDATED=0 FAKE_INSTALL_EXIT=0 FAKE_CURL_FAIL=0
+  RUN_PATH="$SANDBOX/bin:/usr/bin:/bin"
+  RUN_SHELL=/bin/zsh
+  RUN_TERM=Apple_Terminal
+
+  cat > "$SANDBOX/bin/uname" <<'EOF'
+#!/bin/bash
+case "$1" in -s) echo "$FAKE_OS" ;; -m) echo arm64 ;; esac
+EOF
+  cat > "$SANDBOX/bin/sysctl" <<'EOF'
+#!/bin/bash
+echo "$FAKE_ARM"
+EOF
+  cat > "$SANDBOX/bin/sw_vers" <<'EOF'
+#!/bin/bash
+echo "$FAKE_MACOS"
+EOF
+  cat > "$SANDBOX/bin/open" <<'EOF'
+#!/bin/bash
+echo "open $*" >> "$SANDBOX/log"
+EOF
+  # Stands in for downloading Homebrew's installer: hands back a script that
+  # "installs" the pretend Homebrew.
+  cat > "$SANDBOX/bin/curl" <<'EOF'
+#!/bin/bash
+echo "curl $*" >> "$SANDBOX/log"
+[ "$FAKE_CURL_FAIL" = 1 ] && exit 22
+cat <<'INSTALLER'
+echo "HOMEBREW-INSTALLER-RAN" >> "$SANDBOX/log"
+mkdir -p "$TRANSCLIP_BREW_PREFIX/bin"
+cp "$SANDBOX/fakebrew" "$TRANSCLIP_BREW_PREFIX/bin/brew"
+INSTALLER
+EOF
+  cat > "$SANDBOX/fakebrew" <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$SANDBOX/log"
+case "$1" in
+  shellenv) echo "export PATH=\"$(dirname "$0"):\$PATH\"" ;;
+  outdated)
+    i=0
+    while [ "$i" -lt "$FAKE_OUTDATED" ]; do echo "app$i"; i=$((i + 1)); done
+    ;;
+  install) exit "$FAKE_INSTALL_EXIT" ;;
+  list) echo "transclip 0.3.0" ;;
+esac
+exit 0
+EOF
+  chmod +x "$SANDBOX/bin/"* "$SANDBOX/fakebrew"
+
+  case "$1" in
+    on-path | off-path)
+      mkdir -p "$TRANSCLIP_BREW_PREFIX/bin"
+      cp "$SANDBOX/fakebrew" "$TRANSCLIP_BREW_PREFIX/bin/brew"
+      [ "$1" = on-path ] && RUN_PATH="$TRANSCLIP_BREW_PREFIX/bin:$RUN_PATH"
+      ;;
+  esac
+}
+
+# answers y n ...   (one per question, in order; "" means just pressing Return)
+answers() { printf '%s\n' "$@" > "$SANDBOX/answers"; }
+
+# run [installer arguments]   -> fills OUT and CODE
+run() {
+  OUT="$(HOME="$SANDBOX/home" PATH="$RUN_PATH" SHELL="$RUN_SHELL" TERM_PROGRAM="$RUN_TERM" NO_COLOR=1 \
+    /bin/bash "$SCRIPT" "$@" 2>&1)"
+  CODE=$?
+}
+
+# ---------- checks
+
+check() { # check "what should be true" <command...>
+  local name="$1"
+  shift
+  if "$@"; then
+    PASSED=$((PASSED + 1))
+  else
+    FAILED=$((FAILED + 1))
+    echo "FAIL  $TEST: $name"
+    echo "      exit code $CODE; it printed:"
+    echo "$OUT" | sed 's/^/        | /'
+    echo "      it did:"
+    sed 's/^/        > /' "$SANDBOX/log"
+  fi
+}
+says() { echo "$OUT" | grep -qF -- "$1"; }
+never_says() { ! says "$1"; }
+did() { grep -qF -- "$1" "$SANDBOX/log"; }
+never_did() { ! did "$1"; }
+did_nothing() { [ ! -s "$SANDBOX/log" ]; }
+exit_is() { [ "$CODE" = "$1" ]; }
+profile() { echo "$SANDBOX/home/.zprofile"; }
+profile_lines() { [ "$(grep -cF 'brew shellenv' "$(profile)" 2> /dev/null)" = "$1" ]; }
+no_profile() { [ ! -e "$(profile)" ]; }
+before() { # before "this" "that": this was done before that
+  local a b
+  a="$(grep -nF -- "$1" "$SANDBOX/log" | head -1 | cut -d: -f1)"
+  b="$(grep -nF -- "$2" "$SANDBOX/log" | head -1 | cut -d: -f1)"
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
+}
+
+# ---------- which Macs it runs on
+
+TEST="not a Mac"
+setup on-path; FAKE_OS=Linux; run
+check "stops" exit_is 1
+check "says why" says "only runs on a Mac"
+check "does nothing" did_nothing
+
+TEST="Intel Mac"
+setup on-path; FAKE_ARM=0; run
+check "stops" exit_is 1
+check "says why" says "Apple Silicon"
+check "does nothing" did_nothing
+
+for v in 12.7.6 13.0 13.3.1; do
+  TEST="macOS $v is too old"
+  setup on-path; FAKE_MACOS=$v; run
+  check "stops" exit_is 1
+  check "says which macOS it needs" says "macOS 13.4"
+  check "says which macOS this is" says "$v"
+  check "does nothing" did_nothing
+done
+
+for v in 13.4 13.6.1 14.0 15.2 26.1 27; do
+  TEST="macOS $v is new enough"
+  setup on-path; FAKE_MACOS=$v; run
+  check "carries on" exit_is 0
+  check "installs Transclip" did "brew install cjpowis/tap/transclip"
+done
+
+# ---------- Homebrew is already there and Terminal can find it
+
+TEST="Homebrew ready, nothing else to update"
+setup on-path; run
+check "succeeds" exit_is 0
+check "installs Transclip" did "brew install cjpowis/tap/transclip"
+check "says the version" says "Transclip 0.3.0 is installed"
+check "says what to type" says "Type transclip"
+check "asks nothing about a new window" never_says "new Terminal window"
+check "does not touch the profile" no_profile
+check "does not run Homebrew's installer" never_did "HOMEBREW-INSTALLER-RAN"
+check "opens nothing" never_did "open "
+
+TEST="Homebrew ready, other apps have updates, Return pressed"
+setup on-path; FAKE_OUTDATED=6; answers ""; run
+check "says how many" says "6 of your other Homebrew apps have updates"
+check "does not update them" never_did "brew upgrade"
+check "still installs Transclip" did "brew install cjpowis/tap/transclip"
+
+TEST="Homebrew ready, other apps have updates, answered yes"
+setup on-path; FAKE_OUTDATED=2; answers y; run
+check "updates them" did "brew upgrade"
+check "updates before installing" before "brew upgrade" "brew install"
+check "succeeds" exit_is 0
+
+TEST="one other app has an update"
+setup on-path; FAKE_OUTDATED=1; answers n; run
+check "says it in the singular" says "1 of your other Homebrew apps has an update"
+
+TEST="Homebrew couldn't install Transclip"
+setup on-path; FAKE_INSTALL_EXIT=1; run
+check "fails" exit_is 1
+check "says so" says "couldn't install Transclip"
+check "does not claim success" never_says "Transclip 0.3.0 is installed"
+
+# ---------- Homebrew is missing
+
+TEST="no Homebrew, answered no"
+setup missing; answers n; run
+check "explains" says "Homebrew isn't installed yet"
+check "mentions the password" says "password"
+check "stops without an error" exit_is 0
+check "says nothing changed" says "Nothing was changed"
+check "does nothing" did_nothing
+check "does not touch the profile" no_profile
+
+TEST="no Homebrew, Return pressed (yes), then yes to a new window"
+setup missing; answers "" y; run
+check "succeeds" exit_is 0
+check "runs Homebrew's own installer" did "HOMEBREW-INSTALLER-RAN"
+check "fetches it from Homebrew" did "raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
+check "sets up the profile once" profile_lines 1
+check "installs Homebrew before Transclip" before "HOMEBREW-INSTALLER-RAN" "brew install"
+check "installs Transclip" did "brew install cjpowis/tap/transclip"
+check "explains the new window" says "can't find transclip yet"
+check "opens a new Terminal window" did "open -a Terminal"
+check "never asks about other updates" never_says "have updates"
+
+TEST="no Homebrew, yes, then no to a new window"
+setup missing; answers y n; run
+check "opens nothing" never_did "open "
+check "says how to open one" says "Open a new Terminal window"
+
+TEST="no Homebrew, not Apple's Terminal"
+setup missing; RUN_TERM=iTerm.app; answers y; run
+check "opens nothing" never_did "open "
+check "says how to carry on" says "Open a new Terminal window"
+
+TEST="no Homebrew, and Homebrew's installer can't be downloaded"
+setup missing; FAKE_CURL_FAIL=1; answers y; run
+check "fails" exit_is 1
+check "says so" says "download Homebrew's installer"
+check "does not touch the profile" no_profile
+check "installs nothing" never_did "brew install"
+
+TEST="no Homebrew, and nowhere to ask the question"
+setup missing; export TRANSCLIP_TTY="$SANDBOX/no-such-terminal"; run
+check "fails" exit_is 1
+check "says to run it in Terminal" says "needs to ask you"
+check "does nothing" did_nothing
+
+TEST="running it twice doesn't add the profile line twice"
+setup missing; answers y n; run
+RUN_PATH="$SANDBOX/bin:/usr/bin:/bin"; answers n; run
+check "still one line" profile_lines 1
+check "succeeds" exit_is 0
+
+# ---------- Homebrew is there, but Terminal can't find it
+
+TEST="Homebrew installed but not found, answered yes"
+setup off-path; answers y n; run
+check "explains" says "Terminal can't find it"
+check "adds the profile line" profile_lines 1
+check "does not reinstall Homebrew" never_did "HOMEBREW-INSTALLER-RAN"
+check "installs Transclip" did "brew install cjpowis/tap/transclip"
+check "explains the new window" says "can't find transclip yet"
+
+TEST="Homebrew installed but not found, answered no"
+setup off-path; answers n n; run
+check "does not touch the profile" no_profile
+check "still installs Transclip" did "brew install cjpowis/tap/transclip"
+check "says how to run it anyway" says "$TRANSCLIP_BREW_PREFIX/bin/transclip"
+
+TEST="bash users get their own profile file"
+setup off-path; RUN_SHELL=/bin/bash; answers y n; run
+check "writes .bash_profile" [ "$(grep -cF 'brew shellenv' "$SANDBOX/home/.bash_profile" 2> /dev/null)" = 1 ]
+check "leaves .zprofile alone" no_profile
+
+TEST="other shells are told the line instead"
+setup off-path; RUN_SHELL=/opt/homebrew/bin/fish; answers n; run
+check "prints the line" says "brew shellenv"
+check "writes no profile" no_profile
+
+# ---------- practice mode changes nothing
+
+TEST="practice, no Homebrew"
+setup missing; answers y y; run --practice
+check "succeeds" exit_is 0
+check "says it's practice" says "Practice run"
+check "ends by saying nothing changed" says "Nothing was changed"
+check "does nothing at all" did_nothing
+check "does not touch the profile" no_profile
+check "says what it would run" says "brew install cjpowis/tap/transclip"
+
+TEST="practice, Homebrew ready with updates, answered yes"
+setup on-path; FAKE_OUTDATED=3; answers y; run --practice
+check "does not update" never_did "brew upgrade"
+check "does not install" never_did "brew install"
+check "opens nothing" never_did "open "
+
+# ---------- a download that stops partway must run nothing
+
+TEST="half-downloaded script"
+setup on-path
+SIZE="$(wc -c < "$SCRIPT" | tr -d ' ')"
+CUTS="$(seq 200 150 "$((SIZE - 1))") $(seq "$((SIZE - 40))" "$((SIZE - 2))")"
+BAD=""
+for n in $CUTS; do
+  : > "$SANDBOX/log"
+  head -c "$n" "$SCRIPT" | HOME="$SANDBOX/home" PATH="$RUN_PATH" NO_COLOR=1 /bin/bash > /dev/null 2>&1
+  [ -s "$SANDBOX/log" ] && BAD="$BAD $n"
+done
+OUT="cut points that still ran something:$BAD"; CODE=-
+check "runs nothing when cut short (tried $(echo $CUTS | wc -w | tr -d ' ') cut points)" [ -z "$BAD" ]
+
+TEST="unknown option"
+setup on-path; run --frobnicate
+check "fails" exit_is 1
+check "does nothing" did_nothing
+
+echo
+if [ "$FAILED" = 0 ]; then
+  echo "All $PASSED checks passed"
+else
+  echo "$FAILED of $((PASSED + FAILED)) checks failed"
+  exit 1
+fi
