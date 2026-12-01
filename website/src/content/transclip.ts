@@ -62,7 +62,7 @@ export const SOURCES: {
     name: "Listening on your Mac",
     short: "On your Mac",
     blurb:
-      "NVIDIA's speech model transcribes the audio on your own computer (English only). A 15-minute video takes about 30 seconds.",
+      "NVIDIA's speech model transcribes the audio on your own computer (English only).",
   },
 ]
 
@@ -102,14 +102,18 @@ export const OPTIONS: { flag: string; does: string }[] = [
   },
 ]
 
+/** Which Macs it runs on. Shown where people install, so it comes before they try. */
+export const REQUIREMENTS =
+  "Needs an Apple Silicon Mac (M1 or later) with macOS 13.4 (Ventura) or newer."
+
+/** In order: what it can't do, how it behaves, looking after it, creators. */
 export const GOOD_TO_KNOW: string[] = [
-  "Early preview, version 0.3. For Macs with Apple Silicon: M1, M2, M3, M4 and later. Not Intel Macs. Windows and Linux: not yet.",
-  "Needs macOS 13.4 (Ventura) or newer. On an older macOS, Homebrew won't install it, and macOS won't start it.",
-  "Already have Transclip 0.2? Run `brew upgrade transclip`, then `transclip --delete-model` to free the 650 MB the old version downloaded.",
-  "History is optional: Transclip asks first, and keeps no transcripts until you say yes. Then you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest five are on the home screen.",
-  "Once you stop a video (Esc, `q` or Ctrl-C), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
+  "Early preview, version 0.3. It doesn't run on Intel Macs, or on Windows or Linux yet. On a macOS older than 13.4 (Ventura), Homebrew won't install it, and macOS won't start it.",
   "Live streams, playlists and channel links aren't supported. Give it a single video.",
   "For a video YouTube says is in another language, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English. YouTube often doesn't say, and then Transclip warns you that a video that isn't in English comes out as nonsense.",
+  "Say yes to History and you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest five are on the home screen.",
+  "Once you stop a video (Esc, `q` or Ctrl-C), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
+  "Already have Transclip 0.2? Run `brew upgrade transclip`, then `transclip --delete-model` to free the 650 MB the old version downloaded.",
   "`brew uninstall transclip` removes Transclip and the speech model Homebrew installed. Your History stays; the README says how to delete it too.",
   "Please respect creators' rights when you use transcripts.",
 ]

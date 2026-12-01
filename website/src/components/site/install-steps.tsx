@@ -704,12 +704,12 @@ const STEPS: {
 }[] = [
   {
     title: "Open Terminal",
-    desc: "Hold ⌘ and press Space, type Terminal, then press Return.",
+    desc: "Spotlight, your Mac's search, finds it for you.",
     Art: OpenTerminalArt,
   },
   {
     title: "Paste this and press Return",
-    desc: "It checks your Mac, sets up Homebrew if you need it, and installs Transclip. It asks before it changes anything.",
+    desc: "One line sets everything up, and shows you what it's installing as it goes.",
     Art: InstallerArt,
     note: (
       <>

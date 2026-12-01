@@ -5,6 +5,7 @@ import {
   HOMEBREW_COMMAND,
   INSTALL_COMMAND,
   LINKS,
+  REQUIREMENTS,
 } from "@/content/transclip"
 
 import {
@@ -29,6 +30,13 @@ export function Install() {
         Terminal is an app already on your Mac. You type a line, press Return,
         and it does the rest.
       </SectionHeading>
+
+      <Reveal className="mt-6 flex justify-center">
+        <p className="inline-flex items-center gap-2 rounded-2xl bg-card px-4 py-1.5 text-left text-sm font-medium text-ink-soft ring-1 ring-line sm:rounded-full">
+          <span className="size-2 shrink-0 rounded-full bg-coral" aria-hidden />
+          {REQUIREMENTS}
+        </p>
+      </Reveal>
 
       <InstallSteps />
 

@@ -19,25 +19,10 @@ export function Showcases() {
       </SectionHeading>
 
       <div className="mx-auto mt-14 grid max-w-6xl gap-5 lg:grid-cols-6">
-        <Tile className="bg-apricot lg:col-span-4">
-          <PhoneArt />
-          <TileText title="It reaches your phone too.">
-            Run Transclip over SSH from a phone app such as Termius and the
-            transcript lands on your <em>phone's</em> clipboard, not the Mac's.
-            Inside tmux it works without changing any setting; long copies need
-            tmux 3.3 or newer.
-          </TileText>
-        </Tile>
-
-        <Tile className="bg-sage lg:col-span-2" delay={0.08}>
-          <SpeedArt />
-          <TileText title="Quick when it has to listen.">
-            With no captions to borrow, your Mac transcribes the audio itself. A
-            15-minute video takes about 30 seconds.
-          </TileText>
-        </Tile>
-
-        <Tile className="bg-sky lg:col-span-3">
+        {/* In reading order for a phone: what everyone cares about first
+            (private, quick), then the extras for the keen. A laptop keeps
+            its two rows, each a pair of tiles of similar height. */}
+        <Tile className="bg-sky lg:order-3 lg:col-span-3">
           <TidyArt />
           <TileText title="Private by default.">
             Your Mac does the transcribing itself, with an AI speech model kept
@@ -52,7 +37,28 @@ export function Showcases() {
           </TileText>
         </Tile>
 
-        <Tile className="bg-card ring-1 ring-line lg:col-span-3" delay={0.08}>
+        <Tile className="bg-sage lg:order-2 lg:col-span-2" delay={0.08}>
+          <SpeedArt />
+          <TileText title="Quick when it has to listen.">
+            With no captions to borrow, your Mac transcribes the audio itself. A
+            15-minute video takes about 30 seconds.
+          </TileText>
+        </Tile>
+
+        <Tile className="bg-apricot lg:order-1 lg:col-span-4">
+          <PhoneArt />
+          <TileText title="It reaches your phone too.">
+            Run Transclip over SSH from a phone app such as Termius and the
+            transcript lands on your <em>phone's</em> clipboard, not the Mac's.
+            Inside tmux it works without changing any setting; long copies need
+            tmux 3.3 or newer.
+          </TileText>
+        </Tile>
+
+        <Tile
+          className="bg-card ring-1 ring-line lg:order-4 lg:col-span-3"
+          delay={0.08}
+        >
           <h3 className="font-display text-3xl leading-tight font-medium">
             A few extras, if you want them.
           </h3>
