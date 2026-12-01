@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 
 import { InlineCode, Reveal, SectionHeading } from "./bits"
 
+/** Before installing: the two things that decide whether to trust it. */
 export function Showcases() {
   return (
     <section id="features" className="scroll-mt-16 px-5 py-20 sm:px-8 lg:py-28">
@@ -19,10 +20,7 @@ export function Showcases() {
       </SectionHeading>
 
       <div className="mx-auto mt-14 grid max-w-6xl gap-5 lg:grid-cols-6">
-        {/* In reading order for a phone: what everyone cares about first
-            (private, quick), then the extras for the keen. A laptop keeps
-            its two rows, each a pair of tiles of similar height. */}
-        <Tile className="bg-sky lg:order-3 lg:col-span-3">
+        <Tile className="bg-sky lg:col-span-4">
           <TidyArt />
           <TileText title="Private by default.">
             Your Mac does the transcribing itself, with an AI speech model kept
@@ -37,15 +35,26 @@ export function Showcases() {
           </TileText>
         </Tile>
 
-        <Tile className="bg-sage lg:order-2 lg:col-span-2" delay={0.08}>
+        <Tile className="flex flex-col bg-sage lg:col-span-2" delay={0.08}>
           <SpeedArt />
           <TileText title="Quick when it has to listen.">
             With no captions to borrow, your Mac transcribes the audio itself. A
             15-minute video takes about 30 seconds.
           </TileText>
         </Tile>
+      </div>
+    </section>
+  )
+}
 
-        <Tile className="bg-apricot lg:order-1 lg:col-span-4">
+/** After installing: what else it can do, for anyone who wants more. */
+export function GoingFurther() {
+  return (
+    <section id="more" className="scroll-mt-16 px-5 py-20 sm:px-8 lg:py-28">
+      <SectionHeading eyebrow="Going further" title="More, when you want it." />
+
+      <div className="mx-auto mt-14 grid max-w-6xl gap-5 lg:grid-cols-6">
+        <Tile className="flex flex-col bg-apricot lg:col-span-3">
           <PhoneArt />
           <TileText title="It reaches your phone too.">
             Run Transclip over SSH from a phone app such as Termius and the
@@ -55,10 +64,7 @@ export function Showcases() {
           </TileText>
         </Tile>
 
-        <Tile
-          className="bg-card ring-1 ring-line lg:order-4 lg:col-span-3"
-          delay={0.08}
-        >
+        <Tile className="bg-card ring-1 ring-line lg:col-span-3" delay={0.08}>
           <h3 className="font-display text-3xl leading-tight font-medium">
             A few extras, if you want them.
           </h3>
@@ -125,7 +131,7 @@ function PhoneArt() {
   return (
     <div
       ref={ref}
-      className="flex h-56 items-center gap-2 sm:gap-4"
+      className="flex h-56 items-center gap-2 sm:gap-4 lg:h-auto lg:min-h-56 lg:flex-1"
       aria-hidden
     >
       <div className="w-[46%] max-w-64 shrink-0 overflow-hidden rounded-xl bg-term font-mono text-[10.5px] leading-[1.8] text-term-ink shadow-[0_18px_36px_-20px_rgb(42_28_21/0.6)] sm:text-xs">
@@ -202,7 +208,7 @@ function PhoneArt() {
 /** Two bars drawn to scale: 15 minutes of video, 30 seconds of work. */
 function SpeedArt() {
   return (
-    <div className="flex h-56 flex-col justify-end gap-5">
+    <div className="flex h-56 flex-col justify-end gap-5 lg:h-auto lg:min-h-56 lg:flex-1">
       <div>
         <p className="mb-1.5 flex items-baseline justify-between text-sm font-medium text-sage-deep">
           The video

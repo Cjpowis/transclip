@@ -92,7 +92,7 @@ export function Install() {
 
 export function GoodToKnow() {
   return (
-    <section className="px-5 py-24 sm:px-8">
+    <section className="bg-paper-deep px-5 py-24 sm:px-8">
       <div className="mx-auto grid max-w-6xl gap-10 lg:grid-cols-[1fr_1.4fr] lg:gap-16">
         <Reveal>
           <h2 className="font-display text-4xl leading-[1.05] font-medium sm:text-5xl">
