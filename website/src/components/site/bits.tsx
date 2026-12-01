@@ -67,6 +67,7 @@ export function CopyCommand({
   label,
   size = "md",
   stacked = false,
+  wrap = false,
   className,
 }: {
   command: string
@@ -75,6 +76,8 @@ export function CopyCommand({
   size?: "md" | "lg"
   /** Command on one line, button underneath: for narrow cards. */
   stacked?: boolean
+  /** A long command may wrap, but only after a slash. */
+  wrap?: boolean
   className?: string
 }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle")
@@ -122,10 +125,24 @@ export function CopyCommand({
         aria-label={label}
         className={cn(
           "no-scrollbar min-w-0 flex-1 overflow-x-auto font-mono text-sm whitespace-nowrap",
-          size === "lg" && "sm:text-base"
+          size === "lg" && "sm:text-base",
+          wrap &&
+            "overflow-visible text-[13px] leading-relaxed whitespace-normal sm:text-sm"
         )}
       >
-        {command}
+        {wrap
+          ? // A break is allowed after each slash, so the address splits tidily.
+            command.split("/").map((part, i, all) => (
+              <span key={i}>
+                {part}
+                {i < all.length - 1 && (
+                  <>
+                    /<wbr />
+                  </>
+                )}
+              </span>
+            ))
+          : command}
       </code>
       <button
         type="button"

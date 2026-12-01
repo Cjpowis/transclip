@@ -1,7 +1,7 @@
 import { ArrowDown } from "lucide-react"
 import { motion } from "motion/react"
 
-import { INSTALL_COMMAND, LINKS } from "@/content/transclip"
+import { INSTALLER_COMMAND, LINKS } from "@/content/transclip"
 
 import { CopyCommand, GitHubMark } from "./bits"
 import { RecordingDemo } from "./recording-demo"
@@ -134,11 +134,19 @@ export function Hero() {
           className="mt-8 flex flex-col items-center gap-3.5"
         >
           <CopyCommand
-            command={INSTALL_COMMAND}
+            command={INSTALLER_COMMAND}
             label="Install command"
             size="lg"
-            className="w-full max-w-[30rem]"
+            stacked
+            wrap
+            className="w-full max-w-[34rem]"
           />
+          <p className="max-w-[30rem] text-sm text-pretty text-ink-soft">
+            One line does it all. It checks your Mac, sets up{" "}
+            <strong className="font-semibold text-ink">Homebrew</strong> if you
+            need it, then installs Transclip. It asks before it changes
+            anything.
+          </p>
           <a
             href="#install"
             className="inline-flex items-center gap-1.5 text-sm font-medium text-ink-soft hover:text-ink"

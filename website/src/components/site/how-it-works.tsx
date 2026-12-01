@@ -1,18 +1,29 @@
-import { ArrowDown, ArrowRight, Check, Laptop, Link2, Play } from "lucide-react"
-import { motion, useInView, useReducedMotion } from "motion/react"
+import { Check, Laptop, Link2, Play } from "lucide-react"
+import {
+  AnimatePresence,
+  motion,
+  useInView,
+  useReducedMotion,
+} from "motion/react"
 import { useEffect, useRef, useState } from "react"
 
 import { TIMING } from "@/content/demo-pacing"
 import { SOURCES, type SourceId } from "@/content/transclip"
 import { opening } from "@/recordings"
+import { useMediaQuery } from "@/lib/use-media-query"
 import { cn } from "@/lib/utils"
 
 import { InlineCode, Reveal, SectionHeading } from "./bits"
 
-const CASES: { id: SourceId; label: string }[] = [
-  { id: "captions", label: "has captions" },
-  { id: "auto", label: "only has YouTube's auto transcript" },
-  { id: "mac", label: "has no text at all" },
+/** `short` is for phones, where the three sit side by side. */
+const CASES: { id: SourceId; label: string; short: string }[] = [
+  { id: "captions", label: "has captions", short: "Has captions" },
+  {
+    id: "auto",
+    label: "only has YouTube's auto transcript",
+    short: "Only an auto transcript",
+  },
+  { id: "mac", label: "has no text at all", short: "No text at all" },
 ]
 
 type CardState = "waiting" | "checking" | "skipped" | "used" | "spare"
@@ -43,6 +54,7 @@ export function HowItWorks() {
     setProbe(0)
   }
 
+  const wide = useMediaQuery("(min-width: 1024px)")
   const step = still ? target : Math.min(probe, target)
   const settled = step === target
 
@@ -78,14 +90,14 @@ export function HowItWorks() {
         Transclip takes the first of these that works.
       </SectionHeading>
 
-      <Reveal className="mt-10 flex flex-wrap items-center justify-center gap-x-3 gap-y-2">
+      <Reveal className="mt-10 flex flex-col items-center justify-center gap-x-3 gap-y-2 sm:flex-row sm:flex-wrap">
         <span id="case-label" className="text-base font-medium text-ink-soft">
           Say the video
         </span>
         <div
           role="group"
           aria-labelledby="case-label"
-          className="flex flex-wrap justify-center gap-1 rounded-3xl bg-card p-1 ring-1 ring-line sm:rounded-full"
+          className="grid w-full grid-cols-3 gap-1 rounded-[1.1rem] bg-card p-1 ring-1 ring-line sm:flex sm:w-auto sm:flex-wrap sm:justify-center sm:rounded-full"
         >
           {CASES.map((c, i) => (
             <button
@@ -94,128 +106,131 @@ export function HowItWorks() {
               aria-pressed={i === target}
               onClick={() => choose(i, true)}
               className={cn(
-                "relative rounded-full px-4 py-2 text-sm font-medium transition-colors",
+                "relative rounded-[0.85rem] px-1.5 py-2 text-[13px] leading-tight font-medium transition-colors sm:rounded-full sm:px-4 sm:text-sm",
                 i === target ? "text-paper" : "text-ink-soft hover:text-ink"
               )}
             >
               {i === target && (
                 <motion.span
                   layoutId="picked-case"
-                  className="absolute inset-0 rounded-full bg-ink"
+                  className="absolute inset-0 rounded-[0.85rem] bg-ink sm:rounded-full"
                   transition={{ type: "spring", stiffness: 420, damping: 34 }}
                 />
               )}
-              <span className="relative">{c.label}</span>
+              <span className="relative hidden sm:inline">{c.label}</span>
+              <span className="relative sm:hidden">{c.short}</span>
             </button>
           ))}
         </div>
       </Reveal>
 
-      <div
-        ref={section}
-        className="mx-auto mt-14 grid max-w-6xl gap-9 lg:grid-cols-3 lg:gap-7"
-      >
-        {SOURCES.map((source, i) => {
-          const state = stateOf(i)
-          const lit = state === "used" || state === "checking"
-          return (
-            <Reveal key={source.id} delay={i * 0.08} className="relative">
-              <motion.article
-                animate={{
-                  y: state === "used" ? -8 : 0,
-                  opacity: lit ? 1 : 0.6,
-                }}
-                transition={{ type: "spring", stiffness: 260, damping: 26 }}
-                className={cn(
-                  "relative flex h-full flex-col rounded-[1.75rem] bg-card p-5 ring-1 transition-shadow duration-500 sm:p-6",
-                  state === "used"
-                    ? "shadow-[0_30px_60px_-30px_rgb(42_28_21/0.45)] ring-ink/25"
-                    : "ring-line"
-                )}
-              >
-                {i === step && (
-                  <motion.span
-                    layoutId="link-token"
-                    transition={{ type: "spring", stiffness: 240, damping: 26 }}
-                    className="absolute -top-4 left-6 z-10 inline-flex items-center gap-1.5 rounded-full bg-ink px-3 py-1.5 font-mono text-xs text-paper shadow-lg"
+      <div ref={section} className="mx-auto mt-12 max-w-6xl">
+        {wide ? (
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-center gap-8">
+            <ol className="flex flex-col gap-1">
+              {SOURCES.map((source, i) => {
+                const state = stateOf(i)
+                return (
+                  <li
+                    key={source.id}
+                    className={cn(
+                      "flex items-start gap-4 rounded-[1.25rem] px-5 py-4 transition-[background-color,box-shadow,opacity] duration-500",
+                      i === step
+                        ? "bg-card shadow-[0_14px_30px_-22px_rgb(42_28_21/0.45),0_0_0_1px_rgb(42_28_21/0.12)]"
+                        : state === "spare" && "opacity-55"
+                    )}
                   >
-                    <Link2 className="size-3.5" aria-hidden />
-                    youtu.be/…
-                  </motion.span>
-                )}
-
-                <div
+                    <span className="font-display text-4xl leading-none font-medium text-coral">
+                      {i + 1}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-3">
+                        <h3 className="text-lg leading-snug font-semibold">
+                          {source.name}
+                        </h3>
+                        <StateChip
+                          state={state}
+                          last={i === SOURCES.length - 1}
+                        />
+                      </div>
+                      <p className="mt-1 text-ink-soft">{source.blurb}</p>
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
+            <div className="relative rounded-[1.75rem] bg-card p-6 shadow-[0_30px_60px_-30px_rgb(42_28_21/0.45)] ring-1 ring-line">
+              <span className="absolute -top-4 left-6 z-10 inline-flex items-center gap-1.5 rounded-full bg-ink px-3 py-1.5 font-mono text-xs text-paper shadow-lg">
+                <Link2 className="size-3.5" aria-hidden />
+                youtu.be/…
+              </span>
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={step}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.25 }}
+                >
+                  <SourceArt
+                    index={step}
+                    state={stateOf(step)}
+                    still={still}
+                    tall
+                  />
+                </motion.div>
+              </AnimatePresence>
+              <StatusLine
+                state={stateOf(step)}
+                last={step === SOURCES.length - 1}
+                className="mt-5"
+              />
+            </div>
+          </div>
+        ) : (
+          <ol className="flex flex-col gap-2.5">
+            {SOURCES.map((source, i) => {
+              const state = stateOf(i)
+              return (
+                <li
+                  key={source.id}
                   className={cn(
-                    "relative h-44 overflow-hidden rounded-2xl p-4 transition-[filter] duration-500",
-                    TINT[source.id],
-                    state === "skipped" && "grayscale-[0.85]"
+                    "overflow-hidden rounded-[1.4rem] bg-card ring-1 ring-line transition-opacity duration-500",
+                    state === "spare" && "opacity-60"
                   )}
                 >
-                  {source.id === "captions" && (
-                    <CaptionsArt playing={state === "used" && !still} />
-                  )}
-                  {source.id === "auto" && (
-                    <AutoArt playing={state === "used" && !still} />
-                  )}
-                  {source.id === "mac" && (
-                    <MacArt playing={state === "used" && !still} />
-                  )}
-                </div>
-
-                <div className="mt-5 mb-5 flex items-start gap-4">
-                  <span className="font-display text-5xl leading-none font-medium text-coral">
-                    {i + 1}
-                  </span>
-                  <div>
-                    <h3 className="text-xl leading-snug font-semibold">
+                  <div className="flex items-center gap-3 px-4 py-3.5">
+                    <span className="font-display text-3xl leading-none font-medium text-coral">
+                      {i + 1}
+                    </span>
+                    <h3 className="min-w-0 flex-1 leading-snug font-semibold">
                       {source.name}
                     </h3>
-                    <p className="mt-1.5 text-ink-soft">{source.blurb}</p>
+                    <StateChip state={state} last={i === SOURCES.length - 1} />
                   </div>
-                </div>
-
-                <p
-                  className={cn(
-                    "mt-auto flex min-h-11 items-center gap-2 rounded-xl px-3.5 py-2.5 font-mono text-xs transition-colors duration-500",
-                    state === "used"
-                      ? "bg-term text-term-ink"
-                      : "bg-ink/[0.07] text-ink"
-                  )}
-                >
-                  {state === "used" && (
-                    <>
-                      <Check
-                        className="size-3.5 shrink-0 text-term-green"
-                        aria-hidden
-                      />
-                      <span className="rounded-sm bg-term-green px-1.5 font-bold text-term">
-                        USED
-                      </span>
-                    </>
-                  )}
-                  {state === "skipped" && <span>✗ none</span>}
-                  {state === "checking" && <span>checking…</span>}
-                  {state === "waiting" && (
-                    <span>
-                      {i === SOURCES.length - 1 ? "if needed" : "waiting"}
-                    </span>
-                  )}
-                  {state === "spare" && <span>not needed</span>}
-                </p>
-              </motion.article>
-
-              {i < SOURCES.length - 1 && (
-                <span
-                  aria-hidden
-                  className="absolute -bottom-7 left-1/2 z-10 grid size-7 -translate-x-1/2 place-items-center rounded-full bg-paper text-ink-soft ring-1 ring-line lg:top-1/2 lg:-right-[1.4rem] lg:bottom-auto lg:left-auto lg:translate-x-0 lg:-translate-y-1/2"
-                >
-                  <ArrowDown className="size-3.5 lg:hidden" />
-                  <ArrowRight className="hidden size-3.5 lg:block" />
-                </span>
-              )}
-            </Reveal>
-          )
-        })}
+                  <AnimatePresence initial={false}>
+                    {i === step && (
+                      <motion.div
+                        key="open"
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: "auto", opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.4, ease: [0.65, 0, 0.35, 1] }}
+                      >
+                        <div className="flex flex-col gap-3 px-4 pb-4">
+                          <SourceArt index={i} state={state} still={still} />
+                          <p className="text-[15px] text-ink-soft">
+                            {source.blurb}
+                          </p>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </li>
+              )
+            })}
+          </ol>
+        )}
       </div>
 
       <Reveal className="mx-auto mt-14 grid max-w-4xl gap-4 text-base text-ink-soft sm:grid-cols-2">
@@ -236,6 +251,91 @@ export function HowItWorks() {
         </p>
       </Reveal>
     </section>
+  )
+}
+
+/** One source's little scene, in its tint; grey once that source has come back empty. */
+function SourceArt({
+  index,
+  state,
+  still,
+  tall = false,
+}: {
+  index: number
+  state: CardState
+  still: boolean
+  tall?: boolean
+}) {
+  const id = SOURCES[index].id
+  const playing = state === "used" && !still
+  return (
+    <div
+      className={cn(
+        "relative overflow-hidden rounded-2xl p-4 transition-[filter] duration-500",
+        tall ? "h-56" : "h-44",
+        TINT[id],
+        state === "skipped" && "grayscale-[0.85]"
+      )}
+    >
+      {id === "captions" && <CaptionsArt playing={playing} />}
+      {id === "auto" && <AutoArt playing={playing} />}
+      {id === "mac" && <MacArt playing={playing} />}
+    </div>
+  )
+}
+
+/** What happened at a source, as Transclip would print it. */
+function StatusLine({
+  state,
+  last,
+  className,
+}: {
+  state: CardState
+  last: boolean
+  className?: string
+}) {
+  return (
+    <p
+      className={cn(
+        "flex min-h-11 items-center gap-2 rounded-xl px-3.5 py-2.5 font-mono text-xs transition-colors duration-500",
+        state === "used" ? "bg-term text-term-ink" : "bg-ink/[0.07] text-ink",
+        className
+      )}
+    >
+      {state === "used" && (
+        <>
+          <Check className="size-3.5 shrink-0 text-term-green" aria-hidden />
+          <span className="rounded-sm bg-term-green px-1.5 font-bold text-term">
+            USED
+          </span>
+        </>
+      )}
+      {state === "skipped" && <span>✗ none</span>}
+      {state === "checking" && <span>checking…</span>}
+      {state === "waiting" && <span>{last ? "if needed" : "waiting"}</span>}
+      {state === "spare" && <span>not needed</span>}
+    </p>
+  )
+}
+
+/** The same, as a small label beside the source's name. */
+function StateChip({ state, last }: { state: CardState; last: boolean }) {
+  const [text, look] = {
+    used: ["✓ Used", "bg-sage-deep text-white"],
+    skipped: ["✗ None", "bg-ink/[0.08] text-ink-soft"],
+    checking: ["Checking…", "bg-coral/15 text-coral-deep"],
+    waiting: [last ? "If needed" : "Waiting", "bg-ink/[0.05] text-ink-soft/80"],
+    spare: ["Not needed", "bg-ink/[0.05] text-ink-soft/80"],
+  }[state]
+  return (
+    <span
+      className={cn(
+        "shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap transition-colors duration-500",
+        look
+      )}
+    >
+      {text}
+    </span>
   )
 }
 

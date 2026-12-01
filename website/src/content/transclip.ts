@@ -18,12 +18,21 @@ export const LINKS = {
   ffmpeg: "https://ffmpeg.org",
   parakeetRs: "https://github.com/altunenes/parakeet-rs",
   onnxRuntime: "https://onnxruntime.ai",
+  /** DRAFT: install.sh is not written yet. */
+  installer: `${REPO}/blob/main/install.sh`,
   model: "https://huggingface.co/nvidia/parakeet-unified-en-0.6b",
   modelLicence:
     "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
 } as const
 
 export const INSTALL_COMMAND = "brew install cjpowis/tap/transclip"
+/**
+ * DRAFT: the one-line installer. It checks the Mac, sets up Homebrew if it's
+ * missing, then runs INSTALL_COMMAND. install.sh does not exist yet, so this
+ * must not go live until it does.
+ */
+export const INSTALLER_COMMAND =
+  "curl -fsSL https://cjpowis.github.io/transclip/install.sh | bash"
 export const HOMEBREW_COMMAND =
   '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
 
