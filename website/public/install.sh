@@ -7,13 +7,13 @@
 #   2. Looks for Homebrew, the tool that installs Transclip. If it's missing,
 #      asks you first, then runs Homebrew's own official installer.
 #   3. Makes sure Terminal can find Homebrew.
-#   4. Tells you if your other Homebrew apps have updates, and asks.
-#   5. Installs Transclip.
-#   6. Tells you what to type next, and offers a new Terminal window if you
+#   4. Installs Transclip.
+#   5. Tells you what to type next, and offers a new Terminal window if you
 #      need one.
 #
 # What it never does: ask for your password itself (only Homebrew's installer
-# does that), or change anything without asking. It sends nothing anywhere
+# does that), change anything without asking, or touch your other Homebrew
+# apps. It sends nothing anywhere
 # itself. Homebrew keeps its own anonymous usage statistics, which you can
 # turn off with:  brew analytics off
 #
@@ -178,27 +178,7 @@ set_up_terminal() {
   return 0
 }
 
-# ---------- 4. other updates
-
-offer_updates() {
-  # Not after a brand-new Homebrew: there is nothing else to update.
-  [ "$FRESH_HOMEBREW" = 0 ] && [ -x "$BREW" ] || return 0
-  local count
-  # Only looks; HOMEBREW_NO_AUTO_UPDATE stops this step changing anything.
-  count="$(HOMEBREW_NO_AUTO_UPDATE=1 "$BREW" outdated --quiet 2> /dev/null | grep -vc 'transclip$')"
-  case "$count" in "" | 0 | *[!0-9]*) return 0 ;; esac
-  local what="$count of your other Homebrew apps have updates."
-  [ "$count" = 1 ] && what="1 of your other Homebrew apps has an update."
-  if ask "$what Update first? (Transclip doesn't need it.)" N; then
-    if [ "$PRACTICE" = 1 ]; then
-      say "  (practice) would run: brew upgrade"
-    else
-      "$BREW" upgrade || note "Some updates didn't finish. Carrying on with Transclip."
-    fi
-  fi
-}
-
-# ---------- 5. Transclip
+# ---------- 4. Transclip
 
 install_transclip() {
   say "${BOLD}Installing Transclip and what it uses:${PLAIN} yt-dlp, ffmpeg and NVIDIA's speech model (about 650 MB)."
@@ -227,7 +207,7 @@ install_transclip() {
   fi
 }
 
-# ---------- 6. what next
+# ---------- 5. what next
 
 finish() {
   case "$NEW_WINDOW" in
@@ -271,7 +251,6 @@ main() {
   if [ -x "$BREW" ]; then
     if [ "$FRESH_HOMEBREW" = 1 ]; then done_ "Homebrew is installed and set up"; else done_ "Homebrew is installed"; fi
   fi
-  offer_updates
   install_transclip
   finish
 }

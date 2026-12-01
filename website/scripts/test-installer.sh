@@ -195,21 +195,17 @@ check "does not touch the profile" no_profile
 check "does not run Homebrew's installer" never_did "HOMEBREW-INSTALLER-RAN"
 check "opens nothing" never_did "open "
 
-TEST="Homebrew ready, other apps have updates, Return pressed"
-setup on-path; FAKE_OUTDATED=6; answers ""; run
-check "says how many" says "6 of your other Homebrew apps have updates"
-check "does not update them" never_did "brew upgrade"
+# Colin's decision, 1 Dec 2026: the installer sticks to Transclip and what it
+# needs. Other Homebrew apps are none of its business. A "y" is ready to be
+# read, so a question that crept back in would be answered and caught.
+TEST="Homebrew ready, other apps out of date: left alone"
+setup on-path; FAKE_OUTDATED=6; answers y; run
+check "never mentions them" never_says "other Homebrew apps"
+check "never offers to update" never_says "Update first"
+check "never looks for them" never_did "brew outdated"
+check "never updates them" never_did "brew upgrade"
 check "still installs Transclip" did "brew install cjpowis/tap/transclip"
-
-TEST="Homebrew ready, other apps have updates, answered yes"
-setup on-path; FAKE_OUTDATED=2; answers y; run
-check "updates them" did "brew upgrade"
-check "updates before installing" before "brew upgrade" "brew install"
 check "succeeds" exit_is 0
-
-TEST="one other app has an update"
-setup on-path; FAKE_OUTDATED=1; answers n; run
-check "says it in the singular" says "1 of your other Homebrew apps has an update"
 
 TEST="Homebrew couldn't install Transclip"
 setup on-path; FAKE_INSTALL_EXIT=1; run
@@ -321,11 +317,6 @@ check "still installs Transclip" did "brew install cjpowis/tap/transclip"
 check "says how to run it" says "$TRANSCLIP_BREW_PREFIX/bin/transclip"
 check "opens nothing" never_did "open "
 
-TEST="other apps have updates, and nowhere to ask"
-setup on-path; FAKE_OUTDATED=4; export TRANSCLIP_TTY="$SANDBOX/no-such-terminal"; run
-check "does not update them" never_did "brew upgrade"
-check "succeeds" exit_is 0
-
 TEST="the old version's speech model is still on the Mac"
 setup on-path; has_old_transclip; mkdir -p "$SANDBOX/home/Library/Application Support/transclip/models"; run
 check "says how to free the space" says "transclip --delete-model"
@@ -365,9 +356,9 @@ check "does nothing at all" did_nothing
 check "does not touch the profile" no_profile
 check "says what it would run" says "brew install cjpowis/tap/transclip"
 
-TEST="practice, Homebrew ready with updates, answered yes"
+TEST="practice, Homebrew ready, other apps out of date"
 setup on-path; FAKE_OUTDATED=3; answers y; run --practice
-check "does not update" never_did "brew upgrade"
+check "never mentions them" never_says "other Homebrew apps"
 check "does not install" never_did "brew install"
 check "opens nothing" never_did "open "
 
