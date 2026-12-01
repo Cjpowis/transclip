@@ -441,19 +441,20 @@ function AutoArt({ playing }: { playing: boolean }) {
           return (
             <motion.span
               key={i}
-              initial={
-                playing
-                  ? { scale: 1, backgroundColor: "rgb(43 95 138 / 0)" }
-                  : false
-              }
-              animate={{
-                scale: playing ? [1, 1.9, 1.25] : 1.25,
-                backgroundColor: "rgb(43 95 138 / 0.18)",
-              }}
+              initial={playing ? { scale: 1 } : false}
+              animate={{ scale: playing ? [1, 1.9, 1.25] : 1.25 }}
               transition={{ delay: 0.4 + order * 0.35, duration: 0.45 }}
-              className="mx-px inline-block rounded px-0.5 font-bold text-sky-deep"
+              className="relative mx-px inline-block px-0.5 font-bold text-sky-deep"
             >
-              {part}
+              {/* The highlight is its own layer, so its colour follows the scheme. */}
+              <motion.span
+                aria-hidden
+                initial={playing ? { opacity: 0 } : false}
+                animate={{ opacity: 0.18 }}
+                transition={{ delay: 0.4 + order * 0.35, duration: 0.45 }}
+                className="absolute inset-0 rounded bg-sky-deep"
+              />
+              <span className="relative">{part}</span>
             </motion.span>
           )
         })}

@@ -1,5 +1,6 @@
 import { MotionConfig } from "motion/react"
 
+import { ThemePicker } from "@/components/dev/theme-picker"
 import { Header, Hero } from "@/components/site/hero"
 import { HowItWorks } from "@/components/site/how-it-works"
 import { Footer, GoodToKnow, Install } from "@/components/site/install"
@@ -26,6 +27,8 @@ export function App() {
         <GoodToKnow />
       </main>
       <Footer />
+      {/* Preview only: the draft colour schemes. Not in a built site. */}
+      {import.meta.env.DEV && <ThemePicker />}
     </MotionConfig>
   )
 }

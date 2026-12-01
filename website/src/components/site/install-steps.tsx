@@ -54,14 +54,19 @@ function pressed(t: number, down: number, up: number) {
   if (t <= up) return 1
   return 1 - (t - up) / 0.08
 }
-type RGB = [number, number, number]
-const CARD: RGB = [255, 253, 249]
-const CORAL: RGB = [240, 96, 63]
-const INK_SOFT: RGB = [107, 87, 75]
-const INK: RGB = [42, 28, 21]
-const WHITE: RGB = [255, 255, 255]
-const mix = (a: RGB, b: RGB, p: number) =>
-  `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * p)).join(" ")})`
+// Colours are mixed from the page's own variables, so the pictures follow
+// whichever colour scheme the page is using.
+const pct = (p: number) => `${(clamp(p) * 100).toFixed(1)}%`
+/** `from`, with `p` (0 to 1) of `to` mixed in. */
+const blend = (from: string, to: string, p: number) =>
+  `color-mix(in srgb, ${to} ${pct(p)}, ${from})`
+/** A see-through version of a colour: `alpha` 0 to 1. */
+const fade = (colour: string, alpha: number) =>
+  `color-mix(in srgb, ${colour} ${pct(alpha)}, transparent)`
+const CARD = "var(--card)"
+const CORAL = "var(--coral)"
+const INK_SOFT = "var(--ink-soft)"
+const INK = "var(--ink)"
 const blink = (t: number) => (t % 1 < 0.55 ? "1" : "0")
 
 function one(root: HTMLElement, name: string): HTMLElement {
@@ -75,13 +80,13 @@ const all = (root: HTMLElement, name: string) => [
 
 /** A key in the words, pressed down by `p` (0 to 1), glowing by `glow`. */
 function drawKey(key: HTMLElement, p: number, glow = 0) {
-  key.style.background = mix(CARD, CORAL, p)
-  key.style.color = mix(INK_SOFT, WHITE, p)
+  key.style.background = blend(CARD, CORAL, p)
+  key.style.color = blend(INK_SOFT, "white", p)
   key.style.transform = p ? `translateY(${(p * 2).toFixed(2)}px)` : ""
   const ring = glow
-    ? `,0 0 0 ${(1 + 1.5 * glow).toFixed(2)}px rgb(240 96 63/${glow.toFixed(2)}),0 0 14px rgb(240 96 63/${(glow * 0.45).toFixed(2)})`
+    ? `,0 0 0 ${(1 + 1.5 * glow).toFixed(2)}px ${fade(CORAL, glow)},0 0 14px ${fade(CORAL, glow * 0.45)}`
     : ""
-  key.style.boxShadow = `0 ${((1 - p) * 2).toFixed(2)}px 0 rgb(42 28 21/0.2),0 0 0 1px rgb(42 28 21/0.12)${ring}`
+  key.style.boxShadow = `0 ${((1 - p) * 2).toFixed(2)}px 0 ${fade(INK, 0.2)},0 0 0 1px ${fade(INK, 0.12)}${ring}`
 }
 
 /**
@@ -214,8 +219,7 @@ function drawOpenTerminal(root: HTMLElement, real: number) {
   const results = one(root, "results")
   results.style.opacity = (resultIn * (1 - spotOut)).toFixed(3)
   results.style.transform = `translateY(${((1 - resultIn) * -4).toFixed(2)}px)`
-  one(root, "row").style.background =
-    `rgb(240 96 63/${(0.16 + 0.24 * keys.ret).toFixed(3)})`
+  one(root, "row").style.background = fade(CORAL, 0.16 + 0.24 * keys.ret)
 
   const termIn = ramp(t, S1.termIn, 0.4)
   const termOut = ramp(t, S1.out, 0.35, easeInOut)
@@ -233,13 +237,13 @@ function drawOpenTerminal(root: HTMLElement, real: number) {
     const [from, to] = S1_MOVES[k]
     const now = during(t, from, to)
     const done = ramp(t, to, 0.3) * (1 - ramp(t, S1.out, 0.35))
-    move.style.background = `rgb(240 96 63/${(now * 0.07).toFixed(3)})`
-    move.style.color = mix(INK_SOFT, INK, Math.max(now, done * 0.5))
+    move.style.background = fade(CORAL, now * 0.07)
+    move.style.color = blend(INK_SOFT, INK, Math.max(now, done * 0.5))
     const pulse = (real * 1.25) % 1
     one(move, "dot").style.boxShadow =
-      `inset 0 0 0 1.5px rgb(42 28 21/${(0.22 * (1 - now)).toFixed(3)}),` +
-      `inset 0 0 0 1.5px rgb(240 96 63/${now.toFixed(3)}),` +
-      `0 0 0 ${(pulse * 6).toFixed(2)}px rgb(240 96 63/${(0.3 * (1 - pulse) * now).toFixed(3)})`
+      `inset 0 0 0 1.5px ${fade(INK, 0.22 * (1 - now))},` +
+      `inset 0 0 0 1.5px ${fade(CORAL, now)},` +
+      `0 0 0 ${(pulse * 6).toFixed(2)}px ${fade(CORAL, 0.3 * (1 - pulse) * now)}`
     one(move, "core").style.transform = `scale(${now.toFixed(3)})`
     const tick = one(move, "tick")
     tick.style.opacity = done.toFixed(3)
@@ -249,7 +253,7 @@ function drawOpenTerminal(root: HTMLElement, real: number) {
   })
   all(root, "letter").forEach((c, i) => {
     c.style.color =
-      t >= S1_MOVES[1][0] && t < letterAt(i) + 0.03 ? "rgb(42 28 21/0.3)" : ""
+      t >= S1_MOVES[1][0] && t < letterAt(i) + 0.03 ? fade(INK, 0.3) : ""
   })
   root.querySelectorAll<HTMLElement>("kbd[data-k]").forEach((key) => {
     const k = key.dataset.k as keyof typeof keys
@@ -282,7 +286,7 @@ function OpenTerminalArt({ playing, still }: ArtProps) {
     <div ref={root} className="flex flex-col gap-3.5">
       <div
         aria-hidden
-        className="relative aspect-[2/1] overflow-hidden rounded-2xl border-[5px] border-ink bg-[linear-gradient(155deg,#fdeedd_0%,#ffe2cf_62%,#ffd9d1_100%)]"
+        className="relative aspect-[2/1] overflow-hidden rounded-2xl border-[5px] border-ink bg-[linear-gradient(155deg,var(--paper-deep)_0%,var(--apricot)_62%,var(--blush)_100%)]"
       >
         <div className="absolute inset-x-0 top-0 flex h-[13px] items-center gap-1.5 bg-card/60 px-2">
           <i className="block size-[7px] rounded-full bg-ink/30" />
