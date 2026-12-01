@@ -187,15 +187,19 @@ install_transclip() {
   # it won't know there's a newer one (by itself it only looks once a day).
   local had=""
   [ -x "$BREW" ] && had="$("$BREW" list --versions transclip 2> /dev/null)"
+  # Already there: upgrade just Transclip. (`brew install` would too, unless
+  # HOMEBREW_NO_INSTALL_UPGRADE is set; `brew upgrade` does it either way.)
+  local action=install
+  [ -n "$had" ] && action=upgrade
   if [ "$PRACTICE" = 1 ]; then
     [ -n "$had" ] && say "  (practice) would run: brew update"
-    say "  (practice) would run: brew install cjpowis/tap/transclip"
+    say "  (practice) would run: brew $action cjpowis/tap/transclip"
     return 0
   fi
   if [ -n "$had" ]; then
     "$BREW" update || note "Homebrew couldn't refresh its list. Carrying on."
   fi
-  "$BREW" install cjpowis/tap/transclip ||
+  "$BREW" "$action" cjpowis/tap/transclip ||
     stop "Homebrew couldn't install Transclip. Its message is above."
   local version
   # Ask the transclip command itself, so this is the version you will run.

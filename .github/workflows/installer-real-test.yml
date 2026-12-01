@@ -7,6 +7,11 @@
 #            out-of-date Homebrew list, then lets the installer move it up.
 #
 # Run by hand only (and on pushes to the test branch while it exists).
+#
+# What this cannot test: Homebrew's own questions. Here its installer reads
+# from a file, not a keyboard, so it runs without asking (and sudo needs no
+# password on GitHub's Macs). On a real Mac a visitor sees Homebrew's prompts
+# and types their password; a real person's run is still the check for that.
 
 name: Installer, real test
 
@@ -31,7 +36,9 @@ jobs:
   fresh:
     name: Brand-new Mac, no Homebrew
     runs-on: macos-15
-    timeout-minutes: 30
+    # Removing the image's Homebrew, then installing Homebrew, FFmpeg and the
+    # 650 MB speech model, can take a while.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +55,15 @@ jobs:
         run: |
           NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh)"
           sudo rm -rf /opt/homebrew
+          # GitHub's image may also put Homebrew on every shell's PATH; a new
+          # Mac doesn't, and the check below must prove the installer's line.
+          for f in $(grep -rl homebrew /etc/paths.d /etc/zprofile /etc/zshrc /etc/profile /etc/bashrc 2>/dev/null); do
+            case "$f" in
+              /etc/paths.d/*) sudo rm -f "$f" ;;
+              *) sudo sed -i '' '/[Hh]omebrew/d' "$f" ;;
+            esac
+            echo "Took Homebrew out of $f"
+          done
           for f in ~/.zprofile ~/.zshrc ~/.bash_profile ~/.bashrc ~/.profile; do
             if [ -f "$f" ]; then sed -i '' '/brew shellenv/d;/[Hh]omebrew/d' "$f"; fi
           done
@@ -98,7 +114,7 @@ jobs:
         run: |
           set -o pipefail
           printf '\n\n' > "$RUNNER_TEMP/answers"
-          env -i HOME="$HOME" TERM=xterm TERM_PROGRAM=Apple_Terminal NO_COLOR=1 \
+          env -i HOME="$HOME" USER="$USER" TERM=xterm TERM_PROGRAM=Apple_Terminal NO_COLOR=1 \
             TRANSCLIP_TTY="$RUNNER_TEMP/answers" \
             /bin/zsh -l -c 'cat website/public/install.sh | /bin/bash' | tee again.log
           [ "$(grep -c 'brew shellenv' ~/.zprofile)" = 1 ]
@@ -140,7 +156,7 @@ jobs:
         run: |
           set -o pipefail
           printf '\n\n' > "$RUNNER_TEMP/answers"
-          cat website/public/install.sh | env -u HOMEBREW_NO_AUTO_UPDATE \
+          cat website/public/install.sh | env -u HOMEBREW_NO_AUTO_UPDATE -u HOMEBREW_NO_INSTALL_UPGRADE \
             NO_COLOR=1 SHELL=/bin/zsh TRANSCLIP_TTY="$RUNNER_TEMP/answers" \
             /bin/bash | tee upgrade.log
 

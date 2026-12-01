@@ -28,6 +28,7 @@ setup() {
   : > "$SANDBOX/answers"
   export TRANSCLIP_BREW_PREFIX="$SANDBOX/homebrew"
   export TRANSCLIP_TTY="$SANDBOX/answers"
+  unset HOMEBREW_NO_INSTALL_UPGRADE
   export FAKE_OS=Darwin FAKE_ARM=1 FAKE_ROSETTA=0 FAKE_MACOS=15.2 FAKE_OUTDATED=0 FAKE_INSTALL_EXIT=0 FAKE_CURL_FAIL=0
   RUN_PATH="$SANDBOX/bin:/usr/bin:/bin"
   RUN_SHELL=/bin/zsh
@@ -74,12 +75,16 @@ case "$1" in
     while [ "$i" -lt "$FAKE_OUTDATED" ]; do echo "app$i"; i=$((i + 1)); done
     ;;
   update) touch "$SANDBOX/tap-is-fresh" ;;
-  install)
+  install | upgrade)
     [ "$FAKE_INSTALL_EXIT" = 0 ] || exit "$FAKE_INSTALL_EXIT"
     # Like the real one: a Transclip that's already there is only upgraded
-    # once Homebrew has refreshed its list with `brew update`.
+    # once Homebrew has refreshed its list with `brew update`, and `install`
+    # leaves it alone when HOMEBREW_NO_INSTALL_UPGRADE is set.
     if [ ! -e "$SANDBOX/installed" ]; then
+      [ "$1" = upgrade ] && exit 1 # `brew upgrade` of something not installed
       echo 0.3.0 > "$SANDBOX/installed"
+    elif [ "$1" = install ] && [ -n "${HOMEBREW_NO_INSTALL_UPGRADE:-}" ]; then
+      echo "Warning: transclip is already installed" >&2
     elif [ -e "$SANDBOX/tap-is-fresh" ]; then
       # An upgrade can leave the old version's folder behind for a while, so
       # `brew list --versions` then names both, the old one first.
@@ -302,9 +307,17 @@ check "does nothing" did_nothing
 
 TEST="moving up from Transclip 0.2"
 setup on-path; has_old_transclip; run
-check "refreshes Homebrew's list first" before "brew update" "brew install"
+check "refreshes Homebrew's list first" before "brew update" "brew upgrade cjpowis/tap/transclip"
 check "ends up on the new version" says "Transclip 0.3.0 is installed"
 check "never claims the old one" never_says "0.2.0 is installed"
+
+# Found by Compatibility & Release, 1 Dec: some people (and images) tell
+# Homebrew never to upgrade during `brew install`.
+TEST="moving up from 0.2, with HOMEBREW_NO_INSTALL_UPGRADE set"
+setup on-path; has_old_transclip; export HOMEBREW_NO_INSTALL_UPGRADE=1; run
+check "still moves up" says "Transclip 0.3.0 is installed"
+check "never claims the old one" never_says "0.2.0 is installed"
+check "succeeds" exit_is 0
 
 TEST="a first install doesn't need the refresh"
 setup on-path; run
@@ -344,6 +357,8 @@ TEST="practice, moving up from 0.2"
 setup on-path; has_old_transclip; run --practice
 check "does not refresh" never_did "brew update"
 check "does not install" never_did "brew install"
+check "does not upgrade" never_did "brew upgrade"
+check "says what it would run" says "would run: brew upgrade cjpowis/tap/transclip"
 
 # ---------- practice mode changes nothing
 
