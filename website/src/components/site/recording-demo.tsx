@@ -18,7 +18,7 @@ import { RECORDINGS, type Recording } from "@/recordings"
  * window. Nothing in the window is drawn by this site; it is the
  * program's own output, replayed with its own timing.
  */
-export function RecordingDemo() {
+export function RecordingDemo({ enabled }: { enabled: boolean }) {
   const still = useReducedMotion() ?? false
   const [picked, setPicked] = useState(() =>
     Math.max(
@@ -63,18 +63,32 @@ export function RecordingDemo() {
         </div>
       </div>
 
-      <Stage key={`${rec.id}-${still}`} rec={rec} still={still} />
+      <Stage
+        key={`${rec.id}-${still}`}
+        rec={rec}
+        still={still}
+        enabled={enabled}
+      />
     </div>
   )
 }
 
 type Status = "loading" | "ready" | "playing" | "paused" | "ended"
 
-function Stage({ rec, still }: { rec: Recording; still: boolean }) {
+function Stage({
+  rec,
+  still,
+  enabled,
+}: {
+  rec: Recording
+  still: boolean
+  enabled: boolean
+}) {
   const stage = useRef<HTMLDivElement>(null)
   const screen = useRef<HTMLDivElement>(null)
   const player = useRef<Player | null>(null)
-  const inView = useInView(stage, { once: true, amount: 0.2 })
+  const inView = useInView(stage, { amount: 0.2 })
+  const resumeAfterIntro = useRef(false)
   const [status, setStatus] = useState<Status>("loading")
   // With reduced motion the recording opens on the frame where the
   // transcript has just been copied, so the card starts filled in.
@@ -125,18 +139,29 @@ function Stage({ rec, still }: { rec: Recording; still: boolean }) {
     }
   }, [rec.cast, rec.copiedAt, still])
 
-  // Start by itself once it scrolls into view, unless motion is reduced.
   useEffect(() => {
-    if (status === "ready" && inView && !still) void player.current?.play()
-  }, [status, inView, still])
+    if (!enabled && status === "playing") {
+      resumeAfterIntro.current = true
+      void player.current?.pause()
+    } else if (
+      enabled &&
+      inView &&
+      ((status === "ready" && !still) || resumeAfterIntro.current)
+    ) {
+      resumeAfterIntro.current = false
+      void player.current?.play()
+    }
+  }, [enabled, inView, status, still])
 
   const replay = async () => {
+    resumeAfterIntro.current = false
     setCopied(false)
     setCopies(0)
     await player.current?.seek(0)
     await player.current?.play()
   }
   const toggle = () => {
+    resumeAfterIntro.current = false
     if (status === "playing") void player.current?.pause()
     else if (status === "ended") void replay()
     else void player.current?.play()

@@ -40,7 +40,7 @@ export function Install() {
       <Reveal className="mx-auto mt-5 max-w-6xl rounded-[2rem] bg-card p-6 ring-1 ring-line sm:p-9">
         <div
           id="by-hand"
-          className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:gap-12"
+          className="grid grid-cols-[minmax(0,1fr)] gap-6 motion-safe:scroll-mt-7 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] lg:gap-12"
         >
           <div>
             <h3 className="font-display text-3xl leading-tight font-medium">
@@ -119,7 +119,13 @@ export function GoodToKnow() {
   )
 }
 
-export function Footer() {
+export function Footer({
+  onIntro,
+  readIntro,
+}: {
+  onIntro: (trigger: HTMLButtonElement) => void
+  readIntro: boolean
+}) {
   const link =
     "underline decoration-line decoration-2 underline-offset-4 hover:decoration-coral"
   return (
@@ -164,6 +170,15 @@ export function Footer() {
               <a className={link} href={LINKS.licence}>
                 MIT licence
               </a>
+            </li>
+            <li>
+              <button
+                type="button"
+                onClick={(event) => onIntro(event.currentTarget)}
+                className={`${link} cursor-pointer text-paper focus-visible:outline-paper max-sm:min-h-11`}
+              >
+                {readIntro ? "Read introduction" : "Replay introduction"}
+              </button>
             </li>
           </ul>
           <div className="max-w-3xl space-y-3 leading-relaxed">

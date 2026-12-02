@@ -1,36 +1,36 @@
 import { ArrowDown } from "lucide-react"
 import { motion } from "motion/react"
 
+import type { SiteEntrance } from "@/components/cinematic-intro/site-entrance"
 import { INSTALLER_COMMAND, LINKS } from "@/content/transclip"
 
 import { CopyCommand, GitHubMark } from "./bits"
+import { BrandLockup } from "./brand-lockup"
 import { RecordingDemo } from "./recording-demo"
 
-export function Header() {
+export function Header({ entrance }: { entrance?: SiteEntrance }) {
   return (
-    <header className="sticky top-0 z-40 border-b border-line/60 bg-paper">
+    <header
+      data-cinematic-settled={!entrance || undefined}
+      className="sticky top-0 z-40 border-b border-line/60 bg-paper"
+    >
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
-        <a
+        <motion.a
           href="#top"
+          style={entrance?.brand}
+          data-cinematic-brand
           className="inline-flex items-center gap-2.5 max-sm:min-h-11"
           aria-label="Transclip, back to the top"
         >
-          <span className="grid size-8 place-items-center rounded-[0.6rem] bg-coral shadow-[0_6px_14px_-6px_var(--coral)]">
-            <svg viewBox="0 0 16 16" className="size-4" aria-hidden>
-              <path
-                d="M3 4.5h10M3 8h10M3 11.5h6"
-                stroke="white"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-              />
-            </svg>
-          </span>
-          <span className="font-display text-[1.55rem] leading-none font-semibold">
-            transclip
-          </span>
-        </a>
+          <BrandLockup />
+        </motion.a>
 
-        <nav aria-label="Main" className="flex items-center gap-1 sm:gap-2">
+        <motion.nav
+          style={entrance?.nav}
+          data-cinematic-reveal
+          aria-label="Main"
+          className="flex items-center gap-1 sm:gap-2"
+        >
           <a
             className="hidden rounded-full px-3 py-2 text-sm font-medium text-ink-soft hover:text-ink sm:block"
             href="#how"
@@ -50,16 +50,25 @@ export function Header() {
             <GitHubMark className="size-4" />
             GitHub
           </a>
-        </nav>
+        </motion.nav>
       </div>
     </header>
   )
 }
 
-export function Hero() {
+export function Hero({
+  entrance,
+  animateOnMount,
+  recordingEnabled,
+}: {
+  entrance?: SiteEntrance
+  animateOnMount: boolean
+  recordingEnabled: boolean
+}) {
   return (
     <section
       id="top"
+      data-cinematic-settled={(!entrance && !animateOnMount) || undefined}
       className="relative overflow-hidden px-5 pt-10 pb-20 sm:px-8 sm:pt-14 lg:pb-28"
     >
       {/* One soft wash of colour behind the headline; nothing else. */}
@@ -70,8 +79,10 @@ export function Hero() {
 
       <div className="relative mx-auto max-w-4xl text-center">
         <motion.p
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
+          style={entrance?.badge}
+          data-cinematic-reveal
+          initial={animateOnMount ? { opacity: 0, y: 10 } : false}
+          animate={animateOnMount ? { opacity: 1, y: 0 } : undefined}
           transition={{ duration: 0.6 }}
           className="mx-auto mb-6 inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-full bg-card px-4 py-1.5 text-sm font-medium text-ink-soft ring-1 ring-line"
         >
@@ -84,8 +95,10 @@ export function Hero() {
         </motion.p>
 
         <motion.h1
-          initial={{ opacity: 0, y: 18 }}
-          animate={{ opacity: 1, y: 0 }}
+          style={entrance?.headline}
+          data-cinematic-reveal
+          initial={animateOnMount ? { opacity: 0, y: 18 } : false}
+          animate={animateOnMount ? { opacity: 1, y: 0 } : undefined}
           transition={{
             duration: 0.8,
             delay: 0.08,
@@ -107,8 +120,10 @@ export function Hero() {
                 stroke="var(--coral)"
                 strokeWidth="5"
                 strokeLinecap="round"
-                initial={{ pathLength: 0 }}
-                animate={{ pathLength: 1 }}
+                style={entrance?.underline}
+                data-cinematic-underline
+                initial={animateOnMount ? { pathLength: 0 } : false}
+                animate={animateOnMount ? { pathLength: 1 } : undefined}
                 transition={{ duration: 0.9, delay: 0.75, ease: "easeInOut" }}
               />
             </svg>
@@ -117,8 +132,10 @@ export function Hero() {
         </motion.h1>
 
         <motion.p
-          initial={{ opacity: 0, y: 14 }}
-          animate={{ opacity: 1, y: 0 }}
+          style={entrance?.description}
+          data-cinematic-reveal
+          initial={animateOnMount ? { opacity: 0, y: 14 } : false}
+          animate={animateOnMount ? { opacity: 1, y: 0 } : undefined}
           transition={{ duration: 0.7, delay: 0.2 }}
           className="mx-auto mt-6 max-w-3xl text-lg text-pretty text-ink-soft sm:text-xl"
         >
@@ -128,8 +145,10 @@ export function Hero() {
         </motion.p>
 
         <motion.div
-          initial={{ opacity: 0, y: 14 }}
-          animate={{ opacity: 1, y: 0 }}
+          style={entrance?.install}
+          data-cinematic-reveal
+          initial={animateOnMount ? { opacity: 0, y: 14 } : false}
+          animate={animateOnMount ? { opacity: 1, y: 0 } : undefined}
           transition={{ duration: 0.7, delay: 0.32 }}
           className="mt-8 flex flex-col items-center gap-3.5"
         >
@@ -158,12 +177,14 @@ export function Hero() {
       </div>
 
       <motion.div
-        initial={{ opacity: 0, y: 36 }}
-        animate={{ opacity: 1, y: 0 }}
+        style={entrance?.demo}
+        data-cinematic-reveal
+        initial={animateOnMount ? { opacity: 0, y: 36 } : false}
+        animate={animateOnMount ? { opacity: 1, y: 0 } : undefined}
         transition={{ duration: 0.9, delay: 0.45, ease: [0.21, 0.6, 0.35, 1] }}
         className="relative mt-10 sm:mt-12"
       >
-        <RecordingDemo />
+        <RecordingDemo enabled={recordingEnabled} />
       </motion.div>
     </section>
   )
