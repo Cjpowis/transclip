@@ -36,7 +36,7 @@ const story = [
     duration: 5.5,
   },
   {
-    headline: "I still enjoy watching videos.",
+    headline: "I love watching videos.",
     support:
       "I just wanted a better way to choose which ones to watch. That’s why I built Transclip.",
     duration: 6.5,
