@@ -14,6 +14,7 @@ import { BrandLockup } from "@/components/site/brand-lockup"
 
 import { rememberIntro } from "./intro-session"
 import {
+  AI_DESCRIPTION,
   AI_FLIP,
   AI_FLIP_STARTS,
   AI_NAMES,
@@ -68,11 +69,7 @@ export function CinematicIntro({ time, still, onClose }: Props) {
       ({ start, end }) => seconds >= start && seconds < end
     )
     const message = scene
-      ? [
-          scene.headline,
-          scene.support,
-          scene.ai ? "ChatGPT, Claude, or Gemini." : "",
-        ]
+      ? [scene.headline, scene.support, scene.ai ? AI_DESCRIPTION : ""]
           .filter(Boolean)
           .join(" ")
       : seconds < PAGE_START
@@ -361,7 +358,7 @@ function ReadingView() {
           {support && (
             <p>
               {support}
-              {ai && " ChatGPT, Claude, or Gemini."}
+              {ai && ` ${AI_DESCRIPTION}`}
             </p>
           )}
         </section>

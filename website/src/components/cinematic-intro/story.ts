@@ -1,8 +1,10 @@
 export const AI_NAMES = [
+  { name: "AI", colour: "#71717A" },
   { name: "ChatGPT", colour: "#10B981" },
   { name: "Claude", colour: "#D97706" },
   { name: "Gemini", colour: "#4285F4" },
 ] as const
+export const AI_DESCRIPTION = "AI, such as ChatGPT, Claude, or Gemini."
 
 const story = [
   {
@@ -53,7 +55,7 @@ export const SCENES = story.map((scene) => {
 export const FADE = 0.9
 export const SUPPORT_DELAY = 0.55
 export const AI_FLIP = 0.65
-export const AI_FLIP_STARTS = [2.7, 5.2]
+export const AI_FLIP_STARTS = [2.55, 4.35, 6.15]
 export const TAGLINE = "Your curiosity. Your transcripts. Your device."
 
 export const BRAND_START = nextStart
