@@ -1,8 +1,8 @@
 export const AI_NAMES = [
-  { name: "AI", colour: "#71717A" },
   { name: "ChatGPT", colour: "#10B981" },
   { name: "Claude", colour: "#D97706" },
   { name: "Gemini", colour: "#4285F4" },
+  { name: "AI", colour: "#71717A" },
 ] as const
 export const AI_DESCRIPTION = "AI, such as ChatGPT, Claude, or Gemini."
 
