@@ -17,6 +17,8 @@ export type Recording = {
   id: SourceId
   /** Label on the picker. */
   pick: string
+  /** A small tag beside the label, if any. */
+  tag?: string
   /** What was typed to start it. */
   command: string
   cast: string
@@ -37,11 +39,13 @@ function recording(
   id: SourceId,
   pick: string,
   cast: string,
-  meta: Meta
+  meta: Meta,
+  tag?: string
 ): Recording {
   return {
     id,
     pick,
+    tag,
     cast,
     command: meta.command,
     title: meta.title ?? "",
@@ -56,8 +60,10 @@ function recording(
 
 export const RECORDINGS: Recording[] = [
   recording("captions", "Captions", captionsCast, captionsMeta),
-  recording("auto", "Only an auto transcript", autoCast, autoMeta),
-  recording("mac", "Listening on the Mac", macCast, macMeta),
+  recording("auto", "YouTube auto transcript", autoCast, autoMeta),
+  // Compared only with YouTube's automatic transcript: captions a person
+  // wrote carefully are usually better than any speech model.
+  recording("mac", "NVIDIA on your Mac", macCast, macMeta, "Beats auto"),
 ]
 
 /** The first few words a recording's transcript really starts with. */

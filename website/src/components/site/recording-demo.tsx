@@ -27,6 +27,29 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
     )
   )
   const rec = RECORDINGS[picked]
+  // Plays the recordings in order once, until someone picks one by hand.
+  const [touring, setTouring] = useState(true)
+  const next = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => window.clearTimeout(next.current), [])
+
+  const pick = (index: number) => {
+    window.clearTimeout(next.current)
+    setTouring(false)
+    setPicked(index)
+  }
+
+  // Playing again (Play or From the start) cancels a move that was waiting.
+  const playing = () => window.clearTimeout(next.current)
+
+  const ended = () => {
+    if (!touring || still || picked >= RECORDINGS.length - 1) return
+    window.clearTimeout(next.current)
+    next.current = window.setTimeout(
+      () => setPicked((index) => Math.min(index + 1, RECORDINGS.length - 1)),
+      DEMO_PACING.nextAfter
+    )
+  }
 
   return (
     <div className="mx-auto w-full max-w-5xl">
@@ -44,7 +67,7 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
               key={r.id}
               type="button"
               aria-pressed={i === picked}
-              onClick={() => setPicked(i)}
+              onClick={() => pick(i)}
               className={cn(
                 "relative rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors max-sm:min-h-11",
                 i === picked ? "text-paper" : "text-ink-soft hover:text-ink"
@@ -58,6 +81,19 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
                 />
               )}
               <span className="relative">{r.pick}</span>
+              {r.tag && (
+                <span
+                  className={cn(
+                    "relative ml-1.5 rounded-full px-1.5 py-px text-xs font-semibold whitespace-nowrap",
+                    i === picked
+                      ? "bg-paper/15 text-paper"
+                      : "bg-sage text-sage-deep"
+                  )}
+                >
+                  <span className="sr-only">, </span>
+                  {r.tag}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -68,6 +104,8 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
         rec={rec}
         still={still}
         enabled={enabled}
+        onEnded={ended}
+        onPlaying={playing}
       />
     </div>
   )
@@ -79,10 +117,14 @@ function Stage({
   rec,
   still,
   enabled,
+  onEnded,
+  onPlaying,
 }: {
   rec: Recording
   still: boolean
   enabled: boolean
+  onEnded: () => void
+  onPlaying: () => void
 }) {
   const stage = useRef<HTMLDivElement>(null)
   const screen = useRef<HTMLDivElement>(null)
@@ -94,6 +136,12 @@ function Stage({
   // transcript has just been copied, so the card starts filled in.
   const [copied, setCopied] = useState(still)
   const [copies, setCopies] = useState(0)
+  // The player's listeners are set up once, so they read the latest
+  // callbacks from here rather than the ones from the first render.
+  const tell = useRef({ onEnded, onPlaying })
+  useEffect(() => {
+    tell.current = { onEnded, onPlaying }
+  })
 
   useEffect(() => {
     const el = screen.current
@@ -121,9 +169,15 @@ function Stage({
       el.querySelectorAll("[tabindex]").forEach((n) =>
         n.setAttribute("tabindex", "-1")
       )
-      p.addEventListener("playing", () => setStatus("playing"))
+      p.addEventListener("playing", () => {
+        setStatus("playing")
+        tell.current.onPlaying()
+      })
       p.addEventListener("pause", () => setStatus("paused"))
-      p.addEventListener("ended", () => setStatus("ended"))
+      p.addEventListener("ended", () => {
+        setStatus("ended")
+        tell.current.onEnded()
+      })
       p.addEventListener("marker", (event) => {
         if (event.label === "copied") setCopied(true)
         if (event.label === "copied-again") setCopies((n) => n + 1)
