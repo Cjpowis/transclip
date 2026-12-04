@@ -39,6 +39,9 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
     setPicked(index)
   }
 
+  // Playing again (Play or From the start) cancels a move that was waiting.
+  const playing = () => window.clearTimeout(next.current)
+
   const ended = () => {
     if (!touring || still || picked >= RECORDINGS.length - 1) return
     window.clearTimeout(next.current)
@@ -102,6 +105,7 @@ export function RecordingDemo({ enabled }: { enabled: boolean }) {
         still={still}
         enabled={enabled}
         onEnded={ended}
+        onPlaying={playing}
       />
     </div>
   )
@@ -114,11 +118,13 @@ function Stage({
   still,
   enabled,
   onEnded,
+  onPlaying,
 }: {
   rec: Recording
   still: boolean
   enabled: boolean
   onEnded: () => void
+  onPlaying: () => void
 }) {
   const stage = useRef<HTMLDivElement>(null)
   const screen = useRef<HTMLDivElement>(null)
@@ -131,10 +137,10 @@ function Stage({
   const [copied, setCopied] = useState(still)
   const [copies, setCopies] = useState(0)
   // The player's listeners are set up once, so they read the latest
-  // callback from here rather than the one from the first render.
-  const onEndedNow = useRef(onEnded)
+  // callbacks from here rather than the ones from the first render.
+  const tell = useRef({ onEnded, onPlaying })
   useEffect(() => {
-    onEndedNow.current = onEnded
+    tell.current = { onEnded, onPlaying }
   })
 
   useEffect(() => {
@@ -163,11 +169,14 @@ function Stage({
       el.querySelectorAll("[tabindex]").forEach((n) =>
         n.setAttribute("tabindex", "-1")
       )
-      p.addEventListener("playing", () => setStatus("playing"))
+      p.addEventListener("playing", () => {
+        setStatus("playing")
+        tell.current.onPlaying()
+      })
       p.addEventListener("pause", () => setStatus("paused"))
       p.addEventListener("ended", () => {
         setStatus("ended")
-        onEndedNow.current()
+        tell.current.onEnded()
       })
       p.addEventListener("marker", (event) => {
         if (event.label === "copied") setCopied(true)
