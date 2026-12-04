@@ -310,8 +310,14 @@ html:has(.cinematic-intro[open]) body {
   color: var(--paper);
 }
 
+/* Longhands, not the animation shorthand: the shorthand would reset the
+   play state, and this selector would outrank the paused rule above. */
 .is-print:not(.is-printed) .mi-slot {
-  animation: mi-hum 0.45s ease-in-out infinite alternate;
+  animation-name: mi-hum;
+  animation-duration: 0.45s;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-direction: alternate;
 }
 
 @keyframes mi-hum {
