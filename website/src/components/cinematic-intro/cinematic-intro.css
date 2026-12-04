@@ -6,10 +6,15 @@ html:has(.cinematic-intro[open]) body {
   padding-inline-end: var(--cinematic-scrollbar-width, 0px);
 }
 
+/* The opening uses the site's own colours and faces, so it hands over to
+   the page underneath without a change of look. */
 .cinematic-intro {
-  --cinematic-paper: #fbfbfd;
-  --cinematic-ink: #1d1d1f;
-  --cinematic-muted: #606065;
+  --cinematic-paper: var(--paper);
+  --cinematic-ink: var(--ink);
+  --cinematic-muted: var(--ink-soft);
+  --mi-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --mi-pop: cubic-bezier(0.2, 1.4, 0.4, 1);
+  --mi-rule: color-mix(in srgb, var(--ink) 22%, transparent);
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -44,76 +49,657 @@ html:has(.cinematic-intro[open]) body {
   pointer-events: none;
 }
 
-.cinematic-scene {
+/* ---------- The machine: one sentence, one picture ---------- */
+
+.mi-layout {
+  display: grid;
+  align-content: center;
+  gap: clamp(0.9rem, 2.5vh, 1.5rem);
+  width: min(100%, 62rem);
+  height: 100%;
+}
+
+.mi-captions {
+  display: grid;
+}
+
+.mi-caption {
   grid-area: 1 / 1;
-  width: min(100%, 66rem);
-  text-align: center;
+  display: grid;
+  align-content: start;
+  gap: 0.4rem;
+  opacity: 0;
+  transform: translateY(12px);
+  transition:
+    opacity 0.5s,
+    transform 0.7s var(--mi-ease);
 }
 
-.cinematic-scene h2 {
-  font-size: clamp(2.1rem, 6vw, 5.25rem);
-  font-weight: 600;
-  line-height: 1.05;
-  letter-spacing: -0.058em;
+.mi-caption.is-on {
+  opacity: 1;
+  transform: none;
+}
+
+.mi-caption.is-out {
+  transform: translateY(-12px);
+}
+
+.mi-caption b {
+  font-family: var(--font-display);
+  font-variation-settings:
+    "SOFT" 100,
+    "WONK" 0;
+  font-size: clamp(1.75rem, min(7.8vw, 5.6svh), 3rem);
+  font-weight: 500;
+  line-height: 1.04;
+  letter-spacing: -0.025em;
   text-wrap: balance;
 }
 
-.cinematic-scene h2 span {
-  display: inline-block;
-  max-width: 100%;
-}
-
-.cinematic-support {
-  max-width: 37ch;
-  margin: clamp(1rem, 2.5vw, 1.65rem) auto 0;
+.mi-caption span {
   color: var(--cinematic-muted);
-  font-size: clamp(1.0625rem, 2.5vw, 1.55rem);
-  line-height: 1.45;
-  letter-spacing: -0.02em;
-  text-wrap: balance;
+  font-size: clamp(1rem, 2vw, 1.25rem);
+  line-height: 1.35;
 }
 
-.cinematic-ai-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  column-gap: 0.65rem;
-  row-gap: 0.45rem;
+.mi-closing {
+  gap: 0;
 }
 
-.cinematic-ai-box {
+.mi-closing b + b {
+  color: var(--coral-deep);
+}
+
+/* Everything in the picture is sized in cqw (1cqw is 1% of the picture's
+   width), so it scales as one piece. */
+.mi-picture {
   position: relative;
-  flex: none;
-  width: 7.4rem;
-  height: 2.55rem;
+  justify-self: center;
+  width: min(100%, 32.5rem, calc((100svh - 16.5rem) * 0.8));
+  aspect-ratio: 4 / 5;
   overflow: hidden;
-  perspective: 220px;
-  border: 1px solid #dedee2;
-  border-radius: 0.65rem;
-  background: #fff;
-  box-shadow: 0 1px 3px rgb(29 29 31 / 6%);
-  color: var(--cinematic-ink);
+  container-type: inline-size;
+  border-radius: clamp(1.4rem, 7cqw, 2.25rem);
+  background: var(--apricot);
 }
 
-.cinematic-ai-name {
-  position: absolute;
-  inset: 0;
-  display: flex;
+@media (min-width: 760px) and (min-aspect-ratio: 1/1) {
+  .mi-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    column-gap: 6vw;
+  }
+
+  .mi-caption b {
+    font-size: clamp(2.4rem, 4.6vw, 4.25rem);
+  }
+
+  .mi-picture {
+    width: min(100%, 30rem, calc((100svh - 8.5rem) * 0.8));
+  }
+}
+
+.mi-picture svg {
+  flex: none;
+}
+
+.mi-chip {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 0.42rem;
-  backface-visibility: hidden;
-  font-size: 1rem;
-  font-weight: 700;
+  gap: 1.6cqw;
+  padding: 1.4cqw 2.8cqw;
+  border-radius: 99px;
+  background: var(--coral-deep);
+  color: #fff;
+  font-size: max(12px, 3.6cqw);
+  font-weight: 600;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
-.cinematic-ai-dot {
-  width: 0.45rem;
-  height: 0.45rem;
-  border-radius: 50%;
+.mi-chip svg {
+  width: 1.1em;
+  height: 1.1em;
 }
+
+@keyframes mi-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+}
+
+@keyframes mi-rise {
+  from {
+    opacity: 0;
+    transform: translateY(3cqw);
+  }
+}
+
+/* Transclip: the film strip and the slot */
+
+.mi-machine {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  transition: transform 0.9s var(--mi-ease);
+}
+
+.is-hand .mi-machine {
+  transform: translateY(-33cqw);
+}
+
+.mi-feed {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 41cqw;
+  overflow: hidden;
+  transition: opacity 0.6s;
+}
+
+.is-printed .mi-feed {
+  opacity: 0.45;
+}
+
+.is-hand .mi-feed,
+.is-hand .mi-length {
+  opacity: 0;
+}
+
+.mi-strip {
+  position: absolute;
+  bottom: 0;
+  left: 28cqw;
+  display: grid;
+  gap: 5cqw;
+  width: 44cqw;
+  padding: 2.5cqw 6.4cqw;
+  background: var(--term);
+  animation: mi-feed 1.3s linear infinite;
+}
+
+/* One frame and its gap are 26cqw, so the strip loops without a jump. */
+@keyframes mi-feed {
+  from {
+    transform: translateY(-26cqw);
+  }
+}
+
+.is-printed .mi-strip,
+.is-paused .mi-strip,
+.is-paused .mi-slot,
+.is-paused .mi-thinking i {
+  animation-play-state: paused;
+}
+
+.mi-strip::before,
+.mi-strip::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2.4cqw;
+  background: repeating-linear-gradient(
+    var(--paper) 0 2.4cqw,
+    transparent 2.4cqw 5.2cqw
+  );
+  opacity: 0.85;
+}
+
+.mi-strip::before {
+  left: 2cqw;
+}
+
+.mi-strip::after {
+  right: 2cqw;
+}
+
+.mi-frame {
+  display: grid;
+  place-items: center;
+  height: 21cqw;
+  border-radius: 1.2cqw;
+  background: var(--coral);
+}
+
+.mi-frame::after {
+  content: "";
+  width: 9cqw;
+  height: 9cqw;
+  border-radius: 50%;
+  background: var(--paper)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 6v12l10-6z' fill='%232a1c15'/%3E%3C/svg%3E")
+    center / 70% no-repeat;
+}
+
+.mi-length {
+  position: absolute;
+  top: 19cqw;
+  left: 5cqw;
+  width: 21cqw;
+  color: var(--cinematic-muted);
+  font-size: max(12px, 3.6cqw);
+  font-weight: 500;
+  line-height: 1.2;
+  transition: opacity 0.4s;
+}
+
+.mi-length b {
+  display: block;
+  color: var(--cinematic-ink);
+  font-size: 5.4cqw;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.mi-slot {
+  position: absolute;
+  top: 37cqw;
+  right: 8cqw;
+  left: 8cqw;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3.4cqw;
+  height: 11.5cqw;
+  border-radius: 99px;
+  background: var(--ink);
+  box-shadow:
+    0 1px 0 rgb(42 28 21 / 0.06),
+    0 4.5cqw 8cqw -5cqw rgb(42 28 21 / 0.7);
+  color: var(--paper);
+}
+
+.is-print:not(.is-printed) .mi-slot {
+  animation: mi-hum 0.45s ease-in-out infinite alternate;
+}
+
+@keyframes mi-hum {
+  to {
+    transform: translateY(0.6cqw);
+  }
+}
+
+/* The site's own mark and wordmark, scaled to the picture. */
+.mi-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.2cqw;
+}
+
+.mi-brand > :first-child {
+  width: 6.6cqw;
+  height: 6.6cqw;
+  border-radius: 1.5cqw;
+}
+
+.mi-brand svg {
+  width: 55%;
+  height: 55%;
+}
+
+.mi-brand > :last-child {
+  font-size: 5.8cqw;
+}
+
+.mi-copied {
+  display: none;
+  background: var(--sage);
+  color: var(--sage-deep);
+}
+
+.is-printed .mi-copied {
+  display: inline-flex;
+  animation: mi-pop-in 0.45s var(--mi-pop);
+}
+
+/* The transcript page */
+
+.mi-out {
+  position: absolute;
+  top: 43cqw;
+  right: 14cqw;
+  left: 14cqw;
+  z-index: 5;
+  height: 48cqw;
+  overflow: hidden;
+}
+
+.is-printed .mi-out {
+  overflow: visible;
+}
+
+.mi-sheet {
+  transform-origin: 50% 0;
+}
+
+.is-hand .mi-sheet {
+  transform: translateY(-33cqw) scale(0.48);
+  transition: transform 0.9s var(--mi-ease);
+}
+
+.is-pasted .mi-sheet {
+  opacity: 0;
+  transform: translate(-30cqw, 70cqw) scale(0.06);
+  transition:
+    transform 0.55s cubic-bezier(0.5, 0, 0.8, 0.3),
+    opacity 0.2s 0.38s;
+}
+
+.mi-paper {
+  padding: 8cqw 5cqw 4.5cqw;
+  border-radius: 0 0 3cqw 3cqw;
+  background: var(--card);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 3cqw 6cqw -3cqw rgb(42 28 21 / 0.4);
+  color: var(--cinematic-muted);
+  font-size: max(12px, 3.7cqw);
+  line-height: 1.4;
+}
+
+/* The visitor's chatbot: a separate window, in its own colours */
+
+.mi-window {
+  position: absolute;
+  inset: 30cqw 3cqw 2.4cqw;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 5cqw;
+  background: #fff;
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 5cqw 10cqw -5cqw rgb(42 28 21 / 0.45);
+  opacity: 0;
+  transform: translateY(40cqw);
+  transition:
+    opacity 0.5s,
+    transform 0.9s var(--mi-ease);
+}
+
+.is-hand .mi-window {
+  opacity: 1;
+  transform: none;
+}
+
+.mi-window-head {
+  display: flex;
+  align-items: center;
+  gap: 2.6cqw;
+  padding: 2.6cqw 4cqw;
+  border-bottom: 1px solid var(--line);
+}
+
+.mi-avatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 8cqw;
+  height: 8cqw;
+  border-radius: 50%;
+  background: var(--sky-deep);
+}
+
+.mi-avatar svg {
+  width: 56%;
+  fill: #fff;
+}
+
+.mi-window-head b {
+  display: block;
+  font-size: max(14px, 4.4cqw);
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.mi-window-head span {
+  display: block;
+  color: var(--cinematic-muted);
+  font-size: max(12px, 3.3cqw);
+  line-height: 1.2;
+}
+
+.mi-window-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2.6cqw;
+  overflow: hidden;
+  padding: 3.4cqw 4cqw;
+}
+
+.mi-bubble {
+  display: none;
+}
+
+.mi-asked {
+  align-self: flex-end;
+  justify-items: start;
+  gap: 1.6cqw;
+  max-width: 88%;
+  padding: 2.8cqw 3.4cqw;
+  border-radius: 4.5cqw 4.5cqw 1.2cqw;
+  background: var(--sky-deep);
+  color: #fff;
+  font-size: max(13px, 4.2cqw);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.is-sent .mi-asked {
+  display: grid;
+  animation: mi-rise 0.45s var(--mi-ease);
+}
+
+.mi-reply {
+  align-self: flex-start;
+  max-width: 92%;
+  padding: 3cqw 3.6cqw;
+  border-radius: 1.2cqw 4.5cqw 4.5cqw;
+  background: var(--sky);
+}
+
+.mi-thinking {
+  gap: 1.6cqw;
+}
+
+.is-sent:not(.is-answered) .mi-thinking {
+  display: flex;
+}
+
+.mi-thinking i {
+  width: 2.2cqw;
+  height: 2.2cqw;
+  border-radius: 50%;
+  background: var(--sky-deep);
+  animation: mi-bob 1s ease-in-out infinite;
+}
+
+.mi-thinking i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.mi-thinking i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes mi-bob {
+  30% {
+    transform: translateY(-1.4cqw);
+  }
+}
+
+.mi-answer {
+  font-size: max(14px, 4.6cqw);
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.is-answered .mi-answer {
+  display: block;
+  animation: mi-rise 0.5s var(--mi-ease);
+}
+
+.mi-follow-ups {
+  display: none;
+  gap: 2cqw;
+}
+
+.is-more .mi-follow-ups {
+  display: flex;
+  animation: mi-rise 0.5s var(--mi-ease);
+}
+
+.mi-follow-ups span {
+  padding: 1.3cqw 3cqw;
+  border: 1px solid var(--mi-rule);
+  border-radius: 99px;
+  color: var(--cinematic-muted);
+  font-size: max(12px, 3.6cqw);
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.mi-input {
+  display: flex;
+  align-items: center;
+  gap: 2cqw;
+  min-height: 12.4cqw;
+  margin: 0 3cqw 3cqw;
+  padding: 1.8cqw 1.8cqw 1.8cqw 3cqw;
+  border: 1px solid var(--mi-rule);
+  border-radius: 4.4cqw;
+}
+
+.mi-input .mi-chip {
+  display: none;
+}
+
+.is-pasted:not(.is-sent) .mi-input .mi-chip {
+  display: inline-flex;
+  animation: mi-pop-in 0.45s var(--mi-pop) 0.35s both;
+}
+
+.mi-typing {
+  flex: 1;
+  font-size: max(13px, 4.1cqw);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.mi-typing:empty::before {
+  content: "Message your chatbot";
+  color: var(--cinematic-muted);
+  font-weight: 400;
+}
+
+.is-pasted:not(.is-sent) .mi-typing:empty::before {
+  content: none;
+}
+
+.mi-send {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 8.6cqw;
+  height: 8.6cqw;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  color: #fff;
+  transition:
+    background 0.3s,
+    transform 0.3s var(--mi-pop);
+}
+
+.mi-send svg {
+  width: 50%;
+}
+
+.is-typed:not(.is-sent) .mi-send {
+  background: var(--sky-deep);
+  transform: scale(1.1);
+}
+
+/* The visitor: the Paste menu and their cursor */
+
+.mi-paste {
+  position: absolute;
+  bottom: 18cqw;
+  left: 7cqw;
+  z-index: 8;
+  padding: 1.6cqw 3.8cqw;
+  border-radius: 2.6cqw;
+  background: var(--ink);
+  box-shadow: 0 2cqw 4cqw -1.5cqw rgb(42 28 21 / 0.6);
+  color: var(--paper);
+  font-size: max(13px, 4.1cqw);
+  font-weight: 600;
+  line-height: 1.3;
+  opacity: 0;
+  transform: translateY(2cqw) scale(0.8);
+  transform-origin: 30% 100%;
+  transition:
+    opacity 0.25s,
+    transform 0.4s var(--mi-pop);
+}
+
+.mi-paste::after {
+  content: "";
+  position: absolute;
+  bottom: -1.2cqw;
+  left: 5cqw;
+  width: 2.6cqw;
+  height: 2.6cqw;
+  background: var(--ink);
+  transform: rotate(45deg);
+}
+
+.is-menu:not(.is-pasted) .mi-paste {
+  opacity: 1;
+  transform: none;
+}
+
+.mi-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 9;
+  width: 7cqw;
+  fill: var(--ink);
+  stroke: #fff;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  opacity: 0;
+  transform: translate(82cqw, 74cqw);
+  transition:
+    transform 0.8s var(--mi-ease),
+    opacity 0.3s;
+}
+
+.is-hand .mi-cursor {
+  opacity: 1;
+  transform: translate(30cqw, 113cqw);
+  transition-delay: 0.8s;
+}
+
+.is-menu .mi-cursor {
+  transform: translate(23cqw, 103.5cqw);
+  transition-duration: 0.5s, 0.3s;
+  transition-delay: 0s;
+}
+
+.is-typed .mi-cursor {
+  transform: translate(86.5cqw, 113cqw);
+}
+
+.is-sent .mi-cursor {
+  opacity: 0;
+}
+
+/* ---------- Controls, and the version for reading ---------- */
 
 .cinematic-brand {
   display: inline-flex;
@@ -135,10 +721,6 @@ html:has(.cinematic-intro[open]) body {
 
 .cinematic-brand > :last-child {
   font-size: clamp(2.45rem, 7vw, 5rem);
-}
-
-.cinematic-finale .cinematic-support {
-  margin-top: clamp(0.85rem, 2.15vw, 1.4rem);
 }
 
 .cinematic-controls {
@@ -174,12 +756,12 @@ html:has(.cinematic-intro[open]) body {
 }
 
 .cinematic-controls button:hover {
-  background: #eeeef2;
+  background: var(--paper-deep);
   color: var(--cinematic-ink);
 }
 
 .cinematic-intro :focus-visible {
-  outline: 2px solid #727278;
+  outline: 2px solid var(--coral-deep);
   outline-offset: 2px;
 }
 
@@ -208,10 +790,11 @@ html:has(.cinematic-intro[open]) body {
 }
 
 .cinematic-reading h2 {
+  font-family: var(--font-display);
   font-size: clamp(1.375rem, 4vw, 1.75rem);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.15;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.025em;
 }
 
 .cinematic-reading p {
@@ -220,15 +803,8 @@ html:has(.cinematic-intro[open]) body {
   line-height: 1.55;
 }
 
-@media (max-height: 500px) {
-  .cinematic-scene h2 {
-    font-size: clamp(1.8rem, 6vw, 3.5rem);
-  }
-
-  .cinematic-support {
-    margin-top: 0.75rem;
-    font-size: clamp(1rem, 2.5vw, 1.25rem);
-  }
+.cinematic-finale p {
+  margin-top: 0.85rem;
 }
 
 /* Closing the dialog must reveal the site even if Motion's frame loop stalled. */

@@ -1,39 +1,33 @@
 import { Pause, Play, RotateCcw } from "lucide-react"
 import {
   animate,
-  cubicBezier,
   easeInOut,
   motion,
   useMotionValueEvent,
   useTransform,
   type MotionValue,
 } from "motion/react"
-import { useLayoutEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
 import { BrandLockup } from "@/components/site/brand-lockup"
 
 import { rememberIntro } from "./intro-session"
 import {
-  AI_DESCRIPTION,
-  AI_FLIP,
-  AI_FLIP_STARTS,
-  AI_NAMES,
-  BRAND_IN,
-  BRAND_OUT,
-  BRAND_START,
+  CLOSING,
+  EXAMPLE,
   FADE,
   INTRO_END,
+  MOMENTS,
   PAGE_START,
   PAGE_VISIBLE,
-  QUIET_EASE,
-  SCENES,
-  SUPPORT_DELAY,
-  TAGLINE,
-  type StoryScene,
+  STATES,
+  STEPS,
+  STORY_END,
+  captionAt,
+  lettersTyped,
+  statesReached,
 } from "./story"
 import "./cinematic-intro.css"
-
-const flipEase = cubicBezier(0.16, 1, 0.3, 1)
 
 type Playback = ReturnType<typeof animate>
 
@@ -65,16 +59,15 @@ export function CinematicIntro({ time, still, onClose }: Props) {
   })
 
   useMotionValueEvent(time, "change", (seconds) => {
-    const scene = SCENES.find(
-      ({ start, end }) => seconds >= start && seconds < end
-    )
-    const message = scene
-      ? [scene.headline, scene.support, scene.ai ? AI_DESCRIPTION : ""]
-          .filter(Boolean)
-          .join(" ")
-      : seconds < PAGE_START
-        ? `Transclip. ${TAGLINE}`
-        : ""
+    const step = STEPS[captionAt(seconds)]
+    const message =
+      seconds >= STORY_END
+        ? ""
+        : step
+          ? `${step.headline} ${step.support}`
+          : seconds >= MOMENTS.closing
+            ? CLOSING.join(" ")
+            : ""
     if (message !== lastAnnouncement.current) {
       lastAnnouncement.current = message
       setAnnouncement(message)
@@ -165,6 +158,8 @@ export function CinematicIntro({ time, still, onClose }: Props) {
   }
 
   const replay = () => {
+    // Rewind first, so the picture starts again from its opening state.
+    time.jump(0)
     setPaused(false)
     setRun((run) => run + 1)
   }
@@ -188,10 +183,7 @@ export function CinematicIntro({ time, still, onClose }: Props) {
       ) : (
         <>
           <div className="cinematic-stage" aria-hidden="true">
-            {SCENES.map((scene) => (
-              <Scene key={scene.headline} scene={scene} time={time} />
-            ))}
-            <Finale time={time} />
+            <Machine key={run} time={time} paused={paused} />
           </div>
           <p className="sr-only" aria-live="polite" aria-atomic="true">
             {announcement}
@@ -219,129 +211,188 @@ export function CinematicIntro({ time, still, onClose }: Props) {
   )
 }
 
-function Scene({
-  scene,
-  time,
-}: {
-  scene: StoryScene
-  time: MotionValue<number>
-}) {
-  const { start, end, headline, support, ai } = scene
-  const sentenceBreak = ai ? headline.indexOf(". ") + 1 : 0
-  const headlineOpacity = useTransform(
-    time,
-    [start, start + FADE, end - FADE, end],
-    [0, 1, 1, 0],
-    {
-      ease: easeInOut,
-    }
-  )
-  const supportOpacity = useTransform(
-    time,
-    [start + SUPPORT_DELAY, start + SUPPORT_DELAY + FADE, end - FADE, end],
-    [0, 1, 1, 0],
-    {
-      ease: easeInOut,
-    }
-  )
+const icon = {
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+} as const
+
+function Tick() {
   return (
-    <section className="cinematic-scene">
-      <motion.h2 style={{ opacity: headlineOpacity }}>
-        {sentenceBreak ? (
-          <>
-            <span>{headline.slice(0, sentenceBreak)}</span>{" "}
-            <span>{headline.slice(sentenceBreak + 1)}</span>
-          </>
-        ) : (
-          headline
-        )}
-      </motion.h2>
-      {support &&
-        (ai ? (
-          <motion.div
-            className="cinematic-support cinematic-ai-line"
-            style={{ opacity: supportOpacity }}
-          >
+    <svg {...icon} strokeWidth={2.8}>
+      <path d="M5 12.5l4.5 4.5L19 7" />
+    </svg>
+  )
+}
+
+function Lines() {
+  return (
+    <svg {...icon} strokeWidth={2.8}>
+      <path d="M6 6h12M6 10h12M6 14h12M6 18h7" />
+    </svg>
+  )
+}
+
+function TranscriptChip({ className = "" }: { className?: string }) {
+  return (
+    <span className={`mi-chip ${className}`}>
+      <Lines />
+      Transcript
+    </span>
+  )
+}
+
+function caption(index: number, current: number) {
+  return `mi-caption${index === current ? " is-on" : ""}${index < current ? " is-out" : ""}`
+}
+
+/**
+ * The picture is drawn once and moves between states with CSS. Which states
+ * are on comes from the shared clock, so Pause, Replay and the handover to
+ * the site all stay in step with it.
+ */
+function Machine({
+  time,
+  paused,
+}: {
+  time: MotionValue<number>
+  paused: boolean
+}) {
+  const [reached, setReached] = useState(() => statesReached(time.get()))
+  const [current, setCurrent] = useState(() => captionAt(time.get()))
+  const [letters, setLetters] = useState(() => lettersTyped(time.get()))
+
+  useMotionValueEvent(time, "change", (seconds) => {
+    setReached(statesReached(seconds))
+    setCurrent(captionAt(seconds))
+    setLetters(lettersTyped(seconds))
+  })
+
+  const opacity = useTransform(time, [STORY_END - FADE, STORY_END], [1, 0], {
+    ease: easeInOut,
+  })
+  // Printing follows the clock itself, so it stops dead on Pause.
+  const printed = useTransform(
+    time,
+    [MOMENTS.print, MOMENTS.printed - 0.1],
+    ["-102%", "0%"]
+  )
+
+  const states = STATES.slice(0, reached)
+  const sent = reached >= STATES.indexOf("sent") + 1
+  const picture = ["mi-picture", ...states.map((state) => `is-${state}`)]
+  if (paused) picture.push("is-paused")
+
+  return (
+    <motion.div className="mi-layout" style={{ opacity }}>
+      <div className="mi-captions">
+        {STEPS.map(({ headline, support }, index) => (
+          <p key={headline} className={caption(index, current)}>
+            <b>{headline}</b>
             <span>{support}</span>
-            <div className="cinematic-ai-box">
-              {AI_NAMES.map(({ name, colour }, index) => (
-                <AIName
-                  key={name}
-                  {...{
-                    name,
-                    colour,
-                    index,
-                    start,
-                    duration: scene.duration,
-                    time,
-                  }}
-                />
+          </p>
+        ))}
+        <p className={`${caption(STEPS.length, current)} mi-closing`}>
+          <b>{CLOSING[0]}</b>
+          <b>{CLOSING[1]}</b>
+        </p>
+      </div>
+
+      <div className={picture.join(" ")}>
+        {/* Transclip: video in, transcript out. */}
+        <div className="mi-machine">
+          <div className="mi-feed">
+            <div className="mi-strip">
+              {[0, 1, 2, 3, 4].map((frame) => (
+                <div key={frame} className="mi-frame" />
               ))}
             </div>
-          </motion.div>
-        ) : (
-          <motion.p
-            className="cinematic-support"
-            style={{ opacity: supportOpacity }}
-          >
-            {support}
-          </motion.p>
-        ))}
-    </section>
-  )
-}
+          </div>
+          <span className="mi-length">
+            <b>{EXAMPLE.length}</b>
+            of video
+          </span>
+          <div className="mi-slot">
+            <span className="mi-brand">
+              <BrandLockup />
+            </span>
+            <span className="mi-chip mi-copied">
+              <Tick />
+              Transcript copied
+            </span>
+          </div>
+        </div>
+        <div className="mi-out">
+          <div className="mi-sheet">
+            <motion.p className="mi-paper" style={{ y: printed }}>
+              {EXAMPLE.transcript}
+            </motion.p>
+          </div>
+        </div>
 
-function AIName({
-  name,
-  colour,
-  index,
-  start,
-  duration,
-  time,
-}: {
-  name: string
-  colour: string
-  index: number
-  start: number
-  duration: number
-  time: MotionValue<number>
-}) {
-  const enter = start + (AI_FLIP_STARTS[index - 1] ?? -AI_FLIP)
-  const exit = start + (AI_FLIP_STARTS[index] ?? duration)
-  const stops = [enter, enter + AI_FLIP, exit, exit + AI_FLIP]
-  const opacity = useTransform(time, stops, [0, 1, 1, 0], { ease: flipEase })
-  const y = useTransform(time, stops, ["85%", "0%", "0%", "-85%"], {
-    ease: flipEase,
-  })
-  const rotateX = useTransform(time, stops, [-45, 0, 0, 45], {
-    ease: flipEase,
-  })
+        {/* The visitor's own chatbot: a separate window. */}
+        <div className="mi-window">
+          <div className="mi-window-head">
+            <span className="mi-avatar">
+              <svg viewBox="0 0 24 24">
+                <path d="M12 2c0 6 4 10 10 10-6 0-10 4-10 10 0-6-4-10-10-10 6 0 10-4 10-10z" />
+              </svg>
+            </span>
+            <div>
+              <b>Your chatbot</b>
+              <span>{EXAMPLE.chatbots}</span>
+            </div>
+          </div>
+          <div className="mi-window-body">
+            <Bubble className="mi-asked">
+              <TranscriptChip />
+              <span>{EXAMPLE.question}</span>
+            </Bubble>
+            <Bubble className="mi-reply mi-thinking">
+              <i />
+              <i />
+              <i />
+            </Bubble>
+            <Bubble className="mi-reply mi-answer">{EXAMPLE.answer}</Bubble>
+            <div className="mi-follow-ups">
+              {EXAMPLE.followUps.map((followUp) => (
+                <span key={followUp}>{followUp}</span>
+              ))}
+            </div>
+          </div>
+          <div className="mi-input">
+            <TranscriptChip />
+            <span className="mi-typing">
+              {sent ? "" : EXAMPLE.question.slice(0, letters)}
+            </span>
+            <span className="mi-send">
+              <svg {...icon} strokeWidth={3}>
+                <path d="M12 19V5M6 11l6-6 6 6" />
+              </svg>
+            </span>
+          </div>
+        </div>
 
-  return (
-    <motion.span className="cinematic-ai-name" style={{ opacity, y, rotateX }}>
-      <span className="cinematic-ai-dot" style={{ backgroundColor: colour }} />
-      {name}
-    </motion.span>
-  )
-}
-
-function Finale({ time }: { time: MotionValue<number> }) {
-  const stops = [BRAND_START, BRAND_IN, BRAND_OUT, PAGE_START + 0.65]
-  const opacity = useTransform(time, stops, [0, 1, 1, 0], { ease: easeInOut })
-  const scale = useTransform(time, stops, [0.94, 1, 1, 0.94], {
-    ease: [cubicBezier(...QUIET_EASE), (value) => value, easeInOut],
-  })
-  return (
-    <motion.div
-      className="cinematic-scene cinematic-finale"
-      style={{ opacity, scale }}
-    >
-      <div className="cinematic-brand">
-        <BrandLockup />
+        {/* The visitor: the Paste menu and their cursor. */}
+        <span className="mi-paste">Paste</span>
+        <svg className="mi-cursor" viewBox="0 0 24 24">
+          <path d="M4 2.5l15.5 9-7 1.6 4 7.4-3.2 1.7-4-7.5L4 19.5z" />
+        </svg>
       </div>
-      <p className="cinematic-support">{TAGLINE}</p>
     </motion.div>
   )
+}
+
+function Bubble({
+  className,
+  children,
+}: {
+  className: string
+  children: ReactNode
+}) {
+  return <div className={`mi-bubble ${className}`}>{children}</div>
 }
 
 function ReadingView() {
@@ -352,22 +403,17 @@ function ReadingView() {
       aria-label="Introduction story"
       tabIndex={0}
     >
-      {SCENES.map(({ headline, support, ai }) => (
+      {STEPS.map(({ headline, support }) => (
         <section key={headline}>
           <h2>{headline}</h2>
-          {support && (
-            <p>
-              {support}
-              {ai && ` ${AI_DESCRIPTION}`}
-            </p>
-          )}
+          <p>{support}</p>
         </section>
       ))}
       <div className="cinematic-finale">
         <div className="cinematic-brand">
           <BrandLockup />
         </div>
-        <p>{TAGLINE}</p>
+        <p>{CLOSING.join(" ")}</p>
       </div>
     </div>
   )
