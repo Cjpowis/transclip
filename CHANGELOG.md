@@ -25,7 +25,8 @@ videos, and the README will name only those that work.
   two sites' videos can't be taken for each other. Pasting one you already
   have asks what to do once it's been looked up; a YouTube link still asks
   straight away. Your History is kept as it is: nothing in it is changed,
-  and Transclip 0.3 can still open it.
+  and Transclip 0.3 can still open it. A video from another site that 0.3
+  kept (with `transclip <link>`) stays together with new copies of it.
 - **Plain answers from other sites**: a video that's private, removed,
   only for signed-in people (Transclip doesn't sign in, or use your
   browser's), not in your country, or needs a password, and a link with no

@@ -167,6 +167,13 @@ impl VideoKey {
         &self.0
     }
 
+    /// Whether it's yt-dlp's name for a video on another site.
+    fn is_extracted(&self) -> bool {
+        self.0
+            .split_once(' ')
+            .is_some_and(|(extractor, _)| !extractor.contains("://"))
+    }
+
     /// Where the video is from, given the link kept with it.
     pub fn site(&self, link: &str) -> Site {
         if links::bare_id(&self.0).is_some() {
@@ -401,6 +408,29 @@ impl History {
         made: Made,
     ) -> Result<()> {
         self.save_made(t, video, late, Some(made))
+    }
+
+    /// What a video's copies are kept under: `key`; or, for a video on
+    /// another site that 0.3 kept by its address `url` and that has none
+    /// under `key` yet, that address, so that its copies stay together.
+    pub fn key_for(&self, key: &VideoKey, url: &str) -> Result<VideoKey> {
+        if !key.is_extracted() {
+            return Ok(key.clone());
+        }
+        let open = self.lock();
+        let has = |video: &VideoKey| -> rusqlite::Result<bool> {
+            open.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM transcripts WHERE video_id = ?1)",
+                [video.as_str()],
+                |r| r.get(0),
+            )
+        };
+        let old = VideoKey::address(url);
+        Ok(if !has(key)? && has(&old)? {
+            old
+        } else {
+            key.clone()
+        })
     }
 
     /// Which copy of a video is chosen as the one to use, if one is.
@@ -1270,6 +1300,43 @@ mod tests {
         ] {
             assert_eq!(VideoKey::from_link(link), None, "{link}");
         }
+    }
+
+    /// The independent review: a video 0.3 kept by its address went under a
+    /// new key in 0.4, apart from its copies. It stays under the address.
+    #[test]
+    fn a_video_kept_by_its_address_stays_under_it() {
+        let (_dir, history) = new();
+        let t = transcript("Rockets", Source::Parakeet, vec![para(0.0, "words")]);
+        let url = "https://vimeo.com/76979871";
+        let vimeo = VideoKey::extracted("Vimeo", "76979871").unwrap();
+        // Nothing kept before: its new key.
+        assert_eq!(history.key_for(&vimeo, url).unwrap(), vimeo);
+        history
+            .save(&t, &elsewhere(VideoKey::address(url), url))
+            .unwrap();
+        assert_eq!(
+            history.key_for(&vimeo, url).unwrap(),
+            VideoKey::address(url)
+        );
+        // Another video, or one kept under its new key already, keeps its own.
+        let other = VideoKey::extracted("Vimeo", "1").unwrap();
+        assert_eq!(
+            history.key_for(&other, "https://vimeo.com/1").unwrap(),
+            other
+        );
+        let tiktok = VideoKey::extracted("TikTok", "2").unwrap();
+        let link = "https://www.tiktok.com/@a/video/2";
+        history
+            .save(&t, &elsewhere(VideoKey::address(link), link))
+            .unwrap();
+        history.save(&t, &elsewhere(tiktok.clone(), link)).unwrap();
+        assert_eq!(history.key_for(&tiktok, link).unwrap(), tiktok);
+        // YouTube's ids and addresses are what they are.
+        assert_eq!(
+            history.key_for(&yt("abc123XYZ_0"), url).unwrap(),
+            yt("abc123XYZ_0")
+        );
     }
 
     /// Kept apart in the history, and each grouped with its own copies.

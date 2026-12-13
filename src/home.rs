@@ -445,9 +445,9 @@ pub fn transcripts(rows: &[Listed], when: &[String], width: usize) -> Vec<(Strin
 }
 
 /// A transcript's title as a list shows it: with where the video is from,
-/// unless that's YouTube.
+/// unless that's YouTube, or isn't known.
 pub fn shown_title(r: &Listed) -> String {
-    if r.site.is_youtube() {
+    if r.site.is_youtube() || r.site.name().is_empty() {
         r.title.clone()
     } else {
         format!("{} · {}", r.title, r.site.name())

@@ -608,7 +608,7 @@ fn already_have(
         return Next::Work(None);
     }
     let key = match looked {
-        Some(looked) => Some(looked.key.clone()),
+        Some(looked) => Some(keep.key_for(&looked.key, &looked.url)),
         None => VideoKey::from_link(link),
     };
     let Some(key) = key else {

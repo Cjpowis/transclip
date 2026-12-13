@@ -175,7 +175,7 @@ And five messages on standard error changed:
 - A line warns, before listening, when YouTube doesn't say what language the
   video is in.
 
-Compared with 0.3, a YouTube video's transcript is the same, and three
+Compared with 0.3, a YouTube video's transcript is the same, and four
 messages on standard error changed:
 
 - Something that isn't a link, such as `ytsearch:…` or a file's path, gets
@@ -183,6 +183,8 @@ messages on standard error changed:
   own error.
 - yt-dlp's advice to give it your browser's cookies is left out of an error
   it reports.
+- A link yt-dlp can't read at all gets "Transclip can't find a video at that
+  link." instead of yt-dlp's "Unsupported URL" error.
 - When an error doesn't say which site it's from, the line about updating
   yt-dlp says sites change often, not YouTube.
 

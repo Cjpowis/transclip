@@ -14,9 +14,10 @@ pub const NO_LINK: &str = "There's no video link in that. Paste a link to one vi
 /// the first link.
 pub fn read(pasted: &str) -> Result<String, &'static str> {
     let links = links_in(pasted);
+    // A site's own name ("reddit.com") isn't a video on it.
     let maybe_a_video = |link: &&String| match Site::of_link(link) {
         Some(Site::Known(Platform::YouTube)) => video_id(link).is_some(),
-        Some(Site::Known(_)) => true,
+        Some(Site::Known(_)) => Parts::of(link).is_some_and(|p| !p.path().is_empty()),
         _ => false,
     };
     let link = links
@@ -414,6 +415,19 @@ mod tests {
             (
                 "youtube.com, then vm.tiktok.com/ZMabcdefg/",
                 "https://vm.tiktok.com/ZMabcdefg/",
+            ),
+            // A site named in passing isn't a video on it.
+            (
+                "Found on reddit.com: https://youtu.be/abc123XYZ_0",
+                "https://youtu.be/abc123XYZ_0",
+            ),
+            (
+                "via x.com https://www.youtube.com/watch?v=abc123XYZ_0",
+                "https://www.youtube.com/watch?v=abc123XYZ_0",
+            ),
+            (
+                "tiktok.com/ and vimeo.com/76979871",
+                "https://vimeo.com/76979871",
             ),
             (
                 "https://vimeo.com/76979871 https://youtu.be/abc123XYZ_0",

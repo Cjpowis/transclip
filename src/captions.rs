@@ -106,52 +106,84 @@ pub fn parse(raw: &str) -> Result<Vec<Timed>> {
 pub fn cues(raw: &str) -> Result<Vec<Timed>> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out: Vec<Timed> = Vec::new();
-    // The lines the last cue showed, for captions that roll up.
-    let mut last_lines: Vec<String> = Vec::new();
+    let mut out = Read::default();
     let mut read_any = false;
-    for block in raw.split("\n\n") {
-        let mut lines = block.lines().skip_while(|l| !l.contains("-->"));
-        let Some((start, end)) = lines.next().and_then(times) else {
-            continue;
-        };
-        read_any = true;
-        let shown: Vec<String> = lines.map(cue_text).filter(|l| !l.is_empty()).collect();
-        if shown.is_empty() {
-            continue;
+    // The cue being read: when it starts and ends, and the lines it shows.
+    // None between cues, and after times that can't be read, until the next.
+    let mut cue: Option<(f32, f32, Vec<String>)> = None;
+    for line in raw.lines() {
+        if line.contains("-->") {
+            // A cue starts at its times, whatever came before them.
+            if let Some(cue) = cue.take() {
+                out.add(cue);
+            }
+            cue = times(line).map(|(start, end)| (start, end, Vec::new()));
+            read_any |= cue.is_some();
+        } else if line.trim().is_empty() {
+            if let Some(cue) = cue.take() {
+                out.add(cue);
+            }
+        } else if let Some((_, _, shown)) = &mut cue {
+            let text = cue_text(line);
+            if !text.is_empty() {
+                shown.push(text);
+            }
         }
-        // Drawn again, over the top of the last: the same lines, whatever of
-        // them was new then.
-        if let Some(last) = out.last_mut()
-            && shown == last_lines
-            && start < last.end
-        {
-            last.end = last.end.max(end);
-            continue;
-        }
-        // Captions that roll up: the line or two still showing from the last
-        // cue, and under them the new one. Only what's new is said.
-        let close = out.last().is_some_and(|last| start <= last.end + 0.05);
-        let kept = if close && shown.len() > 1 {
-            let again = (1..shown.len())
-                .rev()
-                .find(|&n| last_lines.ends_with(&shown[..n]))
-                .unwrap_or(0);
-            &shown[again..]
-        } else {
-            &shown[..]
-        };
-        last_lines = shown.clone();
-        out.push(Timed {
-            start,
-            end,
-            text: kept.join(" "),
-        });
+    }
+    if let Some(cue) = cue.take() {
+        out.add(cue);
     }
     if !read_any && !raw.trim().is_empty() && !raw.trim_start().starts_with("WEBVTT") {
         anyhow::bail!("captions weren't in the expected format");
     }
-    Ok(out)
+    Ok(out.said)
+}
+
+/// The most lines of a cue that can still be showing from the last one, in
+/// captions that roll up. More would only be looked through for nothing.
+const ROLLED_UP: usize = 3;
+
+/// What's been said so far, in WebVTT or SRT.
+#[derive(Default)]
+struct Read {
+    said: Vec<Timed>,
+    /// The lines the last cue showed, for captions that roll up.
+    last_lines: Vec<String>,
+}
+
+impl Read {
+    /// The next cue: when it starts and ends, and the lines it shows.
+    fn add(&mut self, (start, end, shown): (f32, f32, Vec<String>)) {
+        if shown.is_empty() {
+            return;
+        }
+        // Drawn again, over the top of the last: the same lines, whatever of
+        // them was new then.
+        if let Some(last) = self.said.last_mut()
+            && shown == self.last_lines
+            && start < last.end
+        {
+            last.end = last.end.max(end);
+            return;
+        }
+        // Captions that roll up: the line or two still showing from the last
+        // cue, and under them the new one. Only what's new is said.
+        let close = self
+            .said
+            .last()
+            .is_some_and(|last| start <= last.end + 0.05);
+        let again = if close && shown.len() > 1 {
+            (1..shown.len().min(ROLLED_UP + 1))
+                .rev()
+                .find(|&n| self.last_lines.ends_with(&shown[..n]))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let text = shown[again..].join(" ");
+        self.last_lines = shown;
+        self.said.push(Timed { start, end, text });
+    }
 }
 
 /// The times on a cue's first line: when it starts and ends, in seconds.
@@ -194,27 +226,42 @@ fn timestamp(s: &str) -> Option<f32> {
 /// written as "&amp;" and the like put back, and without control codes.
 fn cue_text(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '<' => {
-                if !chars.by_ref().any(|c| c == '>') {
-                    break;
-                }
+    let mut rest = line;
+    while let Some(at) = rest.find(['<', '{']) {
+        plain.push_str(&rest[..at]);
+        let from = &rest[at..];
+        let end = if from.starts_with("{\\") {
+            from.find('}')
+        } else if from.starts_with('<') {
+            from.find('>').filter(|&end| is_tag(&from[1..end]))
+        } else {
+            None
+        };
+        match end {
+            Some(end) => rest = &from[end + 1..],
+            // Not a tag: "I <3 you", "2 < 3".
+            None => {
+                plain.push_str(&from[..1]);
+                rest = &from[1..];
             }
-            '{' if chars.peek() == Some(&'\\') => {
-                if !chars.by_ref().any(|c| c == '}') {
-                    break;
-                }
-            }
-            c => plain.push(c),
         }
     }
+    plain.push_str(rest);
     let plain = unescaped(&plain);
     crate::text::strip_controls(&plain)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether what's between "<" and ">" is a tag: "i", "/i", "v Sam",
+/// "font color=…", or a time ("00:00:01.200").
+fn is_tag(inside: &str) -> bool {
+    inside.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
+        || (!inside.is_empty()
+            && inside
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.'))
 }
 
 /// What's written as "&amp;", "&lt;", "&#39;" and so on, put back. One that
@@ -525,10 +572,40 @@ mod tests {
             said(raw),
             [
                 "Ends before it starts.",
+                "<unclosed tag",
                 "Kept. &bogus; &#xZZ; &#1114112; & [2Jstill"
             ]
         );
         assert_eq!((items[0].start, items[0].end), (9.0, 9.0));
+    }
+
+    /// The independent review: a blank line with a space in it ran two cues
+    /// together, times and all, and a "<" that starts no tag lost the rest
+    /// of its line.
+    #[test]
+    fn a_cue_starts_at_its_times_and_a_lone_angle_bracket_is_kept() {
+        let raw = "1\n00:00:01,000 --> 00:00:02,000\nHello\n \n2\n00:00:03,000 --> 00:00:04,000\nWorld\n\t\n3\n00:00:05,000 --> 00:00:06,000\nI <3 you, and 2 < 3 is <i>true</i>\n00:00:07,000 --> 00:00:08,000\nNo blank line before.\n";
+        assert_eq!(
+            said(raw),
+            [
+                "Hello",
+                "World",
+                "I <3 you, and 2 < 3 is true",
+                "No blank line before."
+            ]
+        );
+    }
+
+    /// Rolled-up lines are looked for only among the last few, so a cue with
+    /// a great many lines doesn't take long.
+    #[test]
+    fn a_cue_with_a_great_many_lines_does_not_take_long() {
+        let lines: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let raw =
+            format!("WEBVTT\n\n00:00.000 --> 00:01.000\n{lines}\n00:01.000 --> 00:02.000\n{lines}");
+        let started = std::time::Instant::now();
+        assert_eq!(cues(&raw).unwrap().len(), 2);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

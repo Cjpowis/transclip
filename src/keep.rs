@@ -256,6 +256,10 @@ impl Keep {
     /// it's tried again at the end (see `finish`), and until then it's said
     /// that it couldn't be.
     pub fn save(&self, t: &Transcript, video: &Video) {
+        let video = &Video {
+            id: self.key_for(&video.id, &t.url),
+            ..video.clone()
+        };
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
@@ -326,6 +330,14 @@ impl Keep {
                 }))
             })
             .unwrap_or_default()
+    }
+
+    /// What a video's copies are kept under (see `History::key_for`): `key`,
+    /// if that can't be told.
+    pub fn key_for(&self, key: &VideoKey, url: &str) -> VideoKey {
+        self.kept()
+            .and_then(|history| self.read(history.key_for(key, url)))
+            .unwrap_or_else(|| key.clone())
     }
 
     /// If the video is in the history already, what to ask about it, and

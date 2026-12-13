@@ -28,7 +28,7 @@ case " $* " in
   case " $* " in
   *slowlookup*) echo "$$" > "$HOME/pids"; exec sleep 60 ;;
   *tiktok.com/@nasa/video/999*)
-    echo "ERROR: [TikTok] 999999999999: Unable to extract universal data for rehydration; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
+    echo "ERROR: [TikTok] 999999999999: Unable to extract universal data for rehydration from HTTPS://www.TikTok.com/@nasa/video/999999999999 (tiktok.com/@nasa/video/999999999999); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
     exit 1 ;;
   *tiktok.com/@slow*) echo '{"id":"7000000000000000001","extractor_key":"TikTok","webpage_url":"https://www.tiktok.com/@slow/video/7000000000000000001","title":"Slow on TikTok","uploader":"slow","duration":30,"subtitles":{"eng-US":[]}}' ;;
   *tiktok.com*) echo '{"id":"7106594312292453675","extractor_key":"TikTok","webpage_url":"https://www.tiktok.com/@nasa/video/7106594312292453675","title":"Rockets on TikTok","uploader":"nasa","duration":30,"subtitles":{"eng-US":[]}}' ;;
@@ -306,8 +306,9 @@ fn the_report_leaves_out_another_sites_video() {
         report.contains("[TikTok] (id): Unable to extract"),
         "{report}"
     );
+    assert!(report.contains("from (link) ((link));"), "{report}");
     assert!(!report.contains("999999999999"), "{report}");
-    assert!(!report.contains("tiktok.com"), "{report}");
+    assert!(!report.to_lowercase().contains("tiktok.com"), "{report}");
 }
 
 /// Kept in History by yt-dlp's name for it, however it's linked to, and by
@@ -415,6 +416,52 @@ fn a_video_you_have_on_another_site_is_asked_about_once_looked_up() {
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
     run.nothing_left(&[]);
+}
+
+/// `transclip <link>` asks too, once the video has been looked up, and the
+/// lookup is all the asking there is.
+#[test]
+fn a_link_on_the_command_line_to_one_you_have_asks_once_looked_up() {
+    let mut run = Run::new();
+    common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.send(ESC);
+    run.ends();
+    run.begin(&[], &[TIKTOK]);
+    run.shows("Hello from TikTok. It works.");
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+    assert_eq!(run.lookups(), 1);
+    run.begin(&[], &[TIKTOK_SHORT]);
+    run.shows("You already have this one:");
+    assert_eq!(run.lookups(), 2);
+    run.send("1");
+    run.shows("From your history: ");
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+    assert_eq!(run.lookups(), 2);
+    run.nothing_left(&[]);
+}
+
+/// q while it's looked up first stops everything, as it does once the work
+/// has begun.
+#[test]
+fn q_while_another_sites_video_is_looked_up_stops_everything() {
+    let mut run = Run::new();
+    common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.go("https://vimeo.com/slowlookup");
+    let pids = run.pids();
+    run.shows("Looking up the video");
+    run.send("q");
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(130));
+    common::run::restored(&written);
+    run.nothing_left(&pids);
+    let after = &written[written.rfind("\x1b[?1049l").unwrap()..];
+    assert!(after.contains("Stopped."), "{after:?}");
 }
 
 /// Esc while another site's video is worked on: nothing is kept, and nothing

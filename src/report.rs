@@ -227,15 +227,17 @@ fn hide_user_names(s: &str) -> String {
 fn hide_links(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find("http") {
+    // In any case: "HTTPS://Example.com/…" is a link too.
+    while let Some(i) = rest.to_ascii_lowercase().find("http") {
         let (before, from) = rest.split_at(i);
         out.push_str(before);
-        if from.starts_with("https://") || from.starts_with("http://") {
+        let scheme = from.get(..8).unwrap_or(from).to_ascii_lowercase();
+        if scheme.starts_with("https://") || scheme.starts_with("http://") {
             let end = from.find(char::is_whitespace).unwrap_or(from.len());
             out.push_str("(link)");
             rest = &from[end..];
         } else {
-            out.push_str("http");
+            out.push_str(&from[..4]);
             rest = &from[4..];
         }
     }
@@ -500,6 +502,19 @@ mod tests {
         ] {
             assert_eq!(scrub_with(kept, None), kept);
         }
+    }
+
+    /// The independent review: a link written in capitals was kept.
+    #[test]
+    fn leaves_out_links_whatever_their_case() {
+        assert_eq!(
+            scrub_with(
+                "no video at HTTPS://Example.com/my-kids/video.mp4: or Https://example.org/x",
+                None
+            ),
+            "no video at (link) or (link)"
+        );
+        assert_eq!(scrub_with("HTTPD and httpx", None), "HTTPD and httpx");
     }
 
     /// Links to the sites Transclip names are left out however they're
