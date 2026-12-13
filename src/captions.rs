@@ -120,10 +120,10 @@ pub fn cues(raw: &str) -> Result<Vec<Timed>> {
         if shown.is_empty() {
             continue;
         }
-        let text = shown.join(" ");
-        // Drawn again, over the top of the last.
+        // Drawn again, over the top of the last: the same lines, whatever of
+        // them was new then.
         if let Some(last) = out.last_mut()
-            && last.text == text
+            && shown == last_lines
             && start < last.end
         {
             last.end = last.end.max(end);
@@ -559,6 +559,16 @@ mod tests {
                 "the third line later, so both"
             ]
         );
+    }
+
+    /// Codex's review: a cue that rolled up, drawn again over itself, was
+    /// said whole a second time.
+    #[test]
+    fn a_rolled_up_cue_drawn_again_is_said_once() {
+        let raw = "WEBVTT\n\n00:00.000 --> 00:02.000\nFirst\n\n00:01.000 --> 00:03.000\nFirst\nSecond\n\n00:02.000 --> 00:04.000\nFirst\nSecond\n";
+        let items = cues(raw).unwrap();
+        assert_eq!(said(raw), ["First", "Second"]);
+        assert_eq!(items[1].end, 4.0);
     }
 
     #[test]
