@@ -170,7 +170,7 @@ def record(name, link, options):
         time.sleep(0.5)
         s.send("\r")
         # The home screen, with its box for the link.
-        at = s.wait_for("Paste a YouTube", 15)
+        at = s.wait_for("Paste a video", 15)
         time.sleep(1.2)
         s.send(link)  # pasted, so it arrives at once
         time.sleep(0.9)
@@ -273,7 +273,7 @@ def answer_history(answer):
         s.wait_for("Keep a history", 15)
         time.sleep(1.0)  # past the moment keys are ignored, as it opens
         s.send("1" if answer == "yes" else "2")
-        s.wait_for("Paste a YouTube", 15)
+        s.wait_for("Paste a video", 15)
         time.sleep(0.5)
         s.send("\x1b")  # Esc on an empty box quits
         s.wait_for(ALT_OFF, 10)

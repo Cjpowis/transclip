@@ -1,18 +1,27 @@
-//! Reading what was pasted, before YouTube is asked anything: the YouTube
-//! link in it, and the plain answer when that link isn't a video's.
+//! Reading what was pasted, before any site is asked anything: the link in
+//! it, and the plain answer when that link isn't a video's.
 
 use std::collections::HashSet;
 
-/// The plain answer when there's no link to use.
-pub const NO_LINK: &str = "There's no YouTube link in that. Paste a link to one video.";
+use crate::platform::{Platform, Site};
 
-/// The YouTube link in what was pasted, or the plain answer if there isn't
-/// one, or it isn't a link to a video. With several, the first video's.
+/// The plain answer when there's no link to use.
+pub const NO_LINK: &str = "There's no video link in that. Paste a link to one video.";
+
+/// The link in what was pasted, or the plain answer if there isn't one, or
+/// it isn't a link to a video. With several, the first that may be a video's:
+/// one to a YouTube video, or to another site Transclip names. Failing that,
+/// the first link.
 pub fn read(pasted: &str) -> Result<String, &'static str> {
-    let links = youtube_links(pasted);
+    let links = links_in(pasted);
+    let maybe_a_video = |link: &&String| match Site::of_link(link) {
+        Some(Site::Known(Platform::YouTube)) => video_id(link).is_some(),
+        Some(Site::Known(_)) => true,
+        _ => false,
+    };
     let link = links
         .iter()
-        .find(|l| video_id(l).is_some())
+        .find(maybe_a_video)
         .or_else(|| links.first())
         .ok_or(NO_LINK)?;
     match plain_answer(link) {
@@ -21,13 +30,46 @@ pub fn read(pasted: &str) -> Result<String, &'static str> {
     }
 }
 
-/// Every YouTube link in a piece of text, in order, the same one only once.
-/// Each comes back starting "https://", whether it was written so or not.
-pub fn youtube_links(text: &str) -> Vec<String> {
+/// What `transclip <link>` hands yt-dlp: a link that starts "http://" or
+/// "https://", as it was given; one to a site Transclip names, written
+/// without that, with "https://" put in front; or a YouTube video's id, which
+/// yt-dlp takes for a link. Anything else (a search, a file) gets the plain
+/// answer, rather than being handed to yt-dlp to read as it likes.
+pub fn given(arg: &str) -> Result<String, &'static str> {
+    let arg = arg.trim();
+    if bare_id(arg).is_some() || has_scheme(arg) {
+        return Ok(arg.to_string());
+    }
+    match Parts::of(arg) {
+        Some(parts) if parts.site.is_some() => Ok(format!("https://{arg}")),
+        _ => Err(NO_LINK),
+    }
+}
+
+/// Whether it starts "http://" or "https://", in any case.
+fn has_scheme(link: &str) -> bool {
+    scheme_length(link) > 0
+}
+
+fn scheme_length(link: &str) -> usize {
+    ["https://", "http://"]
+        .iter()
+        .find(|scheme| {
+            link.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+        .map_or(0, |scheme| scheme.len())
+}
+
+/// Every link in a piece of text, in order, the same one only once: those
+/// that start "http://" or "https://", and those to a site Transclip names
+/// written without it. A link to a named site comes back starting
+/// "https://", whether it was written so or not; any other, as it was written.
+pub fn links_in(text: &str) -> Vec<String> {
     // Shells put backslashes in front of ? and & in a link. No link has any.
     let text = text.replace('\\', "");
     let mut found: Vec<String> = Vec::new();
-    // The video's id, or the whole link if it isn't a video's.
+    // The video's id, or the whole link if it isn't a YouTube video's.
     let mut seen: HashSet<String> = HashSet::new();
     for word in text.split(ends_a_link) {
         for piece in pieces(word) {
@@ -35,13 +77,21 @@ pub fn youtube_links(text: &str) -> Vec<String> {
             let Some(parts) = Parts::of(piece) else {
                 continue;
             };
-            let link = format!("https://{}{}", parts.host, parts.rest);
+            let link = match parts.site {
+                Some(_) => format!("https://{}{}", parts.host, parts.rest),
+                None => piece.to_string(),
+            };
             if seen.insert(video_id(&link).unwrap_or(&link).to_string()) {
                 found.push(link);
             }
         }
     }
     found
+}
+
+/// Whether there's a link in it.
+pub fn has_a_link(text: &str) -> bool {
+    !links_in(text).is_empty()
 }
 
 /// What can't be part of a link: spaces, and the marks people put round one.
@@ -56,7 +106,8 @@ fn ends_a_link(c: char) -> bool {
 /// The links run together in one word: "Watch:https://…", or one pasted twice
 /// with no space between. A link inside another's address ("?q=https://…") is
 /// part of that one. (Not if that one's written without its "https://", unless
-/// it's YouTube's: the link inside is the only one that's sure to be a link.)
+/// it's to a site Transclip names: the link inside is the only one that's sure
+/// to be a link.)
 fn pieces(word: &str) -> Vec<&str> {
     let lower = word.to_ascii_lowercase();
     let mut starts: Vec<usize> = ["http://", "https://"]
@@ -95,22 +146,22 @@ fn pieces(word: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A YouTube link, in parts.
+/// A link, in parts.
 struct Parts<'a> {
-    /// In lower case.
+    /// In lower case, without the port it would use anyway.
     host: String,
     /// Everything after the host.
     rest: &'a str,
+    /// The site it's on, if it's one Transclip names.
+    site: Option<Platform>,
 }
 
 impl<'a> Parts<'a> {
-    /// None if it isn't on YouTube.
+    /// None if it isn't a link: it doesn't start "http://" or "https://",
+    /// and isn't to a site Transclip names either, or it has no host.
     fn of(link: &'a str) -> Option<Parts<'a>> {
+        let skip = scheme_length(link);
         let lower = link.to_ascii_lowercase();
-        let skip = ["https://", "http://"]
-            .iter()
-            .find(|scheme| lower.starts_with(*scheme))
-            .map_or(0, |scheme| scheme.len());
         let link = &link[skip..];
         let end = link.find(['/', '?', '#']).unwrap_or(link.len());
         let host = &lower[skip..][..end];
@@ -120,18 +171,12 @@ impl<'a> Parts<'a> {
             .find_map(|port| host.strip_suffix(port))
             .unwrap_or(host)
             .to_string();
-        let on = |site: &str| host == site || host.ends_with(&format!(".{site}"));
-        [
-            "youtube.com",
-            "youtu.be",
-            "youtube-nocookie.com",
-            "youtubekids.com",
-        ]
-        .into_iter()
-        .any(on)
-        .then(|| Parts {
+        let site = Platform::from_host(&host);
+        let named = host.contains(|c: char| c.is_ascii_alphanumeric());
+        (named && (skip > 0 || site.is_some())).then(|| Parts {
             host,
             rest: &link[end..],
+            site,
         })
     }
 
@@ -155,9 +200,9 @@ impl<'a> Parts<'a> {
     }
 }
 
-/// The video a link is to, where the link says so.
+/// The YouTube video a link is to, where the link says so.
 pub fn video_id(link: &str) -> Option<&str> {
-    let mut parts = Parts::of(link)?;
+    let mut parts = Parts::of(link).filter(|p| p.site == Some(Platform::YouTube))?;
     // An old way of linking to a video, from any page: "/#/watch?v=…".
     if let Some(at) = parts.rest.find("#/") {
         parts.rest = &parts.rest[at + 1..];
@@ -186,7 +231,7 @@ fn is_id(id: &str) -> bool {
 /// The plain answer to a YouTube link that its address alone says isn't a
 /// video's. (Playlists and Mixes: see `ytdlp::read_link`.)
 pub fn plain_answer(link: &str) -> Option<&'static str> {
-    let parts = Parts::of(link)?;
+    let parts = Parts::of(link).filter(|p| p.site == Some(Platform::YouTube))?;
     // An old way of linking to a video, from any page: "/#/watch?v=…".
     if parts.rest.contains("#/") {
         return None;
@@ -261,22 +306,161 @@ mod tests {
     }
 
     #[test]
-    fn text_with_no_youtube_link_says_so() {
+    fn text_with_no_link_says_so() {
         for text in [
             "see you at 8",
+            "see you at 8.30",
             "",
-            "https://vimeo.com/123",
+            "me@youtube.com",
+            "hello-world",
+            "example.com/video",
+            "https://",
+            "ytsearch:bridges",
+            "file:///Users/sam/video.mp4",
+        ] {
+            assert_eq!(read(text), Err(NO_LINK), "{text:?}");
+        }
+    }
+
+    /// Not YouTube's, so they're left for yt-dlp to look up as they are.
+    #[test]
+    fn a_link_to_another_site_is_used_as_it_is() {
+        for link in [
             "https://notyoutube.com/watch?v=abc123XYZ_0",
             "https://youtube.com.example.com/watch?v=abc123XYZ_0",
             "https://youtube.com@example.com/watch?v=abc123XYZ_0",
             "https://youtube.com:443@example.com/watch?v=abc123XYZ_0",
             "https://youtube.com.example.com:443/watch?v=abc123XYZ_0",
             "https://youtube.com:8080/watch?v=abc123XYZ_0",
-            "me@youtube.com",
             "https://example.com/?u=https://youtu.be/abc123XYZ_0",
-            "hello-world",
+            "http://example.com/a/video.mp4",
+            "HTTPS://Example.com/Video.MP4",
         ] {
-            assert_eq!(read(text), Err(NO_LINK), "{text:?}");
+            assert_eq!(read(link).as_deref(), Ok(link), "{link}");
+        }
+    }
+
+    /// Short links, shared links (with what the app adds to them), Reels,
+    /// Shorts and clips, written with or without "https://".
+    #[test]
+    fn links_to_the_sites_transclip_names_are_links_however_they_are_written() {
+        for (text, link) in [
+            (
+                "https://www.tiktok.com/@nasa/video/7106594312292453675?is_from_webapp=1&sender_device=pc",
+                "https://www.tiktok.com/@nasa/video/7106594312292453675?is_from_webapp=1&sender_device=pc",
+            ),
+            (
+                "vm.tiktok.com/ZMabcdefg/",
+                "https://vm.tiktok.com/ZMabcdefg/",
+            ),
+            (
+                "https://vt.tiktok.com/ZSabcdefg/",
+                "https://vt.tiktok.com/ZSabcdefg/",
+            ),
+            (
+                "https://www.instagram.com/reel/C1a2B3c4D5e/?igsh=MTc4MmM1YmI2Ng==",
+                "https://www.instagram.com/reel/C1a2B3c4D5e/?igsh=MTc4MmM1YmI2Ng==",
+            ),
+            (
+                "instagram.com/p/C1a2B3c4D5e",
+                "https://instagram.com/p/C1a2B3c4D5e",
+            ),
+            (
+                "https://www.facebook.com/reel/1234567890123456",
+                "https://www.facebook.com/reel/1234567890123456",
+            ),
+            ("fb.watch/aBcDeFgHiJ/", "https://fb.watch/aBcDeFgHiJ/"),
+            (
+                "Look: https://x.com/NASA/status/1234567890123456789?s=46&t=abc",
+                "https://x.com/NASA/status/1234567890123456789?s=46&t=abc",
+            ),
+            (
+                "twitter.com/NASA/status/1234567890123456789",
+                "https://twitter.com/NASA/status/1234567890123456789",
+            ),
+            (
+                "https://www.reddit.com/r/space/comments/abc123/a_title/",
+                "https://www.reddit.com/r/space/comments/abc123/a_title/",
+            ),
+            ("redd.it/abc123", "https://redd.it/abc123"),
+            ("https://vimeo.com/76979871", "https://vimeo.com/76979871"),
+            ("dai.ly/x8abcde", "https://dai.ly/x8abcde"),
+            (
+                "https://www.dailymotion.com/video/x8abcde",
+                "https://www.dailymotion.com/video/x8abcde",
+            ),
+            (
+                "https://www.twitch.tv/videos/1234567890",
+                "https://www.twitch.tv/videos/1234567890",
+            ),
+            (
+                "clips.twitch.tv/SomeClipName-abc123",
+                "https://clips.twitch.tv/SomeClipName-abc123",
+            ),
+        ] {
+            assert_eq!(read(text).as_deref(), Ok(link), "{text}");
+        }
+    }
+
+    /// The first that may be a video's: one to a YouTube video, or to
+    /// another site Transclip names, before any other.
+    #[test]
+    fn of_links_to_several_sites_the_first_that_may_be_a_video_is_used() {
+        for (text, link) in [
+            (
+                "https://example.com/page and https://vimeo.com/76979871",
+                "https://vimeo.com/76979871",
+            ),
+            (
+                "youtube.com, then vm.tiktok.com/ZMabcdefg/",
+                "https://vm.tiktok.com/ZMabcdefg/",
+            ),
+            (
+                "https://vimeo.com/76979871 https://youtu.be/abc123XYZ_0",
+                "https://vimeo.com/76979871",
+            ),
+            (
+                "https://youtu.be/abc123XYZ_0 https://vimeo.com/76979871",
+                "https://youtu.be/abc123XYZ_0",
+            ),
+            (
+                "https://example.com/a https://example.org/b",
+                "https://example.com/a",
+            ),
+        ] {
+            assert_eq!(read(text).as_deref(), Ok(link), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_hands_yt_dlp_only_links() {
+        for (arg, link) in [
+            ("https://vimeo.com/76979871", "https://vimeo.com/76979871"),
+            ("HTTP://example.com/v.mp4", "HTTP://example.com/v.mp4"),
+            (
+                "vm.tiktok.com/ZMabcdefg/",
+                "https://vm.tiktok.com/ZMabcdefg/",
+            ),
+            ("youtu.be/abc123XYZ_0", "https://youtu.be/abc123XYZ_0"),
+            ("abc123XYZ_0", "abc123XYZ_0"),
+            (
+                " https://youtu.be/abc123XYZ_0 ",
+                "https://youtu.be/abc123XYZ_0",
+            ),
+        ] {
+            assert_eq!(given(arg).as_deref(), Ok(link), "{arg}");
+        }
+        for arg in [
+            "ytsearch:bridges",
+            "ytsearch10:bridges",
+            "file:///etc/passwd",
+            "/Users/sam/video.mp4",
+            "bridges",
+            "example.com/video",
+            "-o",
+            "",
+        ] {
+            assert_eq!(given(arg), Err(NO_LINK), "{arg}");
         }
     }
 
@@ -291,7 +475,7 @@ mod tests {
             Ok("https://youtu.be/abc123XYZ_0")
         );
         assert_eq!(
-            youtube_links("youtu.be/abc123XYZ_0 youtu.be/def456UVW_1 youtu.be/abc123XYZ_0").len(),
+            links_in("youtu.be/abc123XYZ_0 youtu.be/def456UVW_1 youtu.be/abc123XYZ_0").len(),
             2
         );
         // The first written in an old way, and looked up as it's written.
@@ -340,7 +524,7 @@ mod tests {
             "https://youtu.be/abc123XYZ_0/",
         ] {
             let both = format!("{first}https://youtu.be/def456UVW_1");
-            assert_eq!(youtube_links(&both).len(), 2, "{both}");
+            assert_eq!(links_in(&both).len(), 2, "{both}");
             assert_eq!(read(&both).as_deref(), Ok(first));
         }
         // But one inside another's address is part of it.
@@ -350,10 +534,11 @@ mod tests {
             "https://youtu.be/abc123XYZ_0#ref/https://youtu.be/def456UVW_1",
             "https://youtu.be/abc123XYZ_0/ref/https://youtu.be/def456UVW_1",
         ] {
-            assert_eq!(youtube_links(one), [one]);
+            assert_eq!(links_in(one), [one]);
         }
+        // On another site: one link, to that site.
         let elsewhere = "https://web.archive.org/web/2020/https://youtu.be/def456UVW_1";
-        assert_eq!(youtube_links(elsewhere), [""; 0]);
+        assert_eq!(links_in(elsewhere), [elsewhere]);
     }
 
     #[test]
@@ -376,7 +561,7 @@ mod tests {
             .map(|i| format!("https://youtu.be/abc{i:08} "))
             .collect();
         let started = std::time::Instant::now();
-        assert_eq!(youtube_links(&text).len(), 20_000);
+        assert_eq!(links_in(&text).len(), 20_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -384,7 +569,7 @@ mod tests {
     fn a_long_run_of_addresses_in_one_does_not_take_long_either() {
         let text = format!("https://example.com/{}", "https://a/".repeat(40_000));
         let started = std::time::Instant::now();
-        assert_eq!(youtube_links(&text).len(), 0);
+        assert_eq!(links_in(&text).len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -478,6 +663,8 @@ mod tests {
             "https://youtu.be/abc",
             "https://www.youtube.com/@channelname",
             "https://vimeo.com/watch?v=abc123XYZ_0",
+            "https://example.com/watch?v=abc123XYZ_0",
+            "https://example.com/shorts/abc123XYZ_0",
         ] {
             assert_eq!(video_id(link), None, "{link}");
         }

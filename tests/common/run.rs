@@ -243,7 +243,7 @@ impl Run {
 
     /// The home screen, with nothing in the box.
     pub fn home_again(&mut self) {
-        self.shows("Paste a YouTube link here");
+        self.shows("Paste a video link here");
     }
 
     /// The slow or stubborn video has started fetching. Its process ids.

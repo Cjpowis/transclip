@@ -25,6 +25,7 @@ use crate::look::{
     AMBER, BAR_REST, DIM, ENTER, GREEN, INK, MUTED, RED, boxed, boxed_warning, capped, cut,
     keys_to_fit, label_style,
 };
+use crate::platform::{Site, capitalised};
 use crate::progress::{CROSS, SPINNER, TICK};
 
 use crate::show::{Going, Live, SourceState, Stage, StageState};
@@ -38,12 +39,17 @@ const MODEL: [&str; 3] = [
     "Parakeet 0.6B, English",
 ];
 
-/// Under the model, when YouTube doesn't say what language the video is in:
+/// Under the model, when the site doesn't say what language the video is in:
 /// the model makes nonsense of any but English. Shorter on a narrow screen.
-const UNKNOWN_LANGUAGE: [&str; 2] = [
-    "! YouTube didn't say the language; the model only understands English",
-    "! Language not given; English-only model",
-];
+fn unknown_language(site: &Site) -> [String; 2] {
+    [
+        format!(
+            "! {} didn't say the language; the model only understands English",
+            capitalised(site.called())
+        ),
+        "! Language not given; English-only model".into(),
+    ]
+}
 
 /// The same, on the TRANSCRIPT box's edge, when a short screen leaves the
 /// model out.
@@ -78,7 +84,7 @@ pub struct Options {
     pub save_dir: Option<PathBuf>,
     /// What `--save` did before the viewer opened, if it was used.
     pub saved: Option<Result<PathBuf, String>>,
-    /// It was made by listening on this Mac to a video YouTube doesn't say
+    /// It was made by listening on this Mac to a video the site doesn't say
     /// the language of, so it may not be English, the only one the model knows.
     pub unknown_language: bool,
 }
@@ -653,14 +659,31 @@ fn source_row(
     spread(format!("{n} {mark} {name}"), right, style, width, keep)
 }
 
-/// The channel and the video's length, under the title. A long channel
-/// name would push the length off the end, so then they get a line each.
-fn details_lines(channel: Option<&str>, duration: Option<f64>, width: usize) -> Vec<Line<'static>> {
-    let mut details: Vec<String> = channel.map(str::to_string).into_iter().collect();
-    details.extend(duration.map(text::clock));
+/// The site, the channel and the video's length, under the title, on one
+/// line if they fit. A long channel name would push the length off the end,
+/// so then they get a line each, the site and the channel together if they
+/// fit.
+fn details_lines(
+    site: &Site,
+    channel: Option<&str>,
+    duration: Option<f64>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let fits = |s: &str| textwrap::core::display_width(s) <= width;
+    let length = duration.map(text::clock);
+    let mut details: Vec<String> = [Some(site.name()), channel, length.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .collect();
     let joined = details.join(" · ");
-    if !details.is_empty() && textwrap::core::display_width(&joined) <= width {
+    if fits(&joined) {
         details = vec![joined];
+    } else if let Some(channel) = channel {
+        let together = format!("{} · {channel}", site.name());
+        if fits(&together) {
+            details = [Some(together), length].into_iter().flatten().collect();
+        }
     }
     details
         .iter()
@@ -788,12 +811,18 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
     let mut out: Vec<Line<'static>> = vec![Line::from(title).bold()];
     if !compact {
         let length = live.duration.map(text::clock);
-        let details = match (&live.channel, length) {
+        let from = live.title.as_ref().map(|_| live.site.name());
+        let channel = match (from, &live.channel) {
+            (Some(site), Some(c)) => Some(format!("{site} · {c}")),
+            (Some(site), None) => Some(site.to_string()),
+            (None, _) => None,
+        };
+        let details = match (channel, length) {
             (Some(c), Some(l)) => {
                 let room = width.saturating_sub(textwrap::core::display_width(&l) + 3);
-                format!("{} · {l}", cut(c, room))
+                format!("{} · {l}", cut(&c, room))
             }
-            (Some(c), None) => cut(c, width),
+            (Some(c), None) => cut(&c, width),
             (None, Some(l)) => l,
             (None, None) => String::new(),
         };
@@ -811,9 +840,10 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         .iter()
         .position(|(_, s)| !matches!(s, StageState::Done(_)))
         .map_or(total, |i| i + 1);
+    let auto = capitalised(&live.site.automatic_transcript());
     let names = [
         "The video's own captions",
-        "YouTube's automatic transcript",
+        auto.as_str(),
         concat!("Listening on ", here!()),
     ];
     for (i, (name, state)) in names.iter().zip(&live.sources).enumerate() {
@@ -930,8 +960,14 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         .map(|l| Line::from(l.into_owned()).bold())
         .collect();
     let history = app.from_history.as_ref();
+    let site = crate::show::site_of(&t.url);
     if !compact {
-        out.extend(details_lines(t.channel.as_deref(), t.duration, width));
+        out.extend(details_lines(
+            &site,
+            t.channel.as_deref(),
+            t.duration,
+            width,
+        ));
         if let Some(history) = history {
             let words = format!("From your history: {}", history.when);
             out.extend(
@@ -960,9 +996,10 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         Source::Captions(l) | Source::AutoCaptions(l) => Some(l.trim_end_matches("-orig")),
         Source::Parakeet => None,
     };
+    let auto = capitalised(&site.automatic_transcript());
     let rows = [
         (1, "The video's own captions", trail.captions),
-        (2, "YouTube's automatic transcript", trail.auto),
+        (2, auto.as_str(), trail.auto),
         (3, concat!("Listening on ", here!()), trail.mac),
     ];
     for (n, name, outcome) in rows {
@@ -986,7 +1023,8 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
             _ => out.extend(indented(&MODEL, width)),
         }
         if app.opts.unknown_language {
-            let warning = indented(&UNKNOWN_LANGUAGE, width);
+            let [long, short] = unknown_language(&site);
+            let warning = indented(&[long.as_str(), short.as_str()], width);
             out.extend(warning.into_iter().map(|l| l.fg(AMBER)));
         }
         if let Some(took) = app.opts.transcribed_in {
@@ -1330,6 +1368,7 @@ mod tests {
     fn listening() -> Live {
         Live {
             going: Going::Yes,
+            site: Site::Known(crate::platform::Platform::YouTube),
             title: Some("How bridges hold themselves up".into()),
             channel: Some("Channel name".into()),
             duration: Some(900.0),

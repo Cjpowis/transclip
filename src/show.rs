@@ -8,8 +8,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
 
+use crate::platform::{Platform, Site};
 use crate::progress::{self, AMBER, GREEN, MUTED, RESET, TICK};
 use crate::viewer::Outcome;
+
+/// The site a link is to, by its address. A bare id is YouTube's: yt-dlp
+/// takes one for a link to it.
+pub fn site_of(link: &str) -> Site {
+    Site::of_link(link).unwrap_or(Site::Known(Platform::YouTube))
+}
 
 /// The three places the words can come from, in the order they're tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +98,8 @@ pub enum Going {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Live {
     pub going: Going,
+    /// Where the video is from: as its link says, until it's looked up.
+    pub site: Site,
     pub title: Option<String>,
     pub channel: Option<String>,
     pub duration: Option<f64>,
@@ -102,10 +111,21 @@ pub struct Live {
     pub notes: Vec<String>,
 }
 
+impl Live {
+    /// For a video, before it's looked up.
+    pub fn of(link: &str) -> Live {
+        Live {
+            site: site_of(link),
+            ..Live::default()
+        }
+    }
+}
+
 impl Default for Live {
     fn default() -> Self {
         Live {
             going: Going::Yes,
+            site: Site::Known(Platform::YouTube),
             title: None,
             channel: None,
             duration: None,
@@ -216,13 +236,14 @@ impl Show<'_> {
         }
     }
 
-    pub fn video(&self, title: &str, channel: Option<&str>, duration: Option<f64>) {
+    pub fn video(&self, title: &str, channel: Option<&str>, duration: Option<f64>, site: &Site) {
         match self {
             Show::Lines(_) => {
                 self.clear();
                 eprintln!("{GREEN}{TICK}{RESET} {title}");
             }
             Show::Live(_) => self.live(|l| {
+                l.site = site.clone();
                 l.title = Some(title.to_string());
                 l.channel = channel.map(str::to_string);
                 l.duration = duration;
@@ -230,7 +251,7 @@ impl Show<'_> {
         }
     }
 
-    /// A line in the terminal, like "YouTube refused the download". The live
+    /// A line in the terminal, like "TikTok refused the download". The live
     /// screen keeps it for when it closes.
     pub fn note(&self, msg: &str) {
         match self {
@@ -373,7 +394,13 @@ mod tests {
     fn the_live_screen_follows_the_work() {
         let state = Mutex::new(Live::default());
         let show = Show::Live(&state);
-        show.video("A video", Some("A channel"), Some(60.0));
+        show.video(
+            "A video",
+            Some("A channel"),
+            Some(60.0),
+            &Site::Known(Platform::TikTok),
+        );
+        assert_eq!(lock(&state).site, Site::Known(Platform::TikTok));
         show.checking(Which::Captions, "Fetching captions (en)");
         assert_eq!(lock(&state).sources[0], SourceState::Checking);
         show.checked(

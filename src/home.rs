@@ -17,8 +17,8 @@ use crate::progress::CROSS;
 use crate::typing::{Run, right_behind, typed};
 use crate::{HERE, Plain, cleanup, text, viewer};
 
-pub const HEADING: &str = "Get the words from a YouTube video";
-const PLACEHOLDER: &str = "Paste a YouTube link here";
+pub const HEADING: &str = "Get the words from a video";
+const PLACEHOLDER: &str = "Paste a video link here";
 
 /// How many of the newest transcripts are shown.
 pub const RECENT: usize = 5;
@@ -439,9 +439,19 @@ pub fn transcripts(rows: &[Listed], when: &[String], width: usize) -> Vec<(Strin
             } else {
                 format!("  {when:>late$} ")
             };
-            (r.title.clone(), right)
+            (shown_title(r), right)
         })
         .collect()
+}
+
+/// A transcript's title as a list shows it: with where the video is from,
+/// unless that's YouTube.
+pub fn shown_title(r: &Listed) -> String {
+    if r.site.is_youtube() {
+        r.title.clone()
+    } else {
+        format!("{} · {}", r.title, r.site.name())
+    }
 }
 
 #[cfg(test)]
@@ -500,10 +510,10 @@ mod tests {
     fn the_home_screen_at_phone_width() {
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a YouTube video                      │",
+            "│ Get the words from a video                              │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │  Paste a YouTube link here                        ⏎ │ │",
+            "│ │  Paste a video link here                          ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
             "╰─ ⏎  Go   Esc  Quit ─────────────────────────────────────╯",
         ];
@@ -515,7 +525,7 @@ mod tests {
         for w in [100, 59, 45, 30] {
             let rows = frame(&mut Home::new(), w, 30);
             assert_eq!(rows.len(), 7, "{rows:#?}");
-            for want in ["TRANSCLIP", HEADING, "Paste a YouTube", "Go", "Quit"] {
+            for want in ["TRANSCLIP", HEADING, "Paste a video", "Go", "Quit"] {
                 assert!(
                     rows.iter().any(|r| r.contains(want)) || w < 45,
                     "missing {want:?} in:\n{rows:#?}"
@@ -538,7 +548,7 @@ mod tests {
         home.answer("That's a hashtag page, not a video.");
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a YouTube video                      │",
+            "│ Get the words from a video                              │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://www.youtube.com/results?search_query=a    ⏎ │ │",
@@ -823,6 +833,7 @@ mod tests {
                     title: (*title).into(),
                     words: *words,
                     when: at(when),
+                    site: crate::platform::Site::Known(crate::platform::Platform::YouTube),
                 })
                 .collect(),
             count: 142,
@@ -855,10 +866,10 @@ mod tests {
         home.show_recent(five());
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a YouTube video                      │",
+            "│ Get the words from a video                              │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │  Paste a YouTube link here                        ⏎ │ │",
+            "│ │  Paste a video link here                          ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
             "│                                                         │",
             "│ Recent, on this Mac                                     │",

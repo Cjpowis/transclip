@@ -83,6 +83,7 @@ mod keep;
 mod links;
 mod locale;
 mod look;
+mod platform;
 mod program;
 mod progress;
 mod question;
@@ -112,8 +113,9 @@ use ratatui::crossterm::event::Event;
 
 use crate::again::{Choice, Now};
 use crate::browse::Browse;
-use crate::history::{Place, Search, Video};
+use crate::history::{Place, Search, Video, VideoKey};
 use crate::keep::Keep;
+use crate::platform::{Platform, Site, capitalised};
 use crate::progress::{AMBER, CROSS, GREEN, MUTED, RED, RESET, TICK};
 use crate::question::Answer;
 use crate::show::{Said, Show, Stage, Which};
@@ -134,9 +136,9 @@ pub(crate) fn say(message: String) {
     let _ = out.write_all(message.as_bytes());
 }
 
-/// Get the transcript of a YouTube video.
+/// Get the transcript of a video, on YouTube or another site yt-dlp can read.
 ///
-/// Tries, in order: the video's own captions, YouTube's
+/// Tries, in order: the video's own captions, the site's
 /// automatic transcript (if it's punctuated), then transcribing the audio
 /// on this computer with NVIDIA Parakeet. The transcript is copied to your
 /// clipboard (over SSH too, through your terminal app) and shown in a
@@ -156,7 +158,7 @@ struct Args {
     #[arg(long, value_name = "CODE")]
     lang: Option<String>,
 
-    /// Skip YouTube's captions and transcript and always transcribe on
+    /// Skip the site's captions and transcript and always transcribe on
     /// this computer (English only)
     #[arg(short, long)]
     transcribe: bool,
@@ -403,6 +405,7 @@ fn run(args: Args) -> Result<()> {
         None if interactive => return from_home(&args, save_dir.as_deref()),
         None => ask_for_link()?,
     };
+    let link = links::given(&link).map_err(plain)?;
     if let Some(answer) = links::plain_answer(&link) {
         return Err(plain(answer));
     }
@@ -418,6 +421,7 @@ fn run(args: Args) -> Result<()> {
     let job = Job {
         link: &link,
         only: None,
+        looked: None,
     };
     let mut got = fetch(&args, job, save_dir.as_deref(), &show)?;
     got.copied = copy_transcript(&args, &got.t, &show);
@@ -467,32 +471,64 @@ fn playlists_sorted(link: String) -> Result<(String, Option<String>)> {
 fn one_link(args: &Args, link: &str, save_dir: Option<&Path>) -> Result<()> {
     let mut terminal = open_screen()?;
     let keep = Keep::open_if_there();
-    let ended = match already_have(&mut terminal, args, &keep, link, None, false) {
-        Next::Work(only) => {
-            let live = Mutex::new(show::Live::default());
-            let job = Job { link, only };
-            let start = Start::default();
-            let ended = one_video(&mut terminal, args, job, save_dir, &live, start, &keep);
+    let live = Mutex::new(show::Live::of(link));
+    let first = looks_first(args, &keep, link);
+    let looked = first.then(|| look_up_on_screen(&mut terminal, link, &live, Start::default()));
+    let ended = match looked.transpose() {
+        Ok(Some(viewer::Worked::Done(looked))) => after_looking(
+            &mut terminal,
+            args,
+            &keep,
+            link,
+            Some(looked),
+            save_dir,
+            &live,
+        ),
+        Ok(None) => after_looking(&mut terminal, args, &keep, link, None, save_dir, &live),
+        Ok(Some(viewer::Worked::Failed(e))) => {
             cleanup::close_screen();
-            match ended? {
-                Ended::Left { got, saved, .. } => {
-                    eprint!("{}", summary(&got, &notes(&live)));
-                    let (lines, problem) = copied_and_saved(*got, saved);
-                    eprint!("{lines}");
-                    problem.map_or(Ok(()), Err)
-                }
-                Ended::Failed(e) => {
-                    for note in notes(&live) {
-                        eprintln!("{note}");
-                    }
-                    Err(e)
-                }
-                // With no home screen to go back to, stopping ends the program.
-                Ended::Stopped => Ok(()),
-            }
+            after_one(Ok(Ended::Failed(e)), &live)
+        }
+        Ok(Some(viewer::Worked::Stopped)) => {
+            cleanup::close_screen();
+            Ok(())
+        }
+        Err(e) => {
+            cleanup::close_screen();
+            Err(e)
+        }
+    };
+    cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
+    eprint!("{}", keep.trouble());
+    ended
+}
+
+/// The rest of `transclip <link>`, once what's known before its words are
+/// got is known: whether the video is in the history already, and then its
+/// words, or the saved one.
+fn after_looking(
+    terminal: &mut DefaultTerminal,
+    args: &Args,
+    keep: &Keep,
+    link: &str,
+    looked: Option<Looked>,
+    save_dir: Option<&Path>,
+    live: &Mutex<show::Live>,
+) -> Result<()> {
+    match already_have(terminal, args, keep, link, looked.as_ref(), None, false) {
+        Next::Work(only) => {
+            let job = Job {
+                link,
+                only,
+                looked: looked.as_ref(),
+            };
+            let start = Start::default();
+            let ended = one_video(terminal, args, job, save_dir, live, start, keep);
+            cleanup::close_screen();
+            after_one(ended, live)
         }
         Next::Open(open) => {
-            let opened = open_saved(&mut terminal, args, &keep, open, save_dir);
+            let opened = open_saved(terminal, args, keep, open, save_dir);
             cleanup::close_screen();
             opened.and_then(|opened| {
                 eprint!("{}", opened.lines);
@@ -503,10 +539,46 @@ fn one_link(args: &Args, link: &str, save_dir: Option<&Path>) -> Result<()> {
             cleanup::close_screen();
             Ok(())
         }
-    };
-    cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
-    eprint!("{}", keep.trouble());
-    ended
+    }
+}
+
+/// What stays in the terminal after the one video of `transclip <link>`, and
+/// how the run ends.
+fn after_one(ended: Result<Ended>, live: &Mutex<show::Live>) -> Result<()> {
+    match ended? {
+        Ended::Left { got, saved, .. } => {
+            eprint!("{}", summary(&got, &notes(live)));
+            let (lines, problem) = copied_and_saved(*got, saved);
+            eprint!("{lines}");
+            problem.map_or(Ok(()), Err)
+        }
+        Ended::Failed(e) => {
+            for note in notes(live) {
+                eprintln!("{note}");
+            }
+            Err(e)
+        }
+        // With no home screen to go back to, stopping ends the program.
+        Ended::Stopped => Ok(()),
+    }
+}
+
+/// Whether a video has to be looked up before it can be told whether it's
+/// in the history already: History is kept, and the link isn't to a YouTube
+/// video named in it (whose id says which it is without asking).
+fn looks_first(args: &Args, keep: &Keep, link: &str) -> bool {
+    !args.transcribe && VideoKey::from_link(link).is_none() && keep.on().is_some()
+}
+
+/// Look the video up on the live screen, before anything else is done.
+fn look_up_on_screen(
+    terminal: &mut DefaultTerminal,
+    link: &str,
+    live: &Mutex<show::Live>,
+    start: Start,
+) -> Result<viewer::Worked<Looked>> {
+    let show = Show::Live(live);
+    viewer::work(terminal, live, start, || look_up(link, &show))
 }
 
 /// What to do about a link.
@@ -519,13 +591,15 @@ enum Next {
     Quit,
 }
 
-/// Ask what to do, if this video is in the history already. `pressed` is a key
-/// that was meant for whatever comes next.
+/// Ask what to do, if this video is in the history already: as its link
+/// says, for a YouTube video, or else as it was `looked` up. `pressed` is a
+/// key that was meant for whatever comes next.
 fn already_have(
     terminal: &mut DefaultTerminal,
     args: &Args,
     keep: &Keep,
     link: &str,
+    looked: Option<&Looked>,
     pressed: Option<Event>,
     has_home: bool,
 ) -> Next {
@@ -533,8 +607,16 @@ fn already_have(
     if args.transcribe {
         return Next::Work(None);
     }
+    let key = match looked {
+        Some(looked) => Some(looked.key.clone()),
+        None => VideoKey::from_link(link),
+    };
+    let Some(key) = key else {
+        return Next::Work(None);
+    };
+    let site = looked.map_or_else(|| show::site_of(link), |l| l.site.clone());
     let now = |today| Now::here(!args.no_copy, today);
-    let Some((mut question, choices)) = keep.already_have(link, now, has_home) else {
+    let Some((mut question, choices)) = keep.already_have(&key, link, &site, now, has_home) else {
         return Next::Work(None);
     };
     match question.ask(terminal, pressed) {
@@ -645,7 +727,44 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             }
         };
         let mut pressed = home.leave();
-        let only = match already_have(&mut terminal, args, &keep, &link, pressed.clone(), true) {
+        let live = Mutex::new(show::Live {
+            notes: note.into_iter().collect(),
+            ..show::Live::of(&link)
+        });
+        // Looked up first, if that's the only way to tell whether it's had.
+        let mut looked = None;
+        if looks_first(args, &keep, &link) {
+            // If it ends here, with q while it's looked up.
+            keep.write_answer();
+            let problem_line = problem.as_ref().map_or(String::new(), failure_line);
+            let so_far = format!("{after}{}{problem_line}", keep.trouble());
+            let start = Start {
+                home: true,
+                earlier: &so_far,
+                pressed: pressed.take(),
+            };
+            match look_up_on_screen(&mut terminal, &link, &live, start) {
+                Ok(viewer::Worked::Done(found)) => looked = Some(found),
+                Ok(viewer::Worked::Failed(e)) => {
+                    failed_from_home(&e, &live, &mut after, &mut home);
+                    continue;
+                }
+                Ok(viewer::Worked::Stopped) => {
+                    home.note("Stopped. Nothing was kept from that video.");
+                    continue;
+                }
+                Err(e) => break Err(e),
+            }
+        }
+        let only = match already_have(
+            &mut terminal,
+            args,
+            &keep,
+            &link,
+            looked.as_ref(),
+            pressed.clone(),
+            true,
+        ) {
             Next::Work(None) => None,
             Next::Work(only) => {
                 pressed = None;
@@ -667,10 +786,6 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             Next::Back => continue,
             Next::Quit => break Ok(()),
         };
-        let live = Mutex::new(show::Live {
-            notes: note.into_iter().collect(),
-            ..show::Live::default()
-        });
         // If it ends here, with q while this one's worked on. Transcripts not
         // saved yet are tried again only at the very end (see `Keep::finish`).
         keep.write_answer();
@@ -681,7 +796,11 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             earlier: &so_far,
             pressed,
         };
-        let job = Job { link: &link, only };
+        let job = Job {
+            link: &link,
+            only,
+            looked: looked.as_ref(),
+        };
         match one_video(&mut terminal, args, job, save_dir, &live, start, &keep) {
             Ok(Ended::Left {
                 got,
@@ -696,18 +815,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 }
                 home.clear();
             }
-            Ok(Ended::Failed(e)) => {
-                let msg = format!("{e:#}");
-                report::record_error(&msg);
-                // Its warnings (when captions will be asked for again, say)
-                // were never on the screen, so they stay in the terminal.
-                let notes = notes(&live);
-                if !notes.is_empty() {
-                    after.push_str(&(notes.join("\n") + "\n"));
-                    after.push_str(&failure_line(&e));
-                }
-                home.went_wrong(&e);
-            }
+            Ok(Ended::Failed(e)) => failed_from_home(&e, &live, &mut after, &mut home),
             Ok(Ended::Stopped) => home.note("Stopped. Nothing was kept from that video."),
             Err(e) => break Err(e),
         }
@@ -720,6 +828,26 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     eprint!("{}", keep.trouble());
     ended?;
     problem.map_or(Ok(()), Err)
+}
+
+/// A video started from the home screen couldn't be done: it's said there,
+/// and kept for `--report`.
+fn failed_from_home(
+    e: &anyhow::Error,
+    live: &Mutex<show::Live>,
+    after: &mut String,
+    home: &mut home::Home,
+) {
+    let msg = format!("{e:#}");
+    report::record_error(&msg);
+    // Its warnings (when captions will be asked for again, say) were never on
+    // the screen, so they stay in the terminal.
+    let notes = notes(live);
+    if !notes.is_empty() {
+        after.push_str(&(notes.join("\n") + "\n"));
+        after.push_str(&failure_line(e));
+    }
+    home.went_wrong(e);
 }
 
 /// The History screen, and each transcript opened from it, until it's left.
@@ -936,6 +1064,70 @@ struct Job<'a> {
     /// The one place to get them from, if it isn't to be the first that has
     /// them.
     only: Option<Place>,
+    /// The video, if it's been looked up already.
+    looked: Option<&'a Looked>,
+}
+
+/// A video yt-dlp has looked up: what it said of it, and its answer itself,
+/// for the downloads to reuse (see `ytdlp::Origin::Lookup`).
+struct Looked {
+    info: ytdlp::VideoInfo,
+    answer: Vec<u8>,
+    title: String,
+    /// Its address, as yt-dlp gives it.
+    url: String,
+    channel: Option<String>,
+    /// Where it's from.
+    site: Site,
+    /// What History knows it by, and the link that's kept with it.
+    key: VideoKey,
+    link: String,
+}
+
+/// Look the video up once, and refuse a playlist or a live stream: there's
+/// nothing to do with those.
+fn look_up(link: &str, show: &Show) -> Result<Looked> {
+    show.busy("Looking up video");
+    let probed = ytdlp::probe(link);
+    show.clear();
+    show.carry_on()?;
+    let (info, answer) = probed?;
+    if info.kind.as_deref() == Some("playlist") {
+        return Err(plain(
+            "That link is a playlist. Give me a link to a single video.",
+        ));
+    }
+    match info.live_status.as_deref() {
+        Some("is_live") => {
+            return Err(plain(
+                "That's a live stream. Try again once it has finished.",
+            ));
+        }
+        Some("is_upcoming") => return Err(plain("That stream hasn't started yet.")),
+        _ => {}
+    }
+    // Text from the internet is printed to the terminal, so strip anything
+    // that could act as an escape code.
+    let title = text::strip_controls(info.title.as_deref().unwrap_or("Untitled video"));
+    let url = text::strip_controls(info.webpage_url.as_deref().unwrap_or(link));
+    let channel = info
+        .channel
+        .as_deref()
+        .or(info.uploader.as_deref())
+        .map(text::strip_controls);
+    let site = Site::of_video(info.extractor_key.as_deref(), &url, link);
+    show.video(&title, channel.as_deref(), info.duration, &site);
+    let (key, kept) = known_as(&info, &url, link);
+    Ok(Looked {
+        info,
+        answer,
+        title,
+        url,
+        channel,
+        site,
+        key,
+        link: text::strip_controls(&kept),
+    })
 }
 
 /// One video on the full screen: the live screen while the work goes on,
@@ -1047,36 +1239,29 @@ struct Got {
 /// then save the transcript (copying comes after). `show` says what's happening, as
 /// lines or on the live screen.
 fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<Got> {
-    let Job { link, only } = job;
-    show.busy("Looking up video");
-    let info = ytdlp::probe(link);
-    show.clear();
-    show.carry_on()?;
-    let (info, lookup) = info?;
-    if info.kind.as_deref() == Some("playlist") {
-        return Err(plain(
-            "That link is a playlist. Give me a link to a single video.",
-        ));
-    }
-    match info.live_status.as_deref() {
-        Some("is_live") => {
-            return Err(plain(
-                "That's a live stream. Try again once it has finished.",
-            ));
+    let Job { link, only, looked } = job;
+    let fresh;
+    let looked = match looked {
+        Some(looked) => looked,
+        None => {
+            fresh = look_up(link, show)?;
+            &fresh
         }
-        Some("is_upcoming") => return Err(plain("That stream hasn't started yet.")),
-        _ => {}
-    }
-    // Text from the internet is printed to the terminal, so strip anything
-    // that could act as an escape code.
-    let title = text::strip_controls(info.title.as_deref().unwrap_or("Untitled video"));
-    let url = text::strip_controls(info.webpage_url.as_deref().unwrap_or(link));
-    let channel = info
-        .channel
-        .as_deref()
-        .or(info.uploader.as_deref())
-        .map(text::strip_controls);
-    show.video(&title, channel.as_deref(), info.duration);
+    };
+    let Looked {
+        info,
+        answer: lookup,
+        title,
+        url,
+        channel,
+        site,
+        ..
+    } = looked;
+    // YouTube's safeguards: its json3 captions, and the pause after it
+    // refuses them for coming too often.
+    let youtube = site.is_youtube();
+    let kind = ytdlp::Captions::for_site(site);
+    let auto_name = site.automatic_transcript();
     // The Mac's speech model only understands English. Set when yt-dlp says
     // the video is in another language.
     let other_lang = info
@@ -1089,11 +1274,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     let tmp = cleanup::TempFolder::new()?;
 
     // The downloads below reuse the lookup above rather than each asking
-    // YouTube about the video again: quicker, and fewer requests.
+    // the site about the video again: quicker, and fewer requests.
     let lookup_file = tmp.path().join("video.info.json");
-    let origin = match std::fs::write(&lookup_file, &lookup) {
+    let origin = match std::fs::write(&lookup_file, lookup) {
         Ok(()) => ytdlp::Origin::Lookup(&lookup_file),
-        Err(_) => ytdlp::Origin::Link(&url),
+        Err(_) => ytdlp::Origin::Link(url),
     };
 
     // The language to look for first: as asked, or this computer's own.
@@ -1102,9 +1287,9 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     // After YouTube refuses captions for coming too often (HTTP 429), they're
     // left alone for a while and the audio is transcribed here instead. Not
     // for other languages: this Mac's model can't help, so captions are
-    // still worth a try.
+    // still worth a try. Other sites aren't paused.
     let here = args.transcribe || only == Some(Place::Here);
-    let paused = if here || other_lang.is_some() {
+    let paused = if here || other_lang.is_some() || !youtube {
         None
     } else {
         cooldown::remaining()
@@ -1123,7 +1308,10 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         mac: Outcome::NotNeeded,
     };
     if here {
-        show.note("Skipping YouTube's captions and transcript, as asked");
+        show.note(&format!(
+            "Skipping {}'s captions and transcript, as asked",
+            site.called()
+        ));
     } else if let Some(mins) = paused {
         show.note(&format!(
             "YouTube recently said captions were asked for too often, so transcribing on {HERE} (captions again in {mins} min)"
@@ -1137,11 +1325,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         let skipped = Outcome::Nothing("skipped");
         tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
     } else {
-        match ytdlp::pick_caption_lang(&info, &want) {
+        match ytdlp::pick_caption_lang(info, &want) {
             Some(lang) => {
                 let busy = format!("Fetching captions ({lang})");
-                let (got, fetched) = fetch_twice(show, Which::Captions, &busy, || {
-                    ytdlp::download_captions(origin, &lang, tmp.path())
+                let (got, fetched) = fetch_twice(show, Which::Captions, &busy, &auto_name, || {
+                    ytdlp::download_captions(origin, &lang, tmp.path(), kind)
                 })?;
                 match got {
                     Ok(items) if !items.is_empty() => {
@@ -1156,7 +1344,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
                         Outcome::Nothing("empty"),
                         Said::Warn("The captions were empty".into()),
                     ),
-                    Err(e) if ytdlp::too_many_requests(&e) => {
+                    Err(e) if youtube && ytdlp::too_many_requests(&e) => {
                         refused = true;
                         cooldown::start();
                         if only.is_some() {
@@ -1203,7 +1391,8 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             tell(&mut trail, show, Which::Auto, outcome, Said::Quiet);
         } else {
             auto_transcript(
-                &info,
+                info,
+                site,
                 &want,
                 origin,
                 tmp.path(),
@@ -1215,9 +1404,10 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         }
     }
     if found.is_none() && only == Some(Place::Auto) {
-        return Err(plain(
-            "This video has no automatic transcript from YouTube.",
-        ));
+        return Err(plain(format!(
+            "This video has no automatic transcript from {}.",
+            site.called()
+        )));
     }
 
     show.carry_on()?;
@@ -1227,13 +1417,16 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         None => {
             if let Some(lang) = &other_lang {
                 let hint = if only.is_some() {
-                    ""
+                    String::new()
                 } else if args.transcribe {
-                    "Leave off -t to use YouTube's own transcript."
+                    format!("Leave off -t to use {}'s own transcript.", site.called())
                 } else if refused {
-                    REFUSED
+                    REFUSED.to_string()
                 } else {
-                    "YouTube has no usable transcript for it either."
+                    format!(
+                        "{} has no usable transcript for it either.",
+                        capitalised(site.called())
+                    )
                 };
                 let answer = format!(
                     "This video is in '{lang}', and the speech model on {HERE} only understands English. {hint}"
@@ -1244,7 +1437,8 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             // transcript, so it often doesn't know when there's none.
             if info.language.is_none() {
                 show.warn_piped(&format!(
-                    "YouTube doesn't say what language this video is in. The speech model on {HERE} only understands English, so if the video isn't in English the transcript won't make sense"
+                    "{} doesn't say what language this video is in. The speech model on {HERE} only understands English, so if the video isn't in English the transcript won't make sense",
+                    capitalised(site.called())
                 ));
             }
             // Every stage, shown before the first one starts.
@@ -1257,7 +1451,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
                 stages.push(Stage::Copy);
             }
             show.stages(&stages);
-            let (items, took) = transcribe_audio(origin, &url, tmp.path(), show)?;
+            let (items, took) = transcribe_audio(origin, url, site, tmp.path(), show)?;
             transcribed_in = Some(took);
             trail.mac = Outcome::Used;
             (Source::Parakeet, items)
@@ -1285,9 +1479,9 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     }
 
     let t = Transcript {
-        title,
-        channel,
-        url,
+        title: title.clone(),
+        channel: channel.clone(),
+        url: url.clone(),
         duration: info.duration,
         source,
         blocks,
@@ -1303,10 +1497,9 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     if !args.no_copy {
         show.start(Stage::Copy, "");
     }
-    let (id, pasted) = known_as(&t.url, link);
     let video = Video {
-        id,
-        link: text::strip_controls(&pasted),
+        id: looked.key.clone(),
+        link: looked.link.clone(),
         channel_id: info
             .channel_id
             .as_ref()
@@ -1329,16 +1522,37 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     })
 }
 
-/// What the history calls a video, and the link to keep with it: YouTube's id
-/// for one of its own, and for one from anywhere else its address, as another
-/// site's id could be the same as any other's. `url` is what yt-dlp says its
-/// address is.
-fn known_as(url: &str, pasted: &str) -> (String, String) {
-    match (links::video_id(url), links::video_id(pasted)) {
-        (Some(id), Some(same)) if id == same => (id.into(), pasted.into()),
-        (Some(id), _) => (id.into(), url.into()),
-        (None, Some(id)) => (id.into(), pasted.into()),
-        (None, None) => (url.into(), url.into()),
+/// What the history calls a video, and the link to keep with it (see
+/// `VideoKey`): YouTube's id for one of its own, kept with the link as pasted
+/// where that's to it; for one on another site, yt-dlp's name for it; and for
+/// a file or a page yt-dlp only looked through, its address. `url` is what
+/// yt-dlp says its address is.
+fn known_as(info: &ytdlp::VideoInfo, url: &str, pasted: &str) -> (VideoKey, String) {
+    let extractor = info.extractor_key.as_deref();
+    // yt-dlp says which read it; without that, it's told by the links.
+    let youtube = extractor.is_none_or(|e| Platform::from_extractor(e) == Some(Platform::YouTube));
+    if youtube {
+        let found = match (links::video_id(url), links::video_id(pasted)) {
+            (Some(id), Some(same)) if id == same => Some((id, pasted)),
+            (Some(id), _) => Some((id, url)),
+            (None, Some(id)) => Some((id, pasted)),
+            (None, None) => None,
+        };
+        if let Some((key, link)) = found.and_then(|(id, link)| Some((VideoKey::youtube(id)?, link)))
+        {
+            return (key, link.to_string());
+        }
+    }
+    let named = extractor
+        .filter(|e| !e.eq_ignore_ascii_case("generic"))
+        .zip(info.id())
+        .and_then(|(extractor, id)| match extractor {
+            "Youtube" => VideoKey::youtube(&id),
+            _ => VideoKey::extracted(extractor, &id),
+        });
+    match named {
+        Some(key) => (key, url.to_string()),
+        None => (VideoKey::address(url), url.to_string()),
     }
 }
 
@@ -1352,13 +1566,17 @@ fn copy_transcript(args: &Args, t: &Transcript, show: &Show) -> Option<Result<()
     copied
 }
 
-/// Try YouTube's automatic transcript. Sets `found` when it's used, and
+/// Try the site's automatic transcript. Sets `found` when it's used, and
 /// `refused` when YouTube says it was asked for too often. With `only`, it's
 /// what was chosen and nothing else is to be tried: it's taken as it comes, and
 /// not getting it is what went wrong.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's state, passed in pieces rather than bundled for one caller"
+)]
 fn auto_transcript(
     info: &ytdlp::VideoInfo,
+    site: &Site,
     want: &str,
     origin: ytdlp::Origin,
     dir: &Path,
@@ -1367,7 +1585,7 @@ fn auto_transcript(
     (found, refused): (&mut Option<(Source, Vec<Timed>)>, &mut bool),
     only: bool,
 ) -> Result<()> {
-    let Some(lang) = ytdlp::pick_auto_caption_lang(info, want) else {
+    let Some(lang) = ytdlp::pick_auto_caption_lang(info, want, site) else {
         let said = if only {
             Said::Quiet
         } else {
@@ -1378,17 +1596,16 @@ fn auto_transcript(
         tell(trail, show, Which::Auto, Outcome::Nothing("none"), said);
         return Ok(());
     };
-    let busy = "Fetching YouTube's automatic transcript";
-    let (got, fetched) = fetch_twice(show, Which::Auto, busy, || {
-        ytdlp::download_auto_captions(origin, &lang, dir)
+    let name = site.automatic_transcript();
+    let busy = format!("Fetching {name}");
+    let kind = ytdlp::Captions::for_site(site);
+    let (got, fetched) = fetch_twice(show, Which::Auto, &busy, &name, || {
+        ytdlp::download_auto_captions(origin, &lang, dir, kind)
     })?;
     let (outcome, said) = match got {
         Ok(items) if captions::is_punctuated(&items) => {
             *found = Some((Source::AutoCaptions(lang), items));
-            (
-                Outcome::Used,
-                Said::Done("Using YouTube's automatic transcript".into()),
-            )
+            (Outcome::Used, Said::Done(format!("Using {name}")))
         }
         Ok(items) if !items.is_empty() && only => {
             *found = Some((Source::AutoCaptions(lang), items));
@@ -1401,24 +1618,26 @@ fn auto_transcript(
             (
                 Outcome::Used,
                 Said::Done(format!(
-                    "Using YouTube's automatic transcript (no punctuation, but {HERE}'s model only does English)"
+                    "Using {name} (no punctuation, but {HERE}'s model only does English)"
                 )),
             )
         }
         Ok(items) if !items.is_empty() => (
             Outcome::Nothing("no punctuation"),
             Said::Warn(format!(
-                "YouTube's automatic transcript has no punctuation, transcribing on {HERE} instead"
+                "{} has no punctuation, transcribing on {HERE} instead",
+                capitalised(&name)
             )),
         ),
         Ok(_) if only => (Outcome::Nothing("empty"), Said::Quiet),
         Ok(_) => (
             Outcome::Nothing("empty"),
             Said::Warn(format!(
-                "YouTube's automatic transcript was empty, transcribing on {HERE} instead"
+                "{} was empty, transcribing on {HERE} instead",
+                capitalised(&name)
             )),
         ),
-        Err(e) if ytdlp::too_many_requests(&e) => {
+        Err(e) if site.is_youtube() && ytdlp::too_many_requests(&e) => {
             *refused = true;
             cooldown::start();
             if only {
@@ -1430,12 +1649,12 @@ fn auto_transcript(
             )
         }
         Err(e) if only => {
-            return Err(e.context("Couldn't use YouTube's automatic transcript"));
+            return Err(e.context(format!("Couldn't use {name}")));
         }
         Err(e) => (
             Outcome::Nothing(failed(fetched)),
             Said::Warn(format!(
-                "Couldn't use YouTube's automatic transcript ({e:#}), transcribing on {HERE} instead"
+                "Couldn't use {name} ({e:#}), transcribing on {HERE} instead"
             )),
         ),
     };
@@ -1443,20 +1662,21 @@ fn auto_transcript(
     Ok(())
 }
 
-/// How long to wait before asking YouTube for the same thing again.
+/// How long to wait before asking a site for the same thing again.
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
 
-/// Fetch the video's captions or YouTube's automatic transcript with `fetch`,
-/// and read them; also says whether they arrived. A fetch that fails is tried
-/// once more a moment later, as a timeout or a refusal often doesn't happen
-/// twice. Not after YouTube said they were asked for too often (HTTP 429),
-/// as asking again would only keep the limit going, nor when yt-dlp worked
-/// but saved nothing we can read, as it would only say so again. An error
-/// only if the work is stopped meanwhile.
+/// Fetch the video's captions or the site's automatic transcript (called
+/// `auto_name`) with `fetch`, and read them; also says whether they arrived.
+/// A fetch that fails is tried once more a moment later, as a timeout or a
+/// refusal often doesn't happen twice. Not after the site said they were
+/// asked for too often (HTTP 429), as asking again would only keep the limit
+/// going, nor when yt-dlp worked but saved nothing we can read, as it would
+/// only say so again. An error only if the work is stopped meanwhile.
 fn fetch_twice(
     show: &Show,
     which: Which,
     busy: &str,
+    auto_name: &str,
     mut fetch: impl FnMut() -> Result<PathBuf>,
 ) -> Result<(Result<Vec<Timed>>, bool)> {
     show.checking(which, busy);
@@ -1466,7 +1686,7 @@ fn fetch_twice(
         .is_err_and(|e| !ytdlp::too_many_requests(e) && !ytdlp::nothing_saved(e))
     {
         let what = match which {
-            Which::Auto => "YouTube's automatic transcript",
+            Which::Auto => auto_name,
             _ => "the captions",
         };
         show.note(&format!("Couldn't fetch {what}, trying once more"));
@@ -1507,7 +1727,8 @@ fn summary(got: &Got, notes: &[String]) -> String {
             l.trim_end_matches("-orig")
         ),
         Source::AutoCaptions(l) => format!(
-            "Transcription taken from YouTube's automatic transcript ({})",
+            "Transcription taken from {} ({})",
+            show::site_of(&t.url).automatic_transcript(),
             l.trim_end_matches("-orig")
         ),
         Source::Parakeet => match (got.transcribed_in, t.duration) {
@@ -1526,7 +1747,10 @@ fn summary(got: &Got, notes: &[String]) -> String {
 
 /// Whether `--save`'s value is really the video link.
 fn looks_like_link(s: &str) -> bool {
-    s.contains("://") || s.starts_with("youtu") || s.starts_with("www.")
+    s.contains("://")
+        || s.starts_with("youtu")
+        || s.starts_with("www.")
+        || links::given(s).is_ok_and(|link| link.starts_with("https://"))
 }
 
 /// Ask for the link at a prompt. Pasting here avoids the shell mangling
@@ -1576,22 +1800,26 @@ fn refused_message(other_lang: bool) -> String {
 fn transcribe_audio(
     origin: ytdlp::Origin,
     url: &str,
+    site: &Site,
     dir: &Path,
     show: &Show,
 ) -> Result<(Vec<Timed>, f64)> {
     transcribe::ffmpeg_there()?;
     let model_dir = transcribe::ensure_model(show)?;
     show.carry_on()?;
-    // YouTube sometimes refuses a download (HTTP 403) and allows the same
+    // A site sometimes refuses a download (HTTP 403) and allows the same
     // one a moment later, so try once more before giving up. The retry looks
     // the video up afresh, in case the saved lookup's links were the problem
     // (they expire after some hours, and the first model download is long).
-    let audio = match ytdlp::download_audio(origin, dir, show) {
+    let audio = match ytdlp::download_audio(origin, dir, show, site) {
         Err(e) if format!("{e:#}").contains("HTTP Error 403") => {
-            show.note("YouTube refused the download, trying once more");
+            show.note(&format!(
+                "{} refused the download, trying once more",
+                capitalised(site.called())
+            ));
             show.progress(Stage::Audio, None, "refused, trying again");
             show.wait(Duration::from_secs(3))?;
-            ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show)?
+            ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show, site)?
         }
         other => other?,
     };
@@ -1683,7 +1911,7 @@ impl Drop for SetOnDrop<'_> {
 }
 
 /// Whether the transcript screen warns that it may not be English: it was
-/// made by listening on this Mac, to a video YouTube doesn't say the
+/// made by listening on this Mac, to a video the site doesn't say the
 /// language of. (One it says isn't English isn't listened to.)
 fn unknown_language(t: &Transcript, video_language: Option<&str>) -> bool {
     matches!(t.source, Source::Parakeet) && video_language.is_none()
@@ -1717,6 +1945,12 @@ mod tests {
         }
     }
 
+    /// What yt-dlp says of a video: which extractor read it, and its id.
+    fn lookup(extractor: Option<&str>, id: Option<&str>) -> ytdlp::VideoInfo {
+        let json = serde_json::json!({ "extractor_key": extractor, "id": id });
+        serde_json::from_value(json).unwrap()
+    }
+
     #[test]
     fn only_youtubes_own_videos_go_by_its_ids() {
         let watch = "https://www.youtube.com/watch?v=abc123XYZ_0";
@@ -1747,8 +1981,53 @@ mod tests {
                 "https://example.com/a/video.mp4",
             ),
         ] {
-            assert_eq!(known_as(url, pasted), (id.into(), link.into()), "{pasted}");
+            let (key, kept) = known_as(&lookup(None, None), url, pasted);
+            assert_eq!((key.as_str(), kept.as_str()), (id, link), "{pasted}");
+            let said = known_as(&lookup(Some("Youtube"), Some("abc123XYZ_0")), url, pasted);
+            if url != "https://example.com/a/video.mp4" {
+                assert_eq!((said.0.as_str(), said.1.as_str()), (id, link), "{pasted}");
+            }
         }
+    }
+
+    /// The same video however it's linked to (a short link, a shared one), as
+    /// yt-dlp names it, and the address it gives kept with it.
+    #[test]
+    fn a_video_on_another_site_goes_by_yt_dlps_name_for_it() {
+        let tiktok = "https://www.tiktok.com/@nasa/video/7106594312292453675";
+        for pasted in [
+            tiktok,
+            "https://vm.tiktok.com/ZMabcdefg/",
+            "https://www.tiktok.com/@nasa/video/7106594312292453675?is_from_webapp=1",
+        ] {
+            let (key, kept) = known_as(
+                &lookup(Some("TikTok"), Some("7106594312292453675")),
+                tiktok,
+                pasted,
+            );
+            assert_eq!(key.as_str(), "tiktok 7106594312292453675", "{pasted}");
+            assert_eq!(kept, tiktok);
+        }
+        // Its id could be a YouTube one's: it's still another video.
+        let (key, _) = known_as(
+            &lookup(Some("Vimeo"), Some("abc123XYZ_0")),
+            "https://vimeo.com/abc123XYZ_0",
+            "https://vimeo.com/abc123XYZ_0",
+        );
+        assert_eq!(key.as_str(), "vimeo abc123XYZ_0");
+        // A file or a page, by its address, as 0.3 kept it.
+        let file = "https://example.com/a/video.mp4";
+        let (key, kept) = known_as(&lookup(Some("Generic"), Some("video")), file, file);
+        assert_eq!((key.as_str(), kept.as_str()), (file, file));
+        // An id given as a number.
+        let info: ytdlp::VideoInfo =
+            serde_json::from_str(r#"{"extractor_key":"Vimeo","id":76979871}"#).unwrap();
+        let (key, _) = known_as(
+            &info,
+            "https://vimeo.com/76979871",
+            "https://vimeo.com/76979871",
+        );
+        assert_eq!(key.as_str(), "vimeo 76979871");
     }
 
     #[test]

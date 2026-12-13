@@ -1,8 +1,8 @@
 [package]
 name = "transclip"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "YouTube transcripts straight to your clipboard: the video's own captions, then YouTube's automatic transcript, then NVIDIA Parakeet on your Mac"
+description = "Video transcripts straight to your clipboard: the video's own captions, then the site's automatic transcript, then NVIDIA Parakeet on your Mac"
 license = "MIT"
 repository = "https://github.com/Cjpowis/transclip"
 publish = false

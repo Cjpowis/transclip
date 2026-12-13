@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+Not released yet: each site below is still to be tried with real public
+videos, and the README will name only those that work.
+
+- **Links to videos on other sites.** Paste a link from Facebook, Instagram,
+  TikTok, X, Reddit, Vimeo, Dailymotion or Twitch, or another site yt-dlp
+  can read, and Transclip gets its words the same way as a YouTube video's:
+  the video's own captions, then the site's automatic transcript, then
+  listening on your Mac. Short links, shared links, Reels and Shorts are
+  links to the video. Links to those eight sites can be pasted without
+  `https://`; any other needs it. Playlists and live streams are still
+  refused, on every site.
+- **Captions as other sites have them.** WebVTT and SRT captions are read
+  as well as YouTube's own format. Twitch's replayed chat isn't taken for
+  captions.
+- **The site is named** under the video's title while it's worked on and
+  once it's done, in the automatic transcript's name ("TikTok's automatic
+  transcript"), and beside the title in Recent and History for videos not
+  on YouTube.
+- **History knows a video on another site by yt-dlp's own name for it**, so
+  a short link and a shared link to the same video are the same video, and
+  two sites' videos can't be taken for each other. Pasting one you already
+  have asks what to do once it's been looked up; a YouTube link still asks
+  straight away. Your History is kept as it is: nothing in it is changed,
+  and Transclip 0.3 can still open it.
+- **Plain answers from other sites**: a video that's private, removed,
+  only for signed-in people (Transclip doesn't sign in, or use your
+  browser's), not in your country, or needs a password, and a link with no
+  video at it. yt-dlp's advice to give it your browser's cookies is left out
+  of what Transclip says.
+- **`transclip --report` leaves out other sites' video ids, account names
+  and links**, as it does YouTube's.
+- **Only links are handed to yt-dlp.** `transclip ytsearch:…`, a file's path
+  and other things that aren't a link get the plain answer that there's no
+  video link, rather than being read by yt-dlp.
+- The pause on captions after YouTube says they were asked for too often is
+  still YouTube's only: another site saying so doesn't stop YouTube's
+  captions being asked for.
+
 ## 0.3.0 (30 November 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and **macOS 13.4 or newer**.

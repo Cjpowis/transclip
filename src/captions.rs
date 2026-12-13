@@ -1,4 +1,5 @@
-//! Reading YouTube's json3 caption files.
+//! Reading caption files: YouTube's json3, and the WebVTT and SRT that other
+//! sites have.
 
 use std::path::Path;
 
@@ -43,7 +44,12 @@ struct Seg {
 
 pub fn load(path: &Path) -> Result<Vec<Timed>> {
     let raw = std::fs::read_to_string(path).context("couldn't read the captions file")?;
-    parse(&raw)
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".vtt") || name.ends_with(".srt") {
+        cues(&raw)
+    } else {
+        parse(&raw)
+    }
 }
 
 pub fn parse(raw: &str) -> Result<Vec<Timed>> {
@@ -89,6 +95,172 @@ pub fn parse(raw: &str) -> Result<Vec<Timed>> {
         out.push(Timed { start, end, text });
     }
     Ok(out)
+}
+
+/// Read WebVTT or SRT: cues, each a line with its times ("00:01:02.500 -->
+/// 00:01:04.000", with a comma in SRT, and the hours left off in WebVTT when
+/// there are none), then its text, and a blank line after. Anything else
+/// (WebVTT's header, notes and styles, SRT's numbers) is passed over. They
+/// come from the internet, so a cue that can't be read is left out rather
+/// than trusted, and nothing in one can stop the rest being read.
+pub fn cues(raw: &str) -> Result<Vec<Timed>> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out: Vec<Timed> = Vec::new();
+    // The lines the last cue showed, for captions that roll up.
+    let mut last_lines: Vec<String> = Vec::new();
+    let mut read_any = false;
+    for block in raw.split("\n\n") {
+        let mut lines = block.lines().skip_while(|l| !l.contains("-->"));
+        let Some((start, end)) = lines.next().and_then(times) else {
+            continue;
+        };
+        read_any = true;
+        let shown: Vec<String> = lines.map(cue_text).filter(|l| !l.is_empty()).collect();
+        if shown.is_empty() {
+            continue;
+        }
+        let text = shown.join(" ");
+        // Drawn again, over the top of the last.
+        if let Some(last) = out.last_mut()
+            && last.text == text
+            && start < last.end
+        {
+            last.end = last.end.max(end);
+            continue;
+        }
+        // Captions that roll up: the line or two still showing from the last
+        // cue, and under them the new one. Only what's new is said.
+        let close = out.last().is_some_and(|last| start <= last.end + 0.05);
+        let kept = if close && shown.len() > 1 {
+            let again = (1..shown.len())
+                .rev()
+                .find(|&n| last_lines.ends_with(&shown[..n]))
+                .unwrap_or(0);
+            &shown[again..]
+        } else {
+            &shown[..]
+        };
+        last_lines = shown.clone();
+        out.push(Timed {
+            start,
+            end,
+            text: kept.join(" "),
+        });
+    }
+    if !read_any && !raw.trim().is_empty() && !raw.trim_start().starts_with("WEBVTT") {
+        anyhow::bail!("captions weren't in the expected format");
+    }
+    Ok(out)
+}
+
+/// The times on a cue's first line: when it starts and ends, in seconds.
+/// None if they can't be read, or aren't times that could be.
+fn times(line: &str) -> Option<(f32, f32)> {
+    let (from, to) = line.split_once("-->")?;
+    let start = timestamp(from.trim())?;
+    // Settings for where it goes on the screen can follow.
+    let end = timestamp(to.split_whitespace().next()?)?;
+    Some((start, end.max(start)))
+}
+
+/// "01:02:03.456", "01:02:03,456" or "02:03.456", in seconds.
+fn timestamp(s: &str) -> Option<f32> {
+    let (whole, fraction) = s.split_once(['.', ',']).unwrap_or((s, "0"));
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !digits(fraction) || fraction.len() > 3 {
+        return None;
+    }
+    let parts: Vec<&str> = whole.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 || !parts.iter().all(|p| digits(p)) {
+        return None;
+    }
+    let number = |p: &str| p.parse::<f64>().ok();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [h, m, s] => (number(h)?, number(m)?, number(s)?),
+        [m, s] => (0.0, number(m)?, number(s)?),
+        _ => return None,
+    };
+    if minutes >= 60.0 || seconds >= 60.0 {
+        return None;
+    }
+    let millis = number(fraction)? / 10f64.powi(fraction.len() as i32);
+    let at = (hours * 3600.0 + minutes * 60.0 + seconds + millis) as f32;
+    at.is_finite().then_some(at)
+}
+
+/// A line of a cue as it's said: without the tags that style it or say who
+/// speaks ("<i>", "<v Sam>", "<00:00:01.200>", "{\an8}"), with what's
+/// written as "&amp;" and the like put back, and without control codes.
+fn cue_text(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                if !chars.by_ref().any(|c| c == '>') {
+                    break;
+                }
+            }
+            '{' if chars.peek() == Some(&'\\') => {
+                if !chars.by_ref().any(|c| c == '}') {
+                    break;
+                }
+            }
+            c => plain.push(c),
+        }
+    }
+    let plain = unescaped(&plain);
+    crate::text::strip_controls(&plain)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What's written as "&amp;", "&lt;", "&#39;" and so on, put back. One that
+/// isn't known is left as it is.
+fn unescaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let named = after.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let name = &after[..end];
+            let c = match name {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" => ' ',
+                "lrm" | "rlm" => '\u{200b}',
+                _ => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    char::from_u32(code)?
+                }
+            };
+            Some((c, end))
+        });
+        match named {
+            Some((c, end)) => {
+                if c != '\u{200b}' {
+                    out.push(c);
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether the same text as `last` from `start` is only drawn again, not said
@@ -300,5 +472,114 @@ mod tests {
             {"tStartMs":41000,"dDurationMs":900,"segs":[{"utf8":"[Music]"}]}
         ]}"#;
         assert_eq!(texts(raw), ["[Music]", "♪ ♪", "Hello", "[Music]"]);
+    }
+
+    fn said(raw: &str) -> Vec<String> {
+        cues(raw).unwrap().into_iter().map(|i| i.text).collect()
+    }
+
+    #[test]
+    fn reads_webvtt() {
+        let raw = "WEBVTT\nKind: captions\nLanguage: en\n\nNOTE made by hand\n\nSTYLE\n::cue { color: lime }\n\n1\n00:00:01.000 --> 00:00:03.500 align:start position:10%\n<v Sam>Hello <i>there</i>.</v>\n\n00:04.250 --> 00:06.000\nTwo lines\nin one cue.\n";
+        let items = cues(raw).unwrap();
+        assert_eq!(said(raw), ["Hello there.", "Two lines in one cue."]);
+        assert_eq!((items[0].start, items[0].end), (1.0, 3.5));
+        assert_eq!((items[1].start, items[1].end), (4.25, 6.0));
+    }
+
+    #[test]
+    fn reads_srt() {
+        let raw = "\u{feff}1\r\n00:00:01,000 --> 00:00:02,500\r\n<font color=\"#fff\">Hello</font> &amp; welcome\r\n\r\n2\r\n01:02:03,040 --> 01:02:05,000\r\n{\\an8}An hour in.\r\n";
+        let items = cues(raw).unwrap();
+        assert_eq!(said(raw), ["Hello & welcome", "An hour in."]);
+        assert_eq!(items[1].start, 3723.04);
+        assert_eq!(items[1].end, 3725.0);
+    }
+
+    #[test]
+    fn times_past_a_hundred_hours_and_missing_hours_are_read() {
+        assert_eq!(timestamp("100:00:00.000"), Some(360_000.0));
+        assert_eq!(timestamp("01:30.5"), Some(90.5));
+        assert_eq!(timestamp("00:00:01,25"), Some(1.25));
+        for not in [
+            "",
+            "1.000",
+            "00:60.000",
+            "00:00:61.000",
+            "aa:00.000",
+            "00:00.1234",
+            "1:2:3:4.000",
+            "-1:00.000",
+        ] {
+            assert_eq!(timestamp(not), None, "{not}");
+        }
+    }
+
+    /// From the internet, so a cue that can't be read is left out, and none
+    /// can stop the rest being read.
+    #[test]
+    fn cues_that_cannot_be_read_are_left_out() {
+        let raw = "WEBVTT\n\n00:00:01.000 --> nonsense\nLeft out.\n\n00:00:02.000 -->\nLeft out too.\n\n00:00:09.000 --> 00:00:03.000\nEnds before it starts.\n\n00:00:10.000 --> 00:00:11.000\n\n00:00:12.000 --> 00:00:13.000\n<unclosed tag\n\n00:00:14.000 --> 00:00:15.000\nKept. &bogus; &#xZZ; &#1114112; & \u{1b}[2Jstill\n";
+        let items = cues(raw).unwrap();
+        assert_eq!(
+            said(raw),
+            [
+                "Ends before it starts.",
+                "Kept. &bogus; &#xZZ; &#1114112; & [2Jstill"
+            ]
+        );
+        assert_eq!((items[0].start, items[0].end), (9.0, 9.0));
+    }
+
+    #[test]
+    fn a_file_that_is_neither_says_so() {
+        assert!(cues("{\"events\":[]}").is_err());
+        assert_eq!(said(""), [""; 0]);
+        assert_eq!(said("WEBVTT\n"), [""; 0]);
+    }
+
+    #[test]
+    fn a_cue_drawn_again_over_the_last_is_said_once() {
+        let raw = "WEBVTT\n\n00:01.000 --> 00:03.000\nHello.\n\n00:02.000 --> 00:04.000\nHello.\n\n00:05.000 --> 00:06.000\nNo.\n\n00:06.000 --> 00:07.000\nNo.\n";
+        let items = cues(raw).unwrap();
+        assert_eq!(said(raw), ["Hello.", "No.", "No."]);
+        assert_eq!(items[0].end, 4.0);
+    }
+
+    /// The line still showing from the last cue isn't said twice.
+    #[test]
+    fn captions_that_roll_up_are_said_once() {
+        let raw = "WEBVTT\n\n00:00.000 --> 00:02.000\nthe first line\n\n00:02.000 --> 00:04.000\nthe first line\nthe second line\n\n00:04.000 --> 00:06.000\nthe second line\nthe third line\n\n00:09.000 --> 00:10.000\nthe third line\nlater, so both\n";
+        assert_eq!(
+            said(raw),
+            [
+                "the first line",
+                "the second line",
+                "the third line",
+                "the third line later, so both"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_is_read_by_what_its_name_says_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let vtt = dir.path().join("captions.en.vtt");
+        std::fs::write(&vtt, "WEBVTT\n\n00:01.000 --> 00:02.000\nFrom WebVTT.\n").unwrap();
+        let srt = dir.path().join("captions.eng-US.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nFrom SRT.\n").unwrap();
+        let json3 = dir.path().join("captions.en.json3");
+        std::fs::write(
+            &json3,
+            r#"{"events":[{"tStartMs":0,"dDurationMs":900,"segs":[{"utf8":"From json3."}]}]}"#,
+        )
+        .unwrap();
+        for (path, words) in [
+            (vtt, "From WebVTT."),
+            (srt, "From SRT."),
+            (json3, "From json3."),
+        ] {
+            assert_eq!(load(&path).unwrap()[0].text, words);
+        }
     }
 }
