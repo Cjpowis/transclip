@@ -1,6 +1,7 @@
 //! The video sites Transclip names, and telling which one a video is on: by
 //! what yt-dlp says read it, or by a link's address. Videos on other sites
 //! that yt-dlp can read work too; they're named by their address instead.
+//! A few sites Transclip doesn't get videos from at all, by choice.
 
 /// A site Transclip names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,22 +12,16 @@ pub enum Platform {
     TikTok,
     X,
     Reddit,
-    Vimeo,
-    Dailymotion,
-    Twitch,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 9] = [
+    pub const ALL: [Platform; 6] = [
         Platform::YouTube,
         Platform::Facebook,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
         Platform::Reddit,
-        Platform::Vimeo,
-        Platform::Dailymotion,
-        Platform::Twitch,
     ];
 
     /// As people call it.
@@ -38,14 +33,11 @@ impl Platform {
             Platform::TikTok => "TikTok",
             Platform::X => "X",
             Platform::Reddit => "Reddit",
-            Platform::Vimeo => "Vimeo",
-            Platform::Dailymotion => "Dailymotion",
-            Platform::Twitch => "Twitch",
         }
     }
 
     /// What yt-dlp's names for the parts of it that read this site start
-    /// with, in lower case: "Youtube", "FacebookReel", "TwitchVod" and so on.
+    /// with, in lower case: "Youtube", "FacebookReel", "TikTokVM" and so on.
     fn extractors(self) -> &'static str {
         match self {
             Platform::YouTube => "youtube",
@@ -54,14 +46,11 @@ impl Platform {
             Platform::TikTok => "tiktok",
             Platform::X => "twitter",
             Platform::Reddit => "reddit",
-            Platform::Vimeo => "vimeo",
-            Platform::Dailymotion => "dailymotion",
-            Platform::Twitch => "twitch",
         }
     }
 
     /// Its addresses. Any address that ends in one of these, after a dot, is
-    /// its too: "vm.tiktok.com", "clips.twitch.tv".
+    /// its too: "vm.tiktok.com", "old.reddit.com".
     fn hosts(self) -> &'static [&'static str] {
         match self {
             Platform::YouTube => &[
@@ -75,15 +64,12 @@ impl Platform {
             Platform::TikTok => &["tiktok.com"],
             Platform::X => &["x.com", "twitter.com"],
             Platform::Reddit => &["reddit.com", "redd.it"],
-            Platform::Vimeo => &["vimeo.com"],
-            Platform::Dailymotion => &["dailymotion.com", "dai.ly"],
-            Platform::Twitch => &["twitch.tv"],
         }
     }
 
     /// The site yt-dlp's extractor reads, from its key ("Youtube",
-    /// "TwitchVod") or its name in messages ("youtube", "twitch:vod"), in any
-    /// case.
+    /// "FacebookReel") or its name in messages ("youtube", "facebook:reel"),
+    /// in any case.
     pub fn from_extractor(key: &str) -> Option<Platform> {
         let key = key.to_ascii_lowercase();
         Platform::ALL
@@ -94,14 +80,71 @@ impl Platform {
     /// The site an address is on, given in lower case without its port:
     /// "www.youtube.com", "vm.tiktok.com".
     pub fn from_host(host: &str) -> Option<Platform> {
-        let host = host.strip_suffix('.').unwrap_or(host);
-        Platform::ALL.into_iter().find(|p| {
-            p.hosts().iter().any(|site| {
-                host.strip_suffix(site)
-                    .is_some_and(|before| before.is_empty() || before.ends_with('.'))
-            })
-        })
+        Platform::ALL.into_iter().find(|p| on_any(host, p.hosts()))
     }
+}
+
+/// Whether an address is one of `sites`, or under one ("vm.tiktok.com" under
+/// "tiktok.com"). Given in lower case, without its port.
+fn on_any(host: &str, sites: &[&str]) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    sites.iter().any(|site| {
+        host.strip_suffix(site)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    })
+}
+
+/// A site Transclip doesn't get videos from, by choice: links to it are
+/// refused before yt-dlp is asked, and so is a video on it that another
+/// link leads to.
+struct Refused {
+    /// What's said instead.
+    answer: &'static str,
+    hosts: &'static [&'static str],
+    /// What yt-dlp's names for the parts of it that read this site start
+    /// with, in lower case.
+    extractors: &'static str,
+}
+
+const REFUSED: [Refused; 3] = [
+    Refused {
+        answer: "Transclip doesn't get videos from Vimeo.",
+        hosts: &["vimeo.com"],
+        extractors: "vimeo",
+    },
+    Refused {
+        answer: "Transclip doesn't get videos from Dailymotion.",
+        hosts: &["dailymotion.com", "dai.ly"],
+        extractors: "dailymotion",
+    },
+    Refused {
+        answer: "Transclip doesn't get videos from Twitch.",
+        hosts: &["twitch.tv"],
+        extractors: "twitch",
+    },
+];
+
+/// What's said for an address on a site Transclip doesn't get videos from.
+pub fn refused_host(host: &str) -> Option<&'static str> {
+    REFUSED
+        .iter()
+        .find(|r| on_any(host, r.hosts))
+        .map(|r| r.answer)
+}
+
+/// The same for a link that starts "http://" or "https://".
+pub fn refused_link(link: &str) -> Option<&'static str> {
+    refused_host(&host_of(link)?)
+}
+
+/// The same for a video one of yt-dlp's extractors read, by its key
+/// ("TwitchVod") or its name in messages ("twitch:vod"), in any case.
+pub fn refused_extractor(key: &str) -> Option<&'static str> {
+    let key = key.to_ascii_lowercase();
+    REFUSED
+        .iter()
+        .find(|r| key.starts_with(r.extractors))
+        .map(|r| r.answer)
 }
 
 /// Where a video is from: a site Transclip names, or another site, by its
@@ -219,12 +262,6 @@ mod tests {
             ("old.reddit.com", Platform::Reddit),
             ("redd.it", Platform::Reddit),
             ("v.redd.it", Platform::Reddit),
-            ("vimeo.com", Platform::Vimeo),
-            ("player.vimeo.com", Platform::Vimeo),
-            ("www.dailymotion.com", Platform::Dailymotion),
-            ("dai.ly", Platform::Dailymotion),
-            ("www.twitch.tv", Platform::Twitch),
-            ("clips.twitch.tv", Platform::Twitch),
             ("youtube.com.", Platform::YouTube),
         ] {
             assert_eq!(Platform::from_host(host), Some(platform), "{host}");
@@ -239,11 +276,58 @@ mod tests {
             "fox.com",
             "myx.com",
             "netflix.com",
-            "vimeo.co",
             "example.com",
+            // Refused, not named.
+            "vimeo.com",
+            "dai.ly",
+            "www.twitch.tv",
             "",
         ] {
             assert_eq!(Platform::from_host(host), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn vimeo_dailymotion_and_twitch_are_refused_however_they_are_reached() {
+        for host in [
+            "vimeo.com",
+            "player.vimeo.com",
+            "www.dailymotion.com",
+            "dai.ly",
+            "www.twitch.tv",
+            "clips.twitch.tv",
+            "m.twitch.tv.",
+        ] {
+            assert!(refused_host(host).is_some(), "{host}");
+        }
+        for host in [
+            "notvimeo.com",
+            "vimeo.co",
+            "twitch.tv.example.com",
+            "www.youtube.com",
+        ] {
+            assert_eq!(refused_host(host), None, "{host}");
+        }
+        assert_eq!(
+            refused_link("https://WWW.Twitch.tv/videos/1234567890"),
+            Some("Transclip doesn't get videos from Twitch.")
+        );
+        assert_eq!(refused_link("twitch.tv/videos/1"), None);
+        for (key, site) in [
+            ("Vimeo", "Vimeo"),
+            ("vimeo:ondemand", "Vimeo"),
+            ("Dailymotion", "Dailymotion"),
+            ("TwitchVod", "Twitch"),
+            ("twitch:clips", "Twitch"),
+        ] {
+            assert_eq!(
+                refused_extractor(key),
+                Some(format!("Transclip doesn't get videos from {site}.").as_str()),
+                "{key}"
+            );
+        }
+        for key in ["Youtube", "TikTok", "Generic"] {
+            assert_eq!(refused_extractor(key), None, "{key}");
         }
     }
 
@@ -260,14 +344,10 @@ mod tests {
             ("Twitter", Platform::X),
             ("twitter:broadcast", Platform::X),
             ("Reddit", Platform::Reddit),
-            ("Vimeo", Platform::Vimeo),
-            ("Dailymotion", Platform::Dailymotion),
-            ("TwitchVod", Platform::Twitch),
-            ("TwitchClips", Platform::Twitch),
         ] {
             assert_eq!(Platform::from_extractor(key), Some(platform), "{key}");
         }
-        for key in ["Generic", "BiliBili", "XHamster", ""] {
+        for key in ["Generic", "BiliBili", "XHamster", "Vimeo", "TwitchVod", ""] {
             assert_eq!(Platform::from_extractor(key), None, "{key}");
         }
     }

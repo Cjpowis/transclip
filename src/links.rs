@@ -3,15 +3,15 @@
 
 use std::collections::HashSet;
 
-use crate::platform::{Platform, Site};
+use crate::platform::{self, Platform, Site};
 
 /// The plain answer when there's no link to use.
 pub const NO_LINK: &str = "There's no video link in that. Paste a link to one video.";
 
-/// The link in what was pasted, or the plain answer if there isn't one, or
-/// it isn't a link to a video. With several, the first that may be a video's:
-/// one to a YouTube video, or to another site Transclip names. Failing that,
-/// the first link.
+/// The link in what was pasted, or the plain answer if there isn't one, it
+/// isn't a link to a video, or it's to a site Transclip doesn't get videos
+/// from. With several, the first that may be a video's: one to a YouTube
+/// video, or to another site Transclip names. Failing that, the first link.
 pub fn read(pasted: &str) -> Result<String, &'static str> {
     let links = links_in(pasted);
     // A site's own name ("reddit.com") isn't a video on it.
@@ -25,6 +25,9 @@ pub fn read(pasted: &str) -> Result<String, &'static str> {
         .find(maybe_a_video)
         .or_else(|| links.first())
         .ok_or(NO_LINK)?;
+    if let Some(answer) = platform::refused_link(link) {
+        return Err(answer);
+    }
     match plain_answer(link) {
         Some(answer) => Err(answer),
         None => Ok(link.clone()),
@@ -35,15 +38,21 @@ pub fn read(pasted: &str) -> Result<String, &'static str> {
 /// "https://", as it was given; one to a site Transclip names, written
 /// without that, with "https://" put in front; or a YouTube video's id, which
 /// yt-dlp takes for a link. Anything else (a search, a file) gets the plain
-/// answer, rather than being handed to yt-dlp to read as it likes.
+/// answer, rather than being handed to yt-dlp to read as it likes, and so
+/// does a link to a site Transclip doesn't get videos from.
 pub fn given(arg: &str) -> Result<String, &'static str> {
     let arg = arg.trim();
-    if bare_id(arg).is_some() || has_scheme(arg) {
+    if bare_id(arg).is_some() {
         return Ok(arg.to_string());
     }
-    match Parts::of(arg) {
-        Some(parts) if parts.site.is_some() => Ok(format!("https://{arg}")),
-        _ => Err(NO_LINK),
+    let link = match Parts::of(arg) {
+        Some(_) if has_scheme(arg) => arg.to_string(),
+        Some(_) => format!("https://{arg}"),
+        None => return Err(NO_LINK),
+    };
+    match platform::refused_link(&link) {
+        Some(answer) => Err(answer),
+        None => Ok(link),
     }
 }
 
@@ -64,8 +73,8 @@ fn scheme_length(link: &str) -> usize {
 
 /// Every link in a piece of text, in order, the same one only once: those
 /// that start "http://" or "https://", and those to a site Transclip names
-/// written without it. A link to a named site comes back starting
-/// "https://", whether it was written so or not; any other, as it was written.
+/// or refuses, written without it. A link to a named site, or one written
+/// without it, comes back starting "https://"; any other, as it was written.
 pub fn links_in(text: &str) -> Vec<String> {
     // Shells put backslashes in front of ? and & in a link. No link has any.
     let text = text.replace('\\', "");
@@ -78,9 +87,10 @@ pub fn links_in(text: &str) -> Vec<String> {
             let Some(parts) = Parts::of(piece) else {
                 continue;
             };
-            let link = match parts.site {
-                Some(_) => format!("https://{}{}", parts.host, parts.rest),
-                None => piece.to_string(),
+            let link = if parts.site.is_some() || !has_scheme(piece) {
+                format!("https://{}{}", parts.host, parts.rest)
+            } else {
+                piece.to_string()
             };
             if seen.insert(video_id(&link).unwrap_or(&link).to_string()) {
                 found.push(link);
@@ -159,7 +169,8 @@ struct Parts<'a> {
 
 impl<'a> Parts<'a> {
     /// None if it isn't a link: it doesn't start "http://" or "https://",
-    /// and isn't to a site Transclip names either, or it has no host.
+    /// and isn't to a site Transclip names or refuses either, or it has no
+    /// host.
     fn of(link: &'a str) -> Option<Parts<'a>> {
         let skip = scheme_length(link);
         let lower = link.to_ascii_lowercase();
@@ -174,7 +185,8 @@ impl<'a> Parts<'a> {
             .to_string();
         let site = Platform::from_host(&host);
         let named = host.contains(|c: char| c.is_ascii_alphanumeric());
-        (named && (skip > 0 || site.is_some())).then(|| Parts {
+        let known = site.is_some() || platform::refused_host(&host).is_some();
+        (named && (skip > 0 || known)).then(|| Parts {
             host,
             rest: &link[end..],
             site,
@@ -384,23 +396,34 @@ mod tests {
                 "https://www.reddit.com/r/space/comments/abc123/a_title/",
             ),
             ("redd.it/abc123", "https://redd.it/abc123"),
-            ("https://vimeo.com/76979871", "https://vimeo.com/76979871"),
-            ("dai.ly/x8abcde", "https://dai.ly/x8abcde"),
-            (
-                "https://www.dailymotion.com/video/x8abcde",
-                "https://www.dailymotion.com/video/x8abcde",
-            ),
-            (
-                "https://www.twitch.tv/videos/1234567890",
-                "https://www.twitch.tv/videos/1234567890",
-            ),
-            (
-                "clips.twitch.tv/SomeClipName-abc123",
-                "https://clips.twitch.tv/SomeClipName-abc123",
-            ),
         ] {
             assert_eq!(read(text).as_deref(), Ok(link), "{text}");
         }
+    }
+
+    /// Transclip doesn't get videos from these, by choice: their links are
+    /// refused, however they're written, before yt-dlp is asked.
+    #[test]
+    fn links_to_vimeo_dailymotion_and_twitch_are_refused() {
+        for (text, site) in [
+            ("https://vimeo.com/76979871", "Vimeo"),
+            ("Watch: vimeo.com/76979871", "Vimeo"),
+            ("https://player.vimeo.com/video/76979871", "Vimeo"),
+            ("dai.ly/x8abcde", "Dailymotion"),
+            ("https://www.dailymotion.com/video/x8abcde", "Dailymotion"),
+            ("https://www.twitch.tv/videos/1234567890", "Twitch"),
+            ("clips.twitch.tv/SomeClipName-abc123", "Twitch"),
+        ] {
+            let answer = format!("Transclip doesn't get videos from {site}.");
+            assert_eq!(read(text), Err(answer.as_str()), "{text}");
+            let link = text.trim_start_matches("Watch: ");
+            assert_eq!(given(link), Err(answer.as_str()), "{link}");
+        }
+        // Another that may be a video comes first.
+        assert_eq!(
+            read("https://vimeo.com/1 https://www.tiktok.com/@nasa/video/2").as_deref(),
+            Ok("https://www.tiktok.com/@nasa/video/2")
+        );
     }
 
     /// The first that may be a video's: one to a YouTube video, or to
@@ -409,8 +432,8 @@ mod tests {
     fn of_links_to_several_sites_the_first_that_may_be_a_video_is_used() {
         for (text, link) in [
             (
-                "https://example.com/page and https://vimeo.com/76979871",
-                "https://vimeo.com/76979871",
+                "https://example.com/page and https://redd.it/abc123",
+                "https://redd.it/abc123",
             ),
             (
                 "youtube.com, then vm.tiktok.com/ZMabcdefg/",
@@ -425,16 +448,13 @@ mod tests {
                 "via x.com https://www.youtube.com/watch?v=abc123XYZ_0",
                 "https://www.youtube.com/watch?v=abc123XYZ_0",
             ),
+            ("tiktok.com/ and redd.it/abc123", "https://redd.it/abc123"),
             (
-                "tiktok.com/ and vimeo.com/76979871",
-                "https://vimeo.com/76979871",
+                "https://redd.it/abc123 https://youtu.be/abc123XYZ_0",
+                "https://redd.it/abc123",
             ),
             (
-                "https://vimeo.com/76979871 https://youtu.be/abc123XYZ_0",
-                "https://vimeo.com/76979871",
-            ),
-            (
-                "https://youtu.be/abc123XYZ_0 https://vimeo.com/76979871",
+                "https://youtu.be/abc123XYZ_0 https://redd.it/abc123",
                 "https://youtu.be/abc123XYZ_0",
             ),
             (
@@ -449,7 +469,7 @@ mod tests {
     #[test]
     fn the_command_line_hands_yt_dlp_only_links() {
         for (arg, link) in [
-            ("https://vimeo.com/76979871", "https://vimeo.com/76979871"),
+            ("https://redd.it/abc123", "https://redd.it/abc123"),
             ("HTTP://example.com/v.mp4", "HTTP://example.com/v.mp4"),
             (
                 "vm.tiktok.com/ZMabcdefg/",

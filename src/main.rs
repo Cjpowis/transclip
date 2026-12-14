@@ -1092,6 +1092,16 @@ fn look_up(link: &str, show: &Show) -> Result<Looked> {
     show.clear();
     show.carry_on()?;
     let (info, answer) = probed?;
+    // A site Transclip doesn't get videos from, by choice, however the link
+    // led there.
+    let refused = info
+        .extractor_key
+        .as_deref()
+        .and_then(platform::refused_extractor)
+        .or_else(|| info.webpage_url.as_deref().and_then(platform::refused_link));
+    if let Some(answer) = refused {
+        return Err(plain(answer));
+    }
     if info.kind.as_deref() == Some("playlist") {
         return Err(plain(
             "That link is a playlist. Give me a link to a single video.",
@@ -2010,24 +2020,21 @@ mod tests {
         }
         // Its id could be a YouTube one's: it's still another video.
         let (key, _) = known_as(
-            &lookup(Some("Vimeo"), Some("abc123XYZ_0")),
-            "https://vimeo.com/abc123XYZ_0",
-            "https://vimeo.com/abc123XYZ_0",
+            &lookup(Some("Reddit"), Some("abc123XYZ_0")),
+            "https://www.reddit.com/r/space/comments/abc123XYZ_0/",
+            "https://redd.it/abc123XYZ_0",
         );
-        assert_eq!(key.as_str(), "vimeo abc123XYZ_0");
+        assert_eq!(key.as_str(), "reddit abc123XYZ_0");
         // A file or a page, by its address, as 0.3 kept it.
         let file = "https://example.com/a/video.mp4";
         let (key, kept) = known_as(&lookup(Some("Generic"), Some("video")), file, file);
         assert_eq!((key.as_str(), kept.as_str()), (file, file));
         // An id given as a number.
         let info: ytdlp::VideoInfo =
-            serde_json::from_str(r#"{"extractor_key":"Vimeo","id":76979871}"#).unwrap();
-        let (key, _) = known_as(
-            &info,
-            "https://vimeo.com/76979871",
-            "https://vimeo.com/76979871",
-        );
-        assert_eq!(key.as_str(), "vimeo 76979871");
+            serde_json::from_str(r#"{"extractor_key":"Facebook","id":1234567890123456}"#).unwrap();
+        let facebook = "https://www.facebook.com/watch/?v=1234567890123456";
+        let (key, _) = known_as(&info, facebook, facebook);
+        assert_eq!(key.as_str(), "facebook 1234567890123456");
     }
 
     #[test]

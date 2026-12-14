@@ -1,5 +1,5 @@
 //! Videos on sites other than YouTube: Facebook, Instagram, TikTok, X,
-//! Reddit, Vimeo, Dailymotion, Twitch, and a file on a page yt-dlp only looks
+//! Reddit, and a file on a page yt-dlp only looks
 //! through. Their own captions as the sites have them (SRT and WebVTT), an
 //! automatic transcript, listening when there's neither, what's said when a
 //! site won't play a video, and what History knows each by. Run for real,
@@ -30,18 +30,19 @@ case " $* " in
   *tiktok.com/@nasa/video/999*)
     echo "ERROR: [TikTok] 999999999999: Unable to extract universal data for rehydration from HTTPS://www.TikTok.com/@nasa/video/999999999999 (tiktok.com/@nasa/video/999999999999); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
     exit 1 ;;
+  *tiktok.com/@nasa/live*) echo '{"id":"nasa","extractor_key":"TikTokLive","webpage_url":"https://www.tiktok.com/@nasa/live","title":"Live now","live_status":"is_live"}' ;;
   *tiktok.com/@slow*) echo '{"id":"7000000000000000001","extractor_key":"TikTok","webpage_url":"https://www.tiktok.com/@slow/video/7000000000000000001","title":"Slow on TikTok","uploader":"slow","duration":30,"subtitles":{"eng-US":[]}}' ;;
   *tiktok.com*) echo '{"id":"7106594312292453675","extractor_key":"TikTok","webpage_url":"https://www.tiktok.com/@nasa/video/7106594312292453675","title":"Rockets on TikTok","uploader":"nasa","duration":30,"subtitles":{"eng-US":[]}}' ;;
-  *vimeo.com*) echo '{"id":76979871,"extractor_key":"Vimeo","webpage_url":"https://vimeo.com/76979871","title":"Rockets on Vimeo","uploader":"Vimeo Staff","duration":60,"language":"en","subtitles":{"en":[]}}' ;;
   *facebook.com*|*fb.watch*) echo '{"id":"1234567890123456","extractor_key":"Facebook","webpage_url":"https://www.facebook.com/watch/?v=1234567890123456","title":"Rockets on Facebook","uploader":"NASA","duration":45,"automatic_captions":{"en_US":[]}}' ;;
+  *x.com/NASA/status/999*) echo '{"_type":"playlist","id":"999","extractor_key":"Twitter","title":"Two videos","entries":[]}' ;;
   *x.com/*|*twitter.com/*) echo '{"id":"1234567890123456789","extractor_key":"Twitter","webpage_url":"https://x.com/NASA/status/1234567890123456789","title":"Rockets on X","uploader":"NASA","duration":20,"language":"en"}' ;;
   *instagram.com*)
     echo "ERROR: [instagram] C1a2B3c4D5e: Requested content is not available, rate-limit reached or login required. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies" >&2
     exit 1 ;;
+  *reddit.com/r/nasa/comments/2fghij*) echo '{"id":"2fghij","extractor_key":"Reddit","webpage_url":"https://www.reddit.com/r/nasa/comments/2fghij/rockets/","title":"Rockets on Reddit","uploader":"NASA","duration":60,"language":"en","subtitles":{"en":[]}}' ;;
   *reddit.com*) echo "ERROR: [Reddit] 1abcde: This post has been removed" >&2; exit 1 ;;
-  *dailymotion.com/playlist*) echo '{"_type":"playlist","id":"x6hynp","extractor_key":"DailymotionPlaylist","title":"A playlist","entries":[]}' ;;
-  *twitch.tv/videos*) echo '{"id":"v1234567890","extractor_key":"TwitchVod","webpage_url":"https://www.twitch.tv/videos/1234567890","title":"Rockets on Twitch","uploader":"NASA","duration":3600,"language":"en","subtitles":{"rechat":[]}}' ;;
-  *twitch.tv/*) echo '{"id":"nasa","extractor_key":"TwitchStream","webpage_url":"https://www.twitch.tv/nasa","title":"Live now","live_status":"is_live"}' ;;
+  *example.com/embeds-vimeo*) echo '{"id":76979871,"extractor_key":"Vimeo","webpage_url":"https://vimeo.com/76979871","title":"Rockets on Vimeo","duration":60,"language":"en","subtitles":{"en":[]}}' ;;
+  *example.com/private-twitch*) echo "ERROR: [twitch:vod] v1234567890: This video is only available for subscribers" >&2; exit 1 ;;
   *example.com/video.mp4*) echo '{"id":"video","extractor_key":"Generic","webpage_url":"https://example.com/video.mp4","title":"video","duration":10}' ;;
   *example.com/*) echo "ERROR: Unsupported URL: https://example.com/page" >&2; exit 1 ;;
   esac
@@ -59,8 +60,8 @@ dir=$(dirname "$out")
 case "$out $(cat "$about")" in
 */captions.*"Rockets on TikTok"*)
   printf '1\n00:00:00,000 --> 00:00:02,000\nHello from TikTok.\n\n2\n00:00:02,000 --> 00:00:04,000\n<i>It works.</i>\n' > "$dir/captions.eng-US.srt" ;;
-*/captions.*"Rockets on Vimeo"*)
-  printf 'WEBVTT\n\n00:00.000 --> 00:02.000 align:start\nHello from Vimeo.\n' > "$dir/captions.en.vtt" ;;
+*/captions.*"Rockets on Reddit"*)
+  printf 'WEBVTT\n\n00:00.000 --> 00:02.000 align:start\nHello from Reddit.\n' > "$dir/captions.en.vtt" ;;
 */auto.*"Rockets on Facebook"*)
   printf '1\n00:00:00,000 --> 00:00:03,000\nHello from Facebook. This is its automatic transcript, with full stops. It has enough words to count as punctuated, so it is used.\n' > "$dir/auto.en_US.srt" ;;
 */captions.*"Slow on TikTok"*)
@@ -78,7 +79,7 @@ const TIKTOK: &str = "https://www.tiktok.com/@nasa/video/7106594312292453675";
 const TIKTOK_SHORT: &str = "https://vm.tiktok.com/ZMabcdefg/";
 const TIKTOK_SHARED: &str =
     "https://www.tiktok.com/@nasa/video/7106594312292453675?is_from_webapp=1&sender_device=pc";
-const VIMEO: &str = "https://vimeo.com/76979871";
+const REDDIT: &str = "https://www.reddit.com/r/nasa/comments/2fghij/rockets/";
 
 /// A run of `transclip --print --text-only --no-copy` and `args`, piped, with
 /// the speech model there already.
@@ -136,7 +137,7 @@ impl Ran {
     }
 }
 
-/// TikTok's are SRT, named in three letters; Vimeo's are WebVTT. Short and
+/// TikTok's are SRT, named in three letters; Reddit's are WebVTT. Short and
 /// shared links are to the same video.
 #[test]
 fn each_sites_own_captions_are_used_as_the_site_has_them() {
@@ -155,12 +156,12 @@ fn each_sites_own_captions_are_used_as_the_site_has_them() {
         );
         assert!(!ran.asked().contains("json3"));
     }
-    let ran = run(&[VIMEO]);
+    let ran = run(&[REDDIT]);
     assert_eq!(ran.out.status.code(), Some(0), "{}", ran.said());
-    assert_eq!(ran.stdout(), "Hello from Vimeo.\n");
+    assert_eq!(ran.stdout(), "Hello from Reddit.\n");
     assert_eq!(
         ran.said(),
-        "✓ Rockets on Vimeo\n✓ Using the video's own captions (en)\n"
+        "✓ Rockets on Reddit\n✓ Using the video's own captions (en)\n"
     );
 }
 
@@ -206,16 +207,46 @@ fn a_video_with_no_words_of_its_own_is_listened_to() {
     );
 }
 
-/// The chat Twitch replays beside a video isn't its captions.
+/// Transclip doesn't get videos from Vimeo, Dailymotion or Twitch, by
+/// choice: their links are refused before yt-dlp is asked at all.
 #[test]
-fn twitchs_replayed_chat_is_not_taken_for_captions() {
-    let ran = run(&["https://www.twitch.tv/videos/1234567890"]);
-    let said = ran.said();
-    assert!(
-        said.starts_with("✓ Rockets on Twitch\n• No usable captions with the video\n"),
-        "{said}"
-    );
-    assert!(!ran.asked().contains("--write-subs"), "{}", ran.asked());
+fn links_to_vimeo_dailymotion_and_twitch_are_refused() {
+    for (link, site) in [
+        ("https://vimeo.com/76979871", "Vimeo"),
+        ("vimeo.com/76979871", "Vimeo"),
+        ("https://www.dailymotion.com/video/x8abcde", "Dailymotion"),
+        ("https://dai.ly/x8abcde", "Dailymotion"),
+        ("https://www.twitch.tv/videos/1234567890", "Twitch"),
+        ("https://clips.twitch.tv/SomeClipName-abc123", "Twitch"),
+    ] {
+        let ran = run(&[link]);
+        assert_eq!(ran.out.status.code(), Some(1), "{link}");
+        assert_eq!(
+            ran.said(),
+            format!("✗ Transclip doesn't get videos from {site}.\n"),
+            "{link}"
+        );
+        assert_eq!(ran.asked(), "", "{link}");
+    }
+}
+
+/// Nor a video on one of them that another link leads to: refused once it's
+/// been looked up, with nothing downloaded.
+#[test]
+fn another_link_to_a_refused_sites_video_is_refused_too() {
+    for (link, site) in [
+        ("https://example.com/embeds-vimeo", "Vimeo"),
+        ("https://example.com/private-twitch", "Twitch"),
+    ] {
+        let ran = run(&[link]);
+        assert_eq!(ran.out.status.code(), Some(1), "{link}");
+        assert_eq!(
+            ran.said(),
+            format!("✗ Transclip doesn't get videos from {site}.\n"),
+            "{link}"
+        );
+        assert_eq!(ran.asked().lines().count(), 1, "{}", ran.asked());
+    }
 }
 
 /// A page yt-dlp only looked through says nothing of its language: that's
@@ -252,11 +283,11 @@ fn a_site_that_will_not_play_a_video_is_said_plainly() {
             "Transclip can't find a video at that link.",
         ),
         (
-            "https://www.dailymotion.com/playlist/x6hynp",
+            "https://x.com/NASA/status/999",
             "That link is a playlist. Give me a link to a single video.",
         ),
         (
-            "https://www.twitch.tv/nasa",
+            "https://www.tiktok.com/@nasa/live",
             "That's a live stream. Try again once it has finished.",
         ),
     ] {
@@ -281,10 +312,11 @@ fn only_links_are_handed_to_yt_dlp() {
         assert_eq!(ran.asked(), "", "{given}");
     }
     // A link to a site Transclip names, written without "https://", is one.
-    let ran = run(&["vimeo.com/76979871"]);
+    let ran = run(&["reddit.com/r/nasa/comments/2fghij/rockets/"]);
     assert_eq!(ran.out.status.code(), Some(0), "{}", ran.said());
     assert!(
-        ran.asked().contains("-- https://vimeo.com/76979871"),
+        ran.asked()
+            .contains("-- https://reddit.com/r/nasa/comments/2fghij/rockets/"),
         "{}",
         ran.asked()
     );
@@ -321,7 +353,7 @@ fn history_knows_each_video_by_what_yt_dlp_calls_it() {
     run.welcome("1");
     run.send(ESC);
     run.ends();
-    for link in [TIKTOK_SHORT, TIKTOK_SHARED, VIMEO] {
+    for link in [TIKTOK_SHORT, TIKTOK_SHARED, REDDIT] {
         let out = run_in(run.home.path(), &[link]);
         assert_eq!(out.status.code(), Some(0), "{link}: {}", said(&out));
         // What's written for scripts says nothing of it.
@@ -337,12 +369,12 @@ fn history_knows_each_video_by_what_yt_dlp_calls_it() {
         .map(Result::unwrap)
         .collect();
     let tiktok = ("tiktok 7106594312292453675".to_string(), TIKTOK.to_string());
-    let vimeo = ("vimeo 76979871".to_string(), VIMEO.to_string());
-    assert_eq!(rows, [tiktok.clone(), tiktok, vimeo]);
+    let reddit = ("reddit 2fghij".to_string(), REDDIT.to_string());
+    assert_eq!(rows, [tiktok.clone(), tiktok, reddit]);
 
     // Recent has each video once, with where it's from.
     run.begin(&[], &[]);
-    run.shows("Rockets on Vimeo · Vimeo");
+    run.shows("Rockets on Reddit · Reddit");
     run.shows("Rockets on TikTok · TikTok");
     let now = common::screen(&run.written).join("\n");
     assert_eq!(now.matches("Rockets on TikTok").count(), 1, "{now}");
@@ -452,7 +484,7 @@ fn q_while_another_sites_video_is_looked_up_stops_everything() {
     common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
     run.begin(&[], &[]);
     run.welcome("1");
-    run.go("https://vimeo.com/slowlookup");
+    run.go("https://www.reddit.com/r/slowlookup/comments/3klmno/");
     let pids = run.pids();
     run.shows("Looking up the video");
     run.send("q");
@@ -488,7 +520,7 @@ fn esc_stops_another_sites_video_while_it_is_looked_up() {
     common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
     run.begin(&[], &[]);
     run.welcome("1");
-    run.go("https://vimeo.com/slowlookup");
+    run.go("https://www.reddit.com/r/slowlookup/comments/3klmno/");
     let pids = run.pids();
     run.shows("Looking up the video");
     run.send(ESC);

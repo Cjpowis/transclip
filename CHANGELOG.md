@@ -6,16 +6,17 @@ Not released yet: each site below is still to be tried with real public
 videos, and the README will name only those that work.
 
 - **Links to videos on other sites.** Paste a link from Facebook, Instagram,
-  TikTok, X, Reddit, Vimeo, Dailymotion or Twitch, or another site yt-dlp
-  can read, and Transclip gets its words the same way as a YouTube video's:
-  the video's own captions, then the site's automatic transcript, then
-  listening on your Mac. Short links, shared links, Reels and Shorts are
-  links to the video. Links to those eight sites can be pasted without
-  `https://`; any other needs it. Playlists and live streams are still
-  refused, on every site.
+  TikTok, X or Reddit, or another site yt-dlp can read, and Transclip gets
+  its words the same way as a YouTube video's: the video's own captions,
+  then the site's automatic transcript, then listening on your Mac. Short
+  links, shared links, Reels and Shorts are links to the video. Links to
+  those five sites can be pasted without `https://`; any other needs it.
+  Playlists and live streams are still refused, on every site.
+- **Not Vimeo, Dailymotion or Twitch.** Their links are refused with a plain
+  answer before yt-dlp is asked, and so is a video on one of them that
+  another link leads to.
 - **Captions as other sites have them.** WebVTT and SRT captions are read
-  as well as YouTube's own format. Twitch's replayed chat isn't taken for
-  captions.
+  as well as YouTube's own format.
 - **The site is named** under the video's title while it's worked on and
   once it's done, in the automatic transcript's name ("TikTok's automatic
   transcript"), and beside the title in Recent and History for videos not

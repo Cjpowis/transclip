@@ -123,7 +123,7 @@ pub struct Made {
 ///   No space can be in one.
 /// - A video yt-dlp read on another site: yt-dlp's own name for it, as its
 ///   `--download-archive` writes it: the key of the extractor that read it,
-///   in lower case, a space, and the extractor's id ("vimeo 76979871"). The
+///   in lower case, a space, and the extractor's id ("facebook 1234567890123456"). The
 ///   same video linked to in different ways (a short link, a shared one) has
 ///   the same name, and two sites' videos with the same id have different ones.
 /// - A video yt-dlp found only as a file or a web page: its address, as 0.3
@@ -139,7 +139,7 @@ impl VideoKey {
     }
 
     /// A video on another site, by the key of yt-dlp's extractor that read it
-    /// ("Vimeo") and the extractor's id for it. None if either is missing.
+    /// ("Facebook") and the extractor's id for it. None if either is missing.
     pub fn extracted(extractor: &str, id: &str) -> Option<VideoKey> {
         let id = text::strip_controls(id);
         let id = id.trim();
@@ -1257,10 +1257,10 @@ mod tests {
     fn keys_for_videos_on_different_sites_never_meet() {
         let keys = [
             yt("abc123XYZ_0"),
-            VideoKey::extracted("Vimeo", "abc123XYZ_0").unwrap(),
+            VideoKey::extracted("Reddit", "abc123XYZ_0").unwrap(),
             VideoKey::extracted("TikTok", "abc123XYZ_0").unwrap(),
             // As long as a YouTube id, but with a space in it.
-            VideoKey::extracted("Vimeo", "12345").unwrap(),
+            VideoKey::extracted("Reddit", "123").unwrap(),
             VideoKey::address("https://example.com/abc123XYZ_0"),
             VideoKey::address("https://example.org/abc123XYZ_0"),
         ];
@@ -1269,18 +1269,20 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
-        assert_eq!(keys[3].as_str(), "vimeo 12345");
+        assert_eq!(keys[3].as_str(), "reddit 123");
         assert_eq!(VideoKey::youtube(keys[3].as_str()), None);
     }
 
     #[test]
     fn a_key_for_another_site_needs_an_extractor_and_an_id() {
         assert_eq!(VideoKey::extracted("", "1"), None);
-        assert_eq!(VideoKey::extracted("Vimeo", " "), None);
-        assert_eq!(VideoKey::extracted("twitch:vod", "1"), None);
+        assert_eq!(VideoKey::extracted("Reddit", " "), None);
+        assert_eq!(VideoKey::extracted("facebook:reel", "1"), None);
         assert_eq!(
-            VideoKey::extracted("Vimeo", "1\u{1b}[2J").unwrap().as_str(),
-            "vimeo 1[2J"
+            VideoKey::extracted("Reddit", "1\u{1b}[2J")
+                .unwrap()
+                .as_str(),
+            "reddit 1[2J"
         );
     }
 
@@ -1295,7 +1297,7 @@ mod tests {
         }
         for link in [
             "https://www.youtube.com/@channel",
-            "https://vimeo.com/76979871",
+            "https://www.facebook.com/watch/?v=1234567890123456",
             "https://www.tiktok.com/@nasa/video/7106594312292453675",
         ] {
             assert_eq!(VideoKey::from_link(link), None, "{link}");
@@ -1308,21 +1310,23 @@ mod tests {
     fn a_video_kept_by_its_address_stays_under_it() {
         let (_dir, history) = new();
         let t = transcript("Rockets", Source::Parakeet, vec![para(0.0, "words")]);
-        let url = "https://vimeo.com/76979871";
-        let vimeo = VideoKey::extracted("Vimeo", "76979871").unwrap();
+        let url = "https://www.facebook.com/watch/?v=1234567890123456";
+        let facebook = VideoKey::extracted("Facebook", "1234567890123456").unwrap();
         // Nothing kept before: its new key.
-        assert_eq!(history.key_for(&vimeo, url).unwrap(), vimeo);
+        assert_eq!(history.key_for(&facebook, url).unwrap(), facebook);
         history
             .save(&t, &elsewhere(VideoKey::address(url), url))
             .unwrap();
         assert_eq!(
-            history.key_for(&vimeo, url).unwrap(),
+            history.key_for(&facebook, url).unwrap(),
             VideoKey::address(url)
         );
         // Another video, or one kept under its new key already, keeps its own.
-        let other = VideoKey::extracted("Vimeo", "1").unwrap();
+        let other = VideoKey::extracted("Facebook", "1").unwrap();
         assert_eq!(
-            history.key_for(&other, "https://vimeo.com/1").unwrap(),
+            history
+                .key_for(&other, "https://www.facebook.com/watch/?v=1")
+                .unwrap(),
             other
         );
         let tiktok = VideoKey::extracted("TikTok", "2").unwrap();
@@ -1344,14 +1348,14 @@ mod tests {
     fn the_same_id_on_two_sites_is_two_videos_in_the_history() {
         let (_dir, history) = new();
         let t = transcript("Same id", Source::Parakeet, vec![para(0.0, "words")]);
-        let vimeo = VideoKey::extracted("Vimeo", "abc123XYZ_0").unwrap();
+        let reddit = VideoKey::extracted("Reddit", "abc123XYZ_0").unwrap();
         history.save(&t, &video("abc123XYZ_0")).unwrap();
         for _ in 0..2 {
-            let link = "https://vimeo.com/abc123XYZ_0";
-            history.save(&t, &elsewhere(vimeo.clone(), link)).unwrap();
+            let link = "https://www.reddit.com/r/space/comments/abc123XYZ_0/";
+            history.save(&t, &elsewhere(reddit.clone(), link)).unwrap();
         }
         assert_eq!(history.copies(&yt("abc123XYZ_0")).unwrap().len(), 1);
-        assert_eq!(history.copies(&vimeo).unwrap().len(), 2);
+        assert_eq!(history.copies(&reddit).unwrap().len(), 2);
         assert_eq!(history.recent(5).unwrap().len(), 2);
     }
 
@@ -1585,8 +1589,8 @@ mod tests {
         let (_dir, history) = new();
         let t = transcript("Elsewhere", Source::Parakeet, vec![para(0.0, "Words.")]);
         let elsewhere = Video {
-            id: VideoKey::extracted("Vimeo", "123456789").unwrap(),
-            link: "https://vimeo.com/123456789".into(),
+            id: VideoKey::extracted("Reddit", "123456789").unwrap(),
+            link: "https://www.reddit.com/r/space/comments/123456789/".into(),
             channel_id: None,
             language: None,
             had_nothing: Vec::new(),
@@ -1594,7 +1598,10 @@ mod tests {
         history.save(&t, &elsewhere).unwrap();
         let id = history.all().unwrap()[0].id;
         let saved = history.saved(id).unwrap().unwrap();
-        assert_eq!(saved.t.url, "https://vimeo.com/123456789");
+        assert_eq!(
+            saved.t.url,
+            "https://www.reddit.com/r/space/comments/123456789/"
+        );
     }
 
     #[test]

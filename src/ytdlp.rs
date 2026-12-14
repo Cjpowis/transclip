@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::platform::{Platform, Site};
+use crate::platform::{self, Platform, Site};
 use crate::show::{Show, Stage};
 
 #[derive(Deserialize, Debug)]
@@ -560,7 +560,7 @@ fn errors(stderr: &str) -> impl Iterator<Item = &str> {
 }
 
 /// An error about a video from one of yt-dlp's extractors, in parts: its name
-/// ("instagram", "twitch:vod"), and what it says after the video's id, if it
+/// ("instagram", "facebook:reel"), and what it says after the video's id, if it
 /// gives one: "ERROR: [instagram] C1a2B3c4D5e: Requested content is not
 /// available".
 fn tagged(line: &str) -> Option<(&str, &str)> {
@@ -579,6 +579,12 @@ fn plain_answer(stderr: &str) -> Option<String> {
     let stderr = crate::text::strip_controls(stderr);
     if errors(&stderr).any(|l| l.to_ascii_lowercase().contains("unsupported url: ")) {
         return Some(UNSUPPORTED.to_string());
+    }
+    // A site Transclip doesn't get videos from, that another link led to.
+    if let Some(answer) = errors(&stderr)
+        .find_map(|line| tagged(line).and_then(|(tag, _)| platform::refused_extractor(tag)))
+    {
+        return Some(answer.to_string());
     }
     // Only a site's own reason about a video, not a link repeated back.
     if let Some(said) = errors(&stderr).find(|l| l.starts_with("ERROR: [youtube] ")) {
@@ -686,8 +692,8 @@ pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
 }
 
 /// Tracks that aren't captions: a chat replayed beside the video (YouTube's
-/// "live_chat", Twitch's "rechat") and comments drawn over it ("danmaku").
-const NOT_CAPTIONS: [&str; 3] = ["live_chat", "rechat", "danmaku"];
+/// "live_chat") and comments drawn over it ("danmaku").
+const NOT_CAPTIONS: [&str; 2] = ["live_chat", "danmaku"];
 
 /// Pick an uploaded caption track: the wanted language first (exact, then
 /// regional variants like en-GB), then the video's own language, or English
@@ -1607,11 +1613,11 @@ mod tests {
                 "X only shows that video to people who are signed in, and Transclip doesn't sign in.",
             ),
             (
-                "ERROR: [vimeo] 76979871: This video is private",
+                "ERROR: [facebook] 1234567890123456: This video is private",
                 "That video is private.",
             ),
             (
-                "ERROR: [vimeo] 76979871: This video is protected by a password, use the --video-password option",
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is protected by a password, use the --video-password option",
                 "That video needs a password.",
             ),
             (
@@ -1627,7 +1633,7 @@ mod tests {
                 "There's no video at that link.",
             ),
             (
-                "ERROR: [dailymotion] x8abcde: Video geo-restricted by the owner",
+                "ERROR: [Reddit] 1abcde: Video geo-restricted by the owner",
                 "That video isn't available in your country.",
             ),
             (
@@ -1635,7 +1641,7 @@ mod tests {
                 "That video isn't available in your country.",
             ),
             (
-                "ERROR: [twitch:vod] v1234567890: This video is only available for subscribers",
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is only available for subscribers",
                 "That video is only for the channel's subscribers.",
             ),
             (
@@ -1655,14 +1661,34 @@ mod tests {
         }
     }
 
+    /// Another link that leads to a site Transclip doesn't get videos from is
+    /// refused too, whatever that site says.
+    #[test]
+    fn a_site_transclip_does_not_get_videos_from_is_said_so() {
+        for (line, site) in [
+            ("ERROR: [vimeo] 76979871: This video is private", "Vimeo"),
+            (
+                "ERROR: [dailymotion] x8abcde: Video geo-restricted by the owner",
+                "Dailymotion",
+            ),
+            (
+                "ERROR: [twitch:vod] v1234567890: This video is only available for subscribers",
+                "Twitch",
+            ),
+        ] {
+            let answer = format!("Transclip doesn't get videos from {site}.");
+            assert_eq!(said(line), Some(answer), "{line}");
+        }
+    }
+
     /// Something going wrong, or a site refusing us for now, isn't said to be
     /// the video's fault.
     #[test]
     fn another_site_going_wrong_gets_no_plain_answer() {
         for line in [
             "ERROR: [instagram] C1a2B3c4D5e: HTTP Error 429: Too Many Requests",
-            "ERROR: [vimeo] 76979871: Requested format is not available. Use --list-formats for a list of available formats",
-            "ERROR: [vimeo] 76979871: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
+            "ERROR: [facebook] 1234567890123456: Requested format is not available. Use --list-formats for a list of available formats",
+            "ERROR: [TikTok] 7106594312292453675: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
             "ERROR: [facebook] 1234567890: Cannot parse data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
             "ERROR: [TikTok] 7106594312292453675: Unable to extract universal data for rehydration",
             "ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found",
@@ -1698,8 +1724,8 @@ mod tests {
     #[test]
     fn an_error_says_which_extractor_it_is_from() {
         assert_eq!(
-            tagged("ERROR: [twitch:vod] v1: Gone: for good"),
-            Some(("twitch:vod", "Gone: for good"))
+            tagged("ERROR: [facebook:reel] 1: Gone: for good"),
+            Some(("facebook:reel", "Gone: for good"))
         );
         assert_eq!(
             tagged("ERROR: [instagram] Something with no id"),
@@ -1710,7 +1736,7 @@ mod tests {
     }
 
     /// Facebook names languages as places do ("en_US"), TikTok in three
-    /// letters ("eng-US"), and Twitch's replayed chat isn't captions.
+    /// letters ("eng-US"), and comments drawn over a video aren't captions.
     #[test]
     fn picks_captions_however_a_site_names_their_languages() {
         assert_eq!(
@@ -1725,7 +1751,6 @@ mod tests {
             pick_caption_lang(&info(&["spa-ES", "eng-US"], None), "en").as_deref(),
             Some("eng-US")
         );
-        assert_eq!(pick_caption_lang(&info(&["rechat"], None), "en"), None);
         assert_eq!(pick_caption_lang(&info(&["danmaku"], None), "en"), None);
     }
 

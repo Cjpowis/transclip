@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::platform::Platform;
+use crate::platform::{self, Platform};
 
 pub const NEW_ISSUE: &str = "https://github.com/Cjpowis/transclip/issues/new";
 
@@ -245,8 +245,8 @@ fn hide_links(s: &str) -> String {
     hide_bare_links(&out)
 }
 
-/// A word that's a link to a site Transclip names, written without its
-/// "https://": its address and a path after it.
+/// A word that's a link to a site Transclip names or refuses, written
+/// without its "https://": its address and a path after it.
 fn hide_bare_links(s: &str) -> String {
     s.split_inclusive(char::is_whitespace)
         .map(|word| {
@@ -254,7 +254,10 @@ fn hide_bare_links(s: &str) -> String {
             let inner = link.trim_matches(|c: char| "'\"()<>[],;".contains(c));
             let host = inner.split('/').next().unwrap_or("");
             let has_path = inner.len() > host.len() + 1;
-            if has_path && Platform::from_host(&host.to_ascii_lowercase()).is_some() {
+            let host = host.to_ascii_lowercase();
+            let known =
+                Platform::from_host(&host).is_some() || platform::refused_host(&host).is_some();
+            if has_path && known {
                 format!("{}{space}", link.replace(inner, "(link)"))
             } else {
                 word.to_string()
@@ -264,7 +267,7 @@ fn hide_bare_links(s: &str) -> String {
 }
 
 /// yt-dlp names the video in its messages, after the name of the part of it
-/// that reads the site: "[youtube] dQw4w9WgXcQ: …", "[vimeo] 76979871: …",
+/// that reads the site: "[youtube] dQw4w9WgXcQ: …", "[Reddit] 1abcde: …",
 /// "[TikTok] 7106594312292453675: …". A playlist or an account is named after
 /// a name of its own: "[youtube:tab] PL…: …", "[youtube:tab] @someone: …"
 /// (audit C12), "[tiktok:user] @someone: …". What yt-dlp says itself
@@ -446,8 +449,8 @@ mod tests {
     fn leaves_out_every_sites_ids() {
         for (said, left) in [
             (
-                "yt-dlp couldn't read that link: [vimeo] 76979871: This video is private",
-                "yt-dlp couldn't read that link: [vimeo] (id): This video is private",
+                "yt-dlp couldn't read that link: [facebook] 1234567890123456: This video is private",
+                "yt-dlp couldn't read that link: [facebook] (id): This video is private",
             ),
             (
                 "[TikTok] 7106594312292453675: Video not available, status code 10204",
@@ -470,12 +473,12 @@ mod tests {
                 "[Reddit] (id): No media found",
             ),
             (
-                "[dailymotion] x8abcde: Video geo-restricted by the owner",
-                "[dailymotion] (id): Video geo-restricted by the owner",
+                "[BiliBili] BV1xx411c7mD: Video geo-restricted by the owner",
+                "[BiliBili] (id): Video geo-restricted by the owner",
             ),
             (
-                "[twitch:vod] v1234567890: This video is only available for subscribers",
-                "[twitch:vod] (id): This video is only available for subscribers",
+                "[facebook:reel] 1234567890123456: This reel is only available to friends",
+                "[facebook:reel] (id): This reel is only available to friends",
             ),
             (
                 "[tiktok:user] @someone.else_99: This account is private",
@@ -527,6 +530,11 @@ mod tests {
                 None
             ),
             "couldn't read (link), nor ((link)) or '(link)'"
+        );
+        // Nor those to a site Transclip refuses.
+        assert_eq!(
+            scrub_with("from vimeo.com/76979871 and twitch.tv/videos/1", None),
+            "from (link) and (link)"
         );
         for kept in [
             "x.com and tiktok.com are sites",
