@@ -9,10 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
+use crate::platform::{self, Platform, Site};
 use crate::show::{Show, Stage};
 
 #[derive(Deserialize, Debug)]
 pub struct VideoInfo {
+    /// The extractor's id for the video: text, but other sites may give a
+    /// number.
+    pub id: Option<serde_json::Value>,
+    /// The key of the part of yt-dlp that read it: "Youtube", "TikTok",
+    /// "Generic" for a file or a page it only looked through.
+    pub extractor_key: Option<String>,
     pub title: Option<String>,
     pub channel: Option<String>,
     /// Text from YouTube, but other sites may give anything.
@@ -23,14 +30,26 @@ pub struct VideoInfo {
     pub webpage_url: Option<String>,
     /// Captions uploaded with the video, made by a person or not.
     pub subtitles: Option<HashMap<String, serde_json::Value>>,
-    /// YouTube's automatic transcripts. The video's own language is listed
-    /// as e.g. "en-orig"; the other languages are machine translations.
+    /// The site's automatic transcripts. YouTube lists the video's own
+    /// language as e.g. "en-orig"; its other languages are machine
+    /// translations.
     pub automatic_captions: Option<HashMap<String, serde_json::Value>>,
     #[serde(rename = "_type")]
     pub kind: Option<String>,
     /// "is_live" and "is_upcoming" are streams with nothing to transcribe yet.
     pub live_status: Option<String>,
     pub chapters: Option<Vec<ChapterInfo>>,
+}
+
+impl VideoInfo {
+    /// The extractor's id for the video, as text.
+    pub fn id(&self) -> Option<String> {
+        match self.id.as_ref()? {
+            serde_json::Value::String(id) => Some(id.clone()),
+            serde_json::Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -95,7 +114,7 @@ fn not_found(e: std::io::Error) -> anyhow::Error {
     }
 }
 
-/// A yt-dlp failure. YouTube changes often and yt-dlp's fixes follow within
+/// A yt-dlp failure. Sites change often and yt-dlp's fixes follow within
 /// days, so if the installed yt-dlp is more than a week old, say so and give
 /// the command that updates it the way it was installed.
 fn failed(msg: impl std::fmt::Display, stderr: &str) -> anyhow::Error {
@@ -131,8 +150,15 @@ fn update_hint(stderr: &str) -> Option<String> {
     if age < 7 {
         return None;
     }
+    // The site, if the error says which.
+    let site = errors(stderr)
+        .find_map(|line| tagged(line).and_then(|(tag, _)| Platform::from_extractor(tag)))
+        .map_or_else(
+            || "sites change".to_string(),
+            |p| format!("{} changes", p.name()),
+        );
     Some(format!(
-        "Your yt-dlp {when}, and YouTube changes often. Try updating it: {}",
+        "Your yt-dlp {when}, and {site} often. Try updating it: {}",
         update_command_for(&real, interpreter(&real).as_deref())
     ))
 }
@@ -140,7 +166,7 @@ fn update_hint(stderr: &str) -> Option<String> {
 /// Errors about the video itself, or about the connection, which a newer
 /// yt-dlp wouldn't fix.
 fn not_a_yt_dlp_problem(stderr: &str) -> bool {
-    const SIGNS: [&str; 21] = [
+    const SIGNS: [&str; 31] = [
         "http error 429",
         "too many requests",
         "private video",
@@ -162,6 +188,17 @@ fn not_a_yt_dlp_problem(stderr: &str) -> bool {
         "name or service not known",
         "network is unreachable",
         "timed out",
+        // Other sites' reasons.
+        "registered users",
+        "login required",
+        "log in",
+        "logged in",
+        "requires authentication",
+        "geo restriction",
+        "geo-restricted",
+        "not available from your location",
+        "password",
+        "is private",
     ];
     let s = stderr.to_lowercase();
     SIGNS.iter().any(|sign| s.contains(sign))
@@ -302,21 +339,42 @@ fn stopped_or_on(status: std::process::ExitStatus, stderr: &[u8]) {
 }
 
 /// The last couple of meaningful lines of yt-dlp's error output, without
-/// control codes: it can repeat what a web server said.
+/// control codes: it can repeat what a web server said. Nor with yt-dlp's
+/// advice on signing in, which Transclip doesn't do.
 fn last_lines(b: &[u8]) -> String {
     let s = crate::text::strip_controls(&String::from_utf8_lossy(b));
-    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = s
+        .lines()
+        .map(|l| without_sign_in_advice(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
     let tail = &lines[lines.len().saturating_sub(2)..];
     tail.join(" / ").replace("ERROR: ", "")
 }
 
-/// yt-dlp worked but saved no json3 file, as when it fell back to another
-/// format: asking again gets the same answer.
-pub fn nothing_saved(e: &anyhow::Error) -> bool {
-    format!("{e:#}").starts_with("no json3")
+/// A line of yt-dlp's without its advice on signing in ("Use
+/// --cookies-from-browser or --cookies for the authentication. See …"),
+/// which would have Transclip's users hand it their browser's cookies.
+fn without_sign_in_advice(line: &str) -> &str {
+    let lower = line.to_ascii_lowercase();
+    let advice = ["use --cookies", "use --username", "--cookies-from-browser"]
+        .iter()
+        .filter_map(|sign| lower.find(sign))
+        .min();
+    match advice {
+        Some(at) => line[..at].trim_end(),
+        None => line,
+    }
 }
 
-/// YouTube refused the request for coming too often (HTTP 429).
+/// yt-dlp worked but saved no file of captions that can be read, as when it
+/// fell back to another format: asking again gets the same answer.
+pub fn nothing_saved(e: &anyhow::Error) -> bool {
+    let e = format!("{e:#}");
+    e.starts_with("no json3") || e.starts_with("no usable")
+}
+
+/// The site refused the request for coming too often (HTTP 429).
 pub fn too_many_requests(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}").to_lowercase();
     s.contains("http error 429") || s.contains("too many requests")
@@ -415,20 +473,191 @@ const REFUSING_US: [&str; 8] = [
     "on this device",
 ];
 
-/// The plain answer to what yt-dlp says about a video YouTube won't play to
-/// us. None if it's something going wrong.
+/// The plain answer when yt-dlp can't read a link at all: it isn't to a
+/// site yt-dlp knows, and there's no video on the page.
+pub const UNSUPPORTED: &str = "Transclip can't find a video at that link.";
+
+/// What other sites say about a video they won't play to us (in lower case),
+/// and the plain answer to each, the first that fits. `{site}` is the site's
+/// name, or "That site".
+const SITE_ANSWERS: &[(&[&str], &str)] = &[
+    (
+        &[
+            "not available from your location",
+            "geo restriction",
+            "geo-restricted",
+            "not available in your country",
+            "not available in your region",
+        ],
+        "That video isn't available in your country.",
+    ),
+    (&["private"], "That video is private."),
+    (&["password"], "That video needs a password."),
+    (
+        &["subscribers", "subscription"],
+        "That video is only for the channel's subscribers.",
+    ),
+    // Before signing in in general: it's said with it ("age-restricted and
+    // requires authentication").
+    (
+        &["age-restricted", "age restricted"],
+        "{site} only shows that video to signed-in adults, and Transclip doesn't sign in.",
+    ),
+    (
+        &[
+            "registered users",
+            "login required",
+            "log in",
+            "logged in",
+            "logged-in",
+            "sign in",
+            "signed in",
+            "authentication",
+            "--cookies",
+        ],
+        "{site} only shows that video to people who are signed in, and Transclip doesn't sign in.",
+    ),
+    (
+        &[
+            "no video could be found",
+            "no video was found",
+            "no media found",
+            "does not contain any video",
+        ],
+        "There's no video at that link.",
+    ),
+    (
+        &[
+            "has been removed",
+            "been deleted",
+            "no longer available",
+            "does not exist",
+            "doesn't exist",
+            "not found",
+            "404",
+            "unavailable",
+            "not available",
+        ],
+        "That video has been removed, or isn't there.",
+    ),
+];
+
+/// What yt-dlp says (in lower case) when Facebook shows someone who isn't
+/// signed in no video at a link: it's the same for one that was deleted, one
+/// made private, and one only signed-in people may see. It ends by asking
+/// for a bug report, which would otherwise make it look like yt-dlp going
+/// wrong (see `NOT_THE_VIDEO`).
+const FACEBOOK_SHOWED_NONE: &str = "no video found. check if this post is accessible";
+
+/// The plain answer to that.
+const FACEBOOK_NO_VIDEO: &str = "Facebook didn't show a video at that link. It may have been deleted or made private, or need signing in, which Transclip doesn't do.";
+
+/// Not about the video: the site refusing us for now (asked too often, say),
+/// or yt-dlp not making sense of it. What's said might also fit one of the
+/// answers above.
+const NOT_THE_VIDEO: [&str; 9] = [
+    "429",
+    "too many requests",
+    "try again later",
+    "captcha",
+    "not a bot",
+    "requested format",
+    "formats found",
+    "unable to extract",
+    "please report",
+];
+
+/// The lines of yt-dlp's error output that are errors.
+fn errors(stderr: &str) -> impl Iterator<Item = &str> {
+    stderr
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with("ERROR: "))
+}
+
+/// An error about a video from one of yt-dlp's extractors, in parts: its name
+/// ("instagram", "facebook:reel"), and what it says after the video's id, if it
+/// gives one: "ERROR: [instagram] C1a2B3c4D5e: Requested content is not
+/// available".
+fn tagged(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("ERROR: [")?;
+    let (tag, said) = rest.split_once("] ")?;
+    if tag.is_empty() || tag.contains(char::is_whitespace) {
+        return None;
+    }
+    let reason = said.split_once(": ").map_or(said, |(_, reason)| reason);
+    Some((tag, reason))
+}
+
+/// The plain answer to what yt-dlp says about a video a site won't play to
+/// us, or a link it can't read. None if it's something going wrong.
 fn plain_answer(stderr: &str) -> Option<String> {
     let stderr = crate::text::strip_controls(stderr);
-    // Only YouTube's own reason about a video, not a link repeated back.
-    let said = stderr
-        .lines()
-        .find(|l| l.trim_start().starts_with("ERROR: [youtube] "))?
-        .replace('’', "'");
+    if errors(&stderr).any(|l| l.to_ascii_lowercase().contains("unsupported url: ")) {
+        return Some(UNSUPPORTED.to_string());
+    }
+    // A site Transclip doesn't get videos from, that another link led to.
+    if let Some(answer) = errors(&stderr)
+        .find_map(|line| tagged(line).and_then(|(tag, _)| platform::refused_extractor(tag)))
+    {
+        return Some(answer.to_string());
+    }
+    // Only a site's own reason about a video, not a link repeated back.
+    if let Some(said) = errors(&stderr).find(|l| l.starts_with("ERROR: [youtube] ")) {
+        return youtube_answer(&said.replace('’', "'"));
+    }
+    errors(&stderr).find_map(|line| {
+        let (tag, reason) = tagged(line)?;
+        site_answer(tag, reason)
+    })
+}
+
+/// A plain answer to what yt-dlp said (`stderr`). Facebook showing no video
+/// is also what a yt-dlp too old for Facebook's pages gets, so with that
+/// answer goes the advice to update one more than a week old.
+fn answered(answer: String, stderr: &str) -> anyhow::Error {
+    // Only then: finding out how old yt-dlp is means running it again.
+    let hint = (answer == FACEBOOK_NO_VIDEO)
+        .then(|| update_hint(stderr))
+        .flatten();
+    match hint {
+        Some(hint) => crate::plain(format!("{answer}\n  {hint}")),
+        None => crate::plain(answer),
+    }
+}
+
+/// The plain answer to what another site says about a video, by the
+/// extractor that read it. Not for a page yt-dlp only looked through (the
+/// generic extractor), whose words may be anything, nor for YouTube, whose
+/// own are known (`youtube_answer`).
+fn site_answer(tag: &str, reason: &str) -> Option<String> {
+    let platform = Platform::from_extractor(tag);
+    if tag.eq_ignore_ascii_case("generic") || platform == Some(Platform::YouTube) {
+        return None;
+    }
+    let lower = reason.to_ascii_lowercase().replace('’', "'");
+    if platform == Some(Platform::Facebook) && lower.starts_with(FACEBOOK_SHOWED_NONE) {
+        return Some(FACEBOOK_NO_VIDEO.to_string());
+    }
+    if NOT_THE_VIDEO.iter().any(|sign| lower.contains(sign)) {
+        return None;
+    }
+    let (_, answer) = SITE_ANSWERS
+        .iter()
+        .find(|(signs, _)| signs.iter().any(|sign| lower.contains(sign)))?;
+    let site = platform.map_or("That site", Platform::name);
+    Some(answer.replace("{site}", site))
+}
+
+/// The plain answer to what yt-dlp says about a video YouTube won't play to
+/// us (its line of error output, the first with "[youtube]"). None if it's
+/// something going wrong.
+fn youtube_answer(said: &str) -> Option<String> {
     let lower = said.to_ascii_lowercase();
     if REFUSING_US.iter().any(|sign| lower.contains(sign)) {
         return None;
     }
-    if let Some(place) = not_shown_in(&said, &lower) {
+    if let Some(place) = not_shown_in(said, &lower) {
         return Some(format!("That video isn't available in {place}."));
     }
     if let Some((_, answer)) = ANSWERS.iter().find(|(sign, _)| lower.contains(sign)) {
@@ -481,7 +710,7 @@ pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Some(answer) = plain_answer(&stderr) {
-            return Err(crate::plain(answer));
+            return Err(answered(answer, &stderr));
         }
         return Err(failed(
             format!(
@@ -495,51 +724,103 @@ pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
     Ok((info, out.stdout))
 }
 
+/// Tracks that aren't captions: a chat replayed beside the video (YouTube's
+/// "live_chat") and comments drawn over it ("danmaku").
+const NOT_CAPTIONS: [&str; 2] = ["live_chat", "danmaku"];
+
 /// Pick an uploaded caption track: the wanted language first (exact, then
 /// regional variants like en-GB), then the video's own language, or English
 /// when that isn't known.
 pub fn pick_caption_lang(info: &VideoInfo, want: &str) -> Option<String> {
-    let subs = info.subtitles.as_ref()?;
-    let keys: Vec<&String> = subs.keys().filter(|k| k.as_str() != "live_chat").collect();
-    let find = |base: &str| -> Option<String> {
-        if let Some(k) = keys.iter().find(|k| k.as_str() == base) {
+    pick_track(info.subtitles.as_ref()?, info.language.as_deref(), want)
+}
+
+/// The same, among any `tracks`, for a video in `video_lang`.
+fn pick_track(
+    tracks: &HashMap<String, serde_json::Value>,
+    video_lang: Option<&str>,
+    want: &str,
+) -> Option<String> {
+    let keys: Vec<&String> = tracks
+        .keys()
+        .filter(|k| !NOT_CAPTIONS.contains(&k.as_str()))
+        .collect();
+    // Exactly, or else the first in the same language: "en-GB", "en_US" or
+    // "eng-US" for "en", and YouTube's own codes, like "iw" for Hebrew ("he").
+    let find = |lang: &str| -> Option<String> {
+        if let Some(k) = keys.iter().find(|k| k.as_str() == lang) {
             return Some((*k).clone());
         }
-        let prefix = format!("{base}-");
+        let base = base_lang(lang);
         let mut variants: Vec<&String> = keys
             .iter()
             .copied()
-            .filter(|k| k.starts_with(&prefix))
+            .filter(|k| base_lang(k) == base)
             .collect();
         variants.sort();
         variants.first().map(|k| (*k).clone())
     };
-    // In YouTube's own codes too, like "iw" for Hebrew ("he").
-    let yt_want = base_lang(want);
-    let found = find(want).or_else(|| {
-        if yt_want == want {
-            None
-        } else {
-            find(&yt_want)
-        }
-    });
-    found.or_else(|| match info.language.as_deref() {
+    let wanted = base_lang(want);
+    find(want).or_else(|| match video_lang {
         Some(lang) => {
             let base = base_lang(lang);
-            if base == yt_want { None } else { find(&base) }
+            if base == wanted { None } else { find(&base) }
         }
         // With no language to go on, English captions uploaded
         // with the video come before this Mac's model, which only does
         // English anyway.
-        None if yt_want != "en" => find("en"),
+        None if wanted != "en" => find("en"),
         None => None,
     })
 }
 
-pub fn download_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf> {
+/// The files of captions asked for. YouTube's are json3, which says how its
+/// automatic transcripts roll up a line at a time; other sites' are WebVTT
+/// or SRT, whichever the site has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Captions {
+    Json3,
+    Text,
+}
+
+impl Captions {
+    pub fn for_site(site: &Site) -> Captions {
+        if site.is_youtube() {
+            Captions::Json3
+        } else {
+            Captions::Text
+        }
+    }
+
+    /// As yt-dlp is asked for them.
+    fn asked(self) -> &'static str {
+        match self {
+            Captions::Json3 => "json3",
+            Captions::Text => "vtt/srt/best",
+        }
+    }
+
+    /// Whether a file of this name can be read.
+    fn readable(self, name: &str) -> bool {
+        match self {
+            Captions::Json3 => name.ends_with(".json3"),
+            Captions::Text => name.ends_with(".vtt") || name.ends_with(".srt"),
+        }
+    }
+
+    /// What's said when none that can be read was saved.
+    fn none_saved(self, what: &str) -> anyhow::Error {
+        match self {
+            Captions::Json3 => anyhow!("no json3 {what} saved"),
+            Captions::Text => anyhow!("no usable {what} saved"),
+        }
+    }
+}
+
+pub fn download_captions(from: Origin, lang: &str, dir: &Path, kind: Captions) -> Result<PathBuf> {
     let mut cmd = yt_dlp()?;
     cmd.args(["--skip-download", "--write-subs", "--sub-langs", lang])
-        .args(["--sub-format", "json3", "-o"])
+        .args(["--sub-format", kind.asked(), "-o"])
         .arg(dir.join("captions.%(ext)s"));
     from.add_to(&mut cmd);
     let out = cmd.output().map_err(not_found)?;
@@ -547,8 +828,8 @@ pub fn download_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf
     if !out.status.success() {
         bail!("{}", last_lines(&out.stderr));
     }
-    find_file(dir, "captions.", |n| n.ends_with(".json3"))
-        .ok_or_else(|| anyhow!("no json3 captions were saved"))
+    find_file(dir, "captions.", |n| kind.readable(n))
+        .ok_or_else(|| kind.none_saved("captions were"))
 }
 
 /// Pick YouTube's automatic transcript in the language the video is spoken
@@ -561,8 +842,29 @@ pub fn download_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf
 /// lone "-orig" is taken, and of several only one in the wanted language is
 /// trusted. Falls back to the wanted language when nothing is marked
 /// "-orig".
-pub fn pick_auto_caption_lang(info: &VideoInfo, want: &str) -> Option<String> {
+///
+/// Other sites mark nothing so: theirs is picked as captions are. But
+/// Facebook makes its automatic transcript from what's said, so a lone one
+/// is in the video's own language, as an "-orig" is, though Facebook
+/// doesn't say which that is: taken rather than this Mac's model, which only
+/// knows English. (yt-dlp files every track of a past live broadcast as
+/// automatic, and doesn't say it was one, so there a lone track could be
+/// one the uploader added in another language: rare, and its language is
+/// shown with the transcript.)
+pub fn pick_auto_caption_lang(info: &VideoInfo, want: &str, site: &Site) -> Option<String> {
     let auto = info.automatic_captions.as_ref()?;
+    if !site.is_youtube() {
+        let picked = pick_track(auto, info.language.as_deref(), want);
+        let mut tracks = auto.keys().filter(|k| !NOT_CAPTIONS.contains(&k.as_str()));
+        let lone = match (tracks.next(), tracks.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        };
+        return match site {
+            Site::Known(Platform::Facebook) => picked.or(lone),
+            _ => picked,
+        };
+    }
     let mut originals: Vec<&str> = auto
         .keys()
         .filter_map(|k| k.strip_suffix("-orig"))
@@ -593,24 +895,51 @@ fn matching<'a>(langs: &[&'a str], lang: &str) -> Option<&'a str> {
 
 /// A language without its region or script, in the codes YouTube uses for
 /// transcripts: "zh" for "zh-Hans", and the older "iw" for Hebrew ("he")
-/// and "no" for Norwegian ("nb").
-fn base_lang(code: &str) -> String {
+/// and "no" for Norwegian ("nb"). The three-letter codes some sites use
+/// ("eng-US" on TikTok) are made two for the languages most spoken.
+pub fn base_lang(code: &str) -> String {
     let base = code
         .split(['-', '_'])
         .next()
         .unwrap_or(code)
         .to_ascii_lowercase();
-    match base.as_str() {
-        "he" => "iw".to_string(),
-        "nb" => "no".to_string(),
-        _ => base,
-    }
+    let two = match base.as_str() {
+        "he" => "iw",
+        "nb" => "no",
+        "eng" => "en",
+        "spa" => "es",
+        "fra" | "fre" => "fr",
+        "deu" | "ger" => "de",
+        "ita" => "it",
+        "por" => "pt",
+        "rus" => "ru",
+        "jpn" => "ja",
+        "kor" => "ko",
+        "zho" | "chi" | "cmn" => "zh",
+        "ara" => "ar",
+        "hin" => "hi",
+        "ind" => "id",
+        "tur" => "tr",
+        "vie" => "vi",
+        "tha" => "th",
+        "nld" | "dut" => "nl",
+        "pol" => "pl",
+        "ukr" => "uk",
+        "swe" => "sv",
+        _ => return base,
+    };
+    two.to_string()
 }
 
-pub fn download_auto_captions(from: Origin, lang: &str, dir: &Path) -> Result<PathBuf> {
+pub fn download_auto_captions(
+    from: Origin,
+    lang: &str,
+    dir: &Path,
+    kind: Captions,
+) -> Result<PathBuf> {
     let mut cmd = yt_dlp()?;
     cmd.args(["--skip-download", "--write-auto-subs", "--sub-langs", lang])
-        .args(["--sub-format", "json3", "-o"])
+        .args(["--sub-format", kind.asked(), "-o"])
         .arg(dir.join("auto.%(ext)s"));
     from.add_to(&mut cmd);
     let out = cmd.output().map_err(not_found)?;
@@ -618,26 +947,234 @@ pub fn download_auto_captions(from: Origin, lang: &str, dir: &Path) -> Result<Pa
     if !out.status.success() {
         bail!("{}", last_lines(&out.stderr));
     }
-    find_file(dir, "auto.", |n| n.ends_with(".json3"))
-        .ok_or_else(|| anyhow!("no json3 transcript was saved"))
+    find_file(dir, "auto.", |n| kind.readable(n)).ok_or_else(|| kind.none_saved("transcript was"))
 }
 
-/// Download the smallest audio-only stream, showing size and speed as it goes.
+/// A Facebook video's title, from the title yt-dlp reads off its page. For
+/// many videos Facebook puts how many have watched and reacted first, and
+/// the Page's name last ("996K views · 38K reactions | A title | Page"):
+/// neither is the title, and the counts change from one look to the next.
+/// The Page's name only goes after counts, and only when it's `page`, which
+/// is shown beside the title anyway. Anything else is left as it is.
+pub fn facebook_title<'a>(title: &'a str, page: Option<&str>) -> &'a str {
+    let Some((counts, rest)) = title.split_once(" | ") else {
+        return title;
+    };
+    if rest.trim().is_empty() || !counts.split(" · ").all(is_count) {
+        return title;
+    }
+    let without = match (rest.rsplit_once(" | "), page) {
+        (Some((before, last)), Some(page)) if last.trim() == page.trim() => before,
+        _ => rest,
+    };
+    // Nothing left of it: as it was, rather than no title.
+    if without.trim().is_empty() {
+        title
+    } else {
+        without
+    }
+}
+
+/// "996K views", "1 reaction", "1,234 plays" and the like.
+fn is_count(s: &str) -> bool {
+    let Some((number, what)) = s.split_once(' ') else {
+        return false;
+    };
+    let number = number.strip_suffix(['K', 'M', 'B']).unwrap_or(number);
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && number
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+        && matches!(
+            what,
+            "view"
+                | "views"
+                | "reaction"
+                | "reactions"
+                | "comment"
+                | "comments"
+                | "share"
+                | "shares"
+                | "play"
+                | "plays"
+        )
+}
+
+/// Which of a video's streams to download for listening to, as yt-dlp's
+/// format (`-f`) and its order of preference (`-S`).
 ///
 /// The model only hears 16 kHz mono, so the top-quality track is wasted
 /// download. We pick the original-language track (not a dubbed one), prefer
 /// Opus because it holds speech up well at low bitrates, then take the
 /// lowest bitrate: on YouTube that's format 249, about 50 kbps, roughly a
 /// third the size of the default.
-pub fn download_audio(from: Origin, dir: &Path, show: &Show) -> Result<PathBuf> {
+///
+/// Facebook's were chosen by looking at the streams of about 40 public
+/// videos and having Parakeet transcribe each stream of 16 of them, on the
+/// owner's Mac (18 December 2026):
+///
+/// - Most have one track of only sound, HE-AAC at 45-91 kbps. It's taken
+///   first: 9 to 28 times smaller than "hd", and its transcripts came
+///   within a few words in a hundred of hd's, with neither more often
+///   right. A higher bitrate wasn't better.
+/// - Facebook also makes 20-32 kbps encodes, and at 20 kbps the speech was
+///   lost entirely. So a track of only sound under 32 kbps, or one that
+///   can't carry 16 kHz, is passed over for "hd" (and taken only if there's
+///   nothing else), and of several tracks the smallest at 48 kbps or more
+///   is taken (`+abr:48`: one below that only if none reaches it).
+/// - Some (a third of those reached by share links) have no track of only
+///   sound, just "sd" and "hd" with pictures, which yt-dlp knows nothing
+///   more about. Their sound is a separate encode in each. So sd's own
+///   sound is read from its file's header first (`sd_will_do`): taken when
+///   it's as good as a track of only sound has to be (32 kbps and 16 kHz),
+///   as sd is 2 to 13 times smaller than hd and its transcripts came within
+///   1.5% of hd's (seen on 18 more videos, 18 December 2026). sd at 20 kbps,
+///   as about half are, lost 8-78% of the words, so then hd is asked for by
+///   name, as when sd's sound couldn't be read. Without hd, the rest go as
+///   before: the smallest with pictures and sound.
+///
+/// Sites not enabled here keep what they had.
+pub fn audio_choice(site: &Site) -> (&'static str, &'static str) {
+    match site {
+        _ if site.is_youtube() => ("ba/b", "lang,acodec:opus,+abr"),
+        Site::Known(Platform::Facebook) => (
+            "ba[asr>=?16000][abr>=?32]/hd/b/ba",
+            "lang,acodec:opus,+abr:48,+res,+size",
+        ),
+        _ => ("ba/b", "lang,acodec:opus,+abr,+res,+size"),
+    }
+}
+
+/// One of a video's streams, as the lookup lists it.
+#[derive(Deserialize, Debug, Default)]
+struct Format {
+    format_id: Option<String>,
+    url: Option<String>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    abr: Option<f64>,
+    asr: Option<f64>,
+}
+
+/// What a stream's file says of its sound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sound {
+    kbps: f64,
+    hz: u32,
+}
+
+/// Whether a Facebook video's "sd" is the stream to listen to: when it has no
+/// track of only sound good enough for speech (as `audio_choice` asks:
+/// 32 kbps and 16 kHz, or not saying), and `hear` finds sd's own sound is
+/// that good. ffprobe gives a 32 kbps encode as 31.8-32, so 30 is the bar.
+fn sd_will_do(formats: &[Format], hear: impl FnOnce(&str) -> Option<Sound>) -> bool {
+    let only_sound = |f: &&Format| {
+        f.vcodec.as_deref() == Some("none") && f.acodec.as_deref().is_some_and(|a| a != "none")
+    };
+    let good_enough = |f: &&Format| {
+        f.asr.is_none_or(|hz| hz >= 16_000.0) && f.abr.is_none_or(|kbps| kbps >= 32.0)
+    };
+    if formats.iter().filter(only_sound).any(|f| good_enough(&f)) {
+        return false;
+    }
+    let Some(url) = formats
+        .iter()
+        .find(|f| f.format_id.as_deref() == Some("sd"))
+        .and_then(|f| f.url.as_deref())
+    else {
+        return false;
+    };
+    hear(url).is_some_and(|sound| sound.kbps >= 30.0 && sound.hz >= 16_000)
+}
+
+/// The streams the saved lookup lists, or none if it can't be read.
+fn formats_in(lookup: &Path) -> Vec<Format> {
+    #[derive(Deserialize, Default)]
+    struct Listed {
+        #[serde(default)]
+        formats: Vec<Format>,
+    }
+    std::fs::read(lookup)
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Listed>(&json).ok())
+        .unwrap_or_default()
+        .formats
+}
+
+/// Whether ffprobe may be given `url`: only https. The address is from the
+/// internet, and ffprobe, unlike yt-dlp, would read a local file ("file:",
+/// "concat:") or take an address starting with "-" for an option.
+fn may_probe(url: &str) -> bool {
+    url.starts_with("https://")
+}
+
+/// The sound in the file at `url`, from its header, read by ffprobe (which
+/// comes with ffmpeg). None if it can't be read, ffprobe isn't there, or a
+/// read waits more than 15 seconds: then `audio_choice` decides as before.
+fn sound_of(url: &str) -> Option<Sound> {
+    if !may_probe(url) {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Probe {
+        streams: Vec<Stream>,
+    }
+    #[derive(Deserialize)]
+    struct Stream {
+        bit_rate: Option<String>,
+        sample_rate: Option<String>,
+    }
+    let out = crate::program::command("ffprobe")
+        .ok()?
+        .args([
+            "-v",
+            "error",
+            "-rw_timeout",
+            "15000000",
+            "-select_streams",
+            "a:0",
+        ])
+        .args([
+            "-show_entries",
+            "stream=bit_rate,sample_rate",
+            "-of",
+            "json",
+        ])
+        .args(["-protocol_whitelist", "https,tls,tcp", "-i"])
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    crate::cleanup::after_helper(out.status, false);
+    if !out.status.success() {
+        return None;
+    }
+    let probe: Probe = serde_json::from_slice(&out.stdout).ok()?;
+    let stream = probe.streams.first()?;
+    Some(Sound {
+        kbps: stream.bit_rate.as_deref()?.parse::<f64>().ok()? / 1000.0,
+        hz: stream.sample_rate.as_deref()?.parse().ok()?,
+    })
+}
+
+/// Download the stream `audio_choice` picks (or a Facebook video's "sd", see
+/// `sd_will_do`), showing size and speed as it goes.
+pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Result<PathBuf> {
     const TEMPLATE: &str = "download:YTT|%(progress.downloaded_bytes)s|%(progress.total_bytes)s\
                             |%(progress.total_bytes_estimate)s|%(progress.speed)s";
+    let (mut format, sort) = audio_choice(site);
+    if *site == Site::Known(Platform::Facebook)
+        && let Origin::Lookup(lookup) = from
+        && sd_will_do(&formats_in(lookup), sound_of)
+    {
+        format = "sd";
+    }
     let mut cmd = yt_dlp()?;
     cmd.args([
         "-f",
-        "ba/b",
+        format,
         "-S",
-        "lang,acodec:opus,+abr",
+        sort,
         "--newline",
         "--progress-template",
         TEMPLATE,
@@ -685,9 +1222,9 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show) -> Result<PathBuf> 
     stopped_or_on(status, err.as_bytes());
     if !status.success() {
         show.clear();
-        // YouTube can say so here too, when the video is looked up afresh.
+        // The site can say so here too, when the video is looked up afresh.
         if let Some(answer) = plain_answer(&err) {
-            return Err(crate::plain(answer));
+            return Err(answered(answer, &err));
         }
         return Err(failed(
             format!(
@@ -727,6 +1264,10 @@ fn find_file(dir: &Path, prefix: &str, ok: impl Fn(&str) -> bool) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn youtube() -> Site {
+        Site::Known(Platform::YouTube)
+    }
 
     #[test]
     fn a_mix_link_gives_the_video_it_starts_from() {
@@ -770,6 +1311,8 @@ mod tests {
 
     fn info(langs: &[&str], video_lang: Option<&str>) -> VideoInfo {
         VideoInfo {
+            id: None,
+            extractor_key: None,
             channel_id: None,
             title: None,
             channel: None,
@@ -1173,27 +1716,35 @@ mod tests {
     #[test]
     fn picks_the_original_language_transcript_not_a_translation() {
         assert_eq!(
-            pick_auto_caption_lang(&auto(&["de", "en", "en-orig", "fr"]), "en").as_deref(),
+            pick_auto_caption_lang(&auto(&["de", "en", "en-orig", "fr"]), "en", &youtube())
+                .as_deref(),
             Some("en-orig")
         );
         assert_eq!(
-            pick_auto_caption_lang(&auto(&["en", "fr", "fr-orig"]), "en").as_deref(),
+            pick_auto_caption_lang(&auto(&["en", "fr", "fr-orig"]), "en", &youtube()).as_deref(),
             Some("fr-orig")
         );
         assert_eq!(
-            pick_auto_caption_lang(&auto(&["de", "en"]), "en").as_deref(),
+            pick_auto_caption_lang(&auto(&["de", "en"]), "en", &youtube()).as_deref(),
             Some("en")
         );
-        assert_eq!(pick_auto_caption_lang(&auto(&["de"]), "en"), None);
-        assert_eq!(pick_auto_caption_lang(&info(&[], None), "en"), None);
-        // A lone original in another language than the video's audio is a
-        // dub's, so it isn't used.
         assert_eq!(
-            pick_auto_caption_lang(&auto_in(&["en", "es-orig"], Some("en")), "en"),
+            pick_auto_caption_lang(&auto(&["de"]), "en", &youtube()),
             None
         );
         assert_eq!(
-            pick_auto_caption_lang(&auto_in(&["en-orig"], Some("en-GB")), "fr").as_deref(),
+            pick_auto_caption_lang(&info(&[], None), "en", &youtube()),
+            None
+        );
+        // A lone original in another language than the video's audio is a
+        // dub's, so it isn't used.
+        assert_eq!(
+            pick_auto_caption_lang(&auto_in(&["en", "es-orig"], Some("en")), "en", &youtube()),
+            None
+        );
+        assert_eq!(
+            pick_auto_caption_lang(&auto_in(&["en-orig"], Some("en-GB")), "fr", &youtube())
+                .as_deref(),
             Some("en-orig")
         );
     }
@@ -1202,17 +1753,17 @@ mod tests {
     fn matches_languages_written_differently() {
         let zh = auto_in(&["ar-orig", "zh-Hans", "zh-Hans-orig"], Some("zh-CN"));
         assert_eq!(
-            pick_auto_caption_lang(&zh, "en").as_deref(),
+            pick_auto_caption_lang(&zh, "en", &youtube()).as_deref(),
             Some("zh-Hans-orig")
         );
         let he = auto_in(&["ar-orig", "iw-orig"], Some("he"));
         assert_eq!(
-            pick_auto_caption_lang(&he, "en").as_deref(),
+            pick_auto_caption_lang(&he, "en", &youtube()).as_deref(),
             Some("iw-orig")
         );
         let pt = auto_in(&["ar-orig", "pt-orig"], Some("pt-BR"));
         assert_eq!(
-            pick_auto_caption_lang(&pt, "en").as_deref(),
+            pick_auto_caption_lang(&pt, "en", &youtube()).as_deref(),
             Some("pt-orig")
         );
     }
@@ -1228,30 +1779,30 @@ mod tests {
         ];
         let video = auto_in(&dubbed, Some("en-US"));
         assert_eq!(
-            pick_auto_caption_lang(&video, "en").as_deref(),
+            pick_auto_caption_lang(&video, "en", &youtube()).as_deref(),
             Some("en-orig")
         );
         // Someone whose language is French still gets what was said.
         assert_eq!(
-            pick_auto_caption_lang(&video, "fr").as_deref(),
+            pick_auto_caption_lang(&video, "fr", &youtube()).as_deref(),
             Some("en-orig")
         );
         // An exact match wins over the language alone.
         let exact = auto_in(&["en-US-orig", "en-orig", "fr-orig"], Some("en-US"));
         assert_eq!(
-            pick_auto_caption_lang(&exact, "en").as_deref(),
+            pick_auto_caption_lang(&exact, "en", &youtube()).as_deref(),
             Some("en-US-orig")
         );
         // The video's language has no transcript: no dub is used instead.
         let missing = auto_in(&["ar-orig", "fr-orig"], Some("es"));
-        assert_eq!(pick_auto_caption_lang(&missing, "fr"), None);
+        assert_eq!(pick_auto_caption_lang(&missing, "fr", &youtube()), None);
         // Language unknown: only one in the wanted language is trusted.
         let unknown = auto(&dubbed);
         assert_eq!(
-            pick_auto_caption_lang(&unknown, "en").as_deref(),
+            pick_auto_caption_lang(&unknown, "en", &youtube()).as_deref(),
             Some("en-orig")
         );
-        assert_eq!(pick_auto_caption_lang(&unknown, "es"), None);
+        assert_eq!(pick_auto_caption_lang(&unknown, "es", &youtube()), None);
     }
 
     #[test]
@@ -1287,5 +1838,422 @@ mod tests {
             pick_caption_lang(&info(&["iw"], Some("he")), "en").as_deref(),
             Some("iw")
         );
+    }
+
+    fn site(platform: Platform) -> Site {
+        Site::Known(platform)
+    }
+
+    fn said(line: &str) -> Option<String> {
+        plain_answer(&format!("{line}\n"))
+    }
+
+    /// The words are each site's own, as yt-dlp 2026.12.12 passes them on.
+    #[test]
+    fn says_plainly_why_another_site_will_not_play_a_video() {
+        for (line, answer) in [
+            (
+                "ERROR: [instagram] C1a2B3c4D5e: Requested content is not available, rate-limit reached or login required. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies",
+                "Instagram only shows that video to people who are signed in, and Transclip doesn't sign in.",
+            ),
+            (
+                "ERROR: [facebook] 1234567890: This video is only available for registered users. Use --cookies-from-browser or --cookies for the authentication.",
+                "Facebook only shows that video to people who are signed in, and Transclip doesn't sign in.",
+            ),
+            (
+                "ERROR: [twitter] 1234567890123456789: NSFW tweet requires authentication. Use --cookies",
+                "X only shows that video to people who are signed in, and Transclip doesn't sign in.",
+            ),
+            (
+                "ERROR: [facebook] 1234567890123456: This video is private",
+                "That video is private.",
+            ),
+            (
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is protected by a password, use the --video-password option",
+                "That video needs a password.",
+            ),
+            (
+                "ERROR: [TikTok] 7106594312292453675: Video not available, status code 10204",
+                "That video has been removed, or isn't there.",
+            ),
+            (
+                "ERROR: [twitter] 1234567890123456789: Requested tweet is unavailable",
+                "That video has been removed, or isn't there.",
+            ),
+            (
+                "ERROR: [twitter] 1234567890123456789: No video could be found in this tweet",
+                "There's no video at that link.",
+            ),
+            (
+                "ERROR: [Reddit] 1abcde: Video geo-restricted by the owner",
+                "That video isn't available in your country.",
+            ),
+            (
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is not available from your location due to geo restriction",
+                "That video isn't available in your country.",
+            ),
+            (
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is only available for subscribers",
+                "That video is only for the channel's subscribers.",
+            ),
+            (
+                "ERROR: [BiliBili] BV1xx411c7mD: This video is only available for registered users",
+                "That site only shows that video to people who are signed in, and Transclip doesn't sign in.",
+            ),
+            (
+                "ERROR: Unsupported URL: https://example.com/a/page",
+                "Transclip can't find a video at that link.",
+            ),
+            (
+                "ERROR: [generic] Unsupported URL: https://example.com/a/private-page",
+                "Transclip can't find a video at that link.",
+            ),
+        ] {
+            assert_eq!(said(line).as_deref(), Some(answer), "{line}");
+        }
+    }
+
+    /// What Facebook said, through yt-dlp 2026.12.12, to a video that was
+    /// deleted, one that only signed-in people may see, and an id that was
+    /// never a video's (live, 18 December 2026): the same words for each.
+    /// They end by asking for a bug report, but nothing's gone wrong.
+    #[test]
+    fn facebook_showing_no_video_is_said_plainly() {
+        let line = "ERROR: [facebook] 3676516585958356: No video found. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Otherwise, if the post is accessible in browser without being logged-in, please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+        assert_eq!(
+            said(line).as_deref(),
+            Some(
+                "Facebook didn't show a video at that link. It may have been deleted or made private, or need signing in, which Transclip doesn't do."
+            )
+        );
+        // Not from another site's words, which may mean something else.
+        assert_eq!(
+            said(
+                "ERROR: [TikTok] 1: No video found. Check if this post is accessible; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues"
+            ),
+            None
+        );
+    }
+
+    /// A Reel Facebook only shows to signed-in adults, as it said live (18
+    /// December 2026): said as YouTube's are, not as any sign-in.
+    #[test]
+    fn an_age_restricted_video_is_said_to_be_for_signed_in_adults() {
+        let line = "ERROR: [facebook] 1388064706077874: This video is age-restricted and requires authentication. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies";
+        assert_eq!(
+            said(line).as_deref(),
+            Some(
+                "Facebook only shows that video to signed-in adults, and Transclip doesn't sign in."
+            )
+        );
+    }
+
+    /// Another link that leads to a site Transclip doesn't get videos from is
+    /// refused too, whatever that site says.
+    #[test]
+    fn a_site_transclip_does_not_get_videos_from_is_said_so() {
+        for (line, site) in [
+            ("ERROR: [vimeo] 76979871: This video is private", "Vimeo"),
+            (
+                "ERROR: [dailymotion] x8abcde: Video geo-restricted by the owner",
+                "Dailymotion",
+            ),
+            (
+                "ERROR: [twitch:vod] v1234567890: This video is only available for subscribers",
+                "Twitch",
+            ),
+        ] {
+            let answer = format!("Transclip doesn't get videos from {site}.");
+            assert_eq!(said(line), Some(answer), "{line}");
+        }
+    }
+
+    /// Something going wrong, or a site refusing us for now, isn't said to be
+    /// the video's fault.
+    #[test]
+    fn another_site_going_wrong_gets_no_plain_answer() {
+        for line in [
+            "ERROR: [instagram] C1a2B3c4D5e: HTTP Error 429: Too Many Requests",
+            "ERROR: [facebook] 1234567890123456: Requested format is not available. Use --list-formats for a list of available formats",
+            "ERROR: [TikTok] 7106594312292453675: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
+            "ERROR: [facebook] 1234567890: Cannot parse data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
+            "ERROR: [TikTok] 7106594312292453675: Unable to extract universal data for rehydration",
+            "ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found",
+            "ERROR: [generic] 'my private video' is not a valid URL",
+            "ERROR: [youtube:tab] PLx: The playlist does not exist.",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        ] {
+            assert_eq!(said(line), None, "{line}");
+        }
+    }
+
+    /// Transclip doesn't sign in, so it doesn't pass on yt-dlp's advice to
+    /// hand it your browser's cookies.
+    #[test]
+    fn what_yt_dlp_says_about_signing_in_is_left_out() {
+        let stderr = b"ERROR: [youtube] abc123XYZ_0: Sign in to confirm you\xe2\x80\x99re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies\n";
+        let got = last_lines(stderr);
+        assert_eq!(
+            got,
+            "[youtube] abc123XYZ_0: Sign in to confirm you\u{2019}re not a bot."
+        );
+        assert!(!got.contains("cookies"), "{got}");
+        assert_eq!(
+            without_sign_in_advice("[x] 1: Login required. Use --username and --password"),
+            "[x] 1: Login required."
+        );
+        assert_eq!(
+            without_sign_in_advice("[x] 1: Something"),
+            "[x] 1: Something"
+        );
+    }
+
+    #[test]
+    fn an_error_says_which_extractor_it_is_from() {
+        assert_eq!(
+            tagged("ERROR: [facebook:reel] 1: Gone: for good"),
+            Some(("facebook:reel", "Gone: for good"))
+        );
+        assert_eq!(
+            tagged("ERROR: [instagram] Something with no id"),
+            Some(("instagram", "Something with no id"))
+        );
+        assert_eq!(tagged("ERROR: Unsupported URL: https://x"), None);
+        assert_eq!(tagged("ERROR: [a b] c: d"), None);
+    }
+
+    /// Facebook names languages as places do ("en_US"), TikTok in three
+    /// letters ("eng-US"), and comments drawn over a video aren't captions.
+    #[test]
+    fn picks_captions_however_a_site_names_their_languages() {
+        assert_eq!(
+            pick_caption_lang(&info(&["fr_FR", "en_US"], None), "en").as_deref(),
+            Some("en_US")
+        );
+        assert_eq!(
+            pick_caption_lang(&info(&["eng-US"], Some("eng-US")), "fr").as_deref(),
+            Some("eng-US")
+        );
+        assert_eq!(
+            pick_caption_lang(&info(&["spa-ES", "eng-US"], None), "en").as_deref(),
+            Some("eng-US")
+        );
+        assert_eq!(pick_caption_lang(&info(&["danmaku"], None), "en"), None);
+    }
+
+    /// sd, when a Facebook video has no track of only sound good enough for
+    /// speech and sd's own sound is: on the owner's Mac (18 December 2026)
+    /// sd at 32 or 48 kbps lost 0-1.5% of hd's words, at 20 kbps 8-78%.
+    #[test]
+    fn facebooks_sd_is_taken_when_its_sound_will_do() {
+        let format =
+            |id: &str, vcodec: &str, acodec: &str, abr: Option<f64>, asr: Option<f64>| Format {
+                format_id: Some(id.into()),
+                url: Some(format!("https://video.example/{id}")),
+                vcodec: Some(vcodec.into()),
+                acodec: Some(acodec.into()),
+                abr,
+                asr,
+            };
+        let sd = || format("sd", "h264", "aac", None, None);
+        let hd = || format("hd", "h264", "aac", None, None);
+        let sounds = |kbps: f64, hz: u32| {
+            move |url: &str| {
+                assert_eq!(url, "https://video.example/sd");
+                Some(Sound { kbps, hz })
+            }
+        };
+        assert!(sd_will_do(&[hd(), sd()], sounds(47.968, 48_000)));
+        assert!(sd_will_do(&[hd(), sd()], sounds(31.9, 44_100)));
+        assert!(!sd_will_do(&[hd(), sd()], sounds(20.0, 48_000)));
+        assert!(!sd_will_do(&[hd(), sd()], sounds(48.0, 8_000)));
+        // Couldn't tell (no ffprobe, the link gone): as before.
+        assert!(!sd_will_do(&[hd(), sd()], |_| None));
+        assert!(!sd_will_do(&[hd()], sounds(48.0, 48_000)));
+        // A track of only sound good enough, or not saying, is taken as
+        // before, and sd isn't looked at.
+        for good in [
+            format("1a", "none", "mp4a.40.5", Some(49.0), Some(48_000.0)),
+            format("1a", "none", "mp4a.40.5", None, None),
+        ] {
+            assert!(!sd_will_do(&[good, sd()], |_| panic!("looked")));
+        }
+        // One too poor for speech doesn't count.
+        for poor in [
+            format("1a", "none", "mp4a.40.5", Some(20.0), Some(48_000.0)),
+            format("1a", "none", "mp4a.40.5", Some(48.0), Some(8_000.0)),
+        ] {
+            assert!(sd_will_do(&[poor, sd()], sounds(48.0, 48_000)));
+        }
+    }
+
+    /// Facebook's titles as yt-dlp read them on 18 December 2026: how many
+    /// watched and reacted first, and the Page's name last.
+    #[test]
+    fn facebooks_counts_and_page_name_are_not_the_title() {
+        for (title, page, want) in [
+            (
+                "996K views · 38K reactions | 🥺❤️ #usareels #reflection | Reflections on the road",
+                Some("Reflections on the road"),
+                "🥺❤️ #usareels #reflection",
+            ),
+            (
+                "9.9K views · 339 reactions | When your trying to help | Beast Camp Training",
+                Some("Beast Camp Training"),
+                "When your trying to help",
+            ),
+            (
+                "4.8K reactions · 1K shares | Free community college | The Obama White House",
+                Some("The Obama White House"),
+                "Free community college",
+            ),
+            (
+                "26K views · 1.2K reactions | The Boys on Reels",
+                Some("The Boys"),
+                "The Boys on Reels",
+            ),
+            (
+                "119 reactions · 1.4K shares | Asif Nawab Butt on Reels",
+                None,
+                "Asif Nawab Butt on Reels",
+            ),
+            (
+                "1 view · 1 reaction · 2 comments | A title | Someone else",
+                Some("Me"),
+                "A title | Someone else",
+            ),
+            ("1,234 plays | A title", None, "A title"),
+            ("1.2M views | A | B | Page", Some("Page"), "A | B"),
+        ] {
+            assert_eq!(facebook_title(title, page), want, "{title}");
+        }
+        // Not counts, or nothing after them: left as it is.
+        for title in [
+            "Holocaust survivor becomes US citizen",
+            "Top 10 views | Paris",
+            "10 views of Paris | Travel",
+            "996K views · 38K reactions",
+            "996K views · 38K reactions | ",
+            "views | A title",
+            "K views | A title",
+            "Red | Blue | Page",
+            // Nothing left once the counts and the Page are off (the review).
+            "1K views |  | Page",
+        ] {
+            assert_eq!(facebook_title(title, Some("Page")), title);
+        }
+    }
+
+    /// The fresh review: a format's address is from the internet, and ffprobe,
+    /// unlike yt-dlp, would read a local file ("file:", "concat:") or take
+    /// one starting with "-" for an option. Only https is looked at.
+    #[test]
+    fn only_an_https_address_is_probed() {
+        for url in [
+            "file:///etc/passwd",
+            "concat:/etc/passwd|/etc/hosts",
+            "-version",
+            "http://video.example/sd.mp4",
+            "/etc/passwd",
+        ] {
+            assert!(!may_probe(url), "{url}");
+        }
+        assert!(may_probe(
+            "https://video-iad3-1.xx.fbcdn.net/v/t42/sd.mp4?oh=1"
+        ));
+    }
+
+    /// Only YouTube marks the speaker's own with "-orig": another site's
+    /// automatic transcript is picked as its captions are.
+    #[test]
+    fn picks_another_sites_automatic_transcript_as_captions_are() {
+        let facebook = site(Platform::Facebook);
+        assert_eq!(
+            pick_auto_caption_lang(&auto_in(&["en_US", "es_LA"], Some("en")), "en", &facebook)
+                .as_deref(),
+            Some("en_US")
+        );
+        assert_eq!(
+            pick_auto_caption_lang(&auto_in(&["es_LA"], Some("es")), "en", &facebook).as_deref(),
+            Some("es_LA")
+        );
+        assert_eq!(
+            pick_auto_caption_lang(&auto(&["de_DE", "fr_FR"]), "en", &facebook),
+            None
+        );
+        let other = Site::Other("example.com".into());
+        assert_eq!(
+            pick_auto_caption_lang(&auto(&["en", "en-orig"]), "en", &other).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            pick_auto_caption_lang(&auto(&["de_DE"]), "fr", &other),
+            None
+        );
+    }
+
+    /// Facebook makes its automatic transcript from what's said, so a lone
+    /// one is in the video's own language, as YouTube's "-orig" is, though
+    /// Facebook doesn't say which that is. A Vietnamese video (seen 18
+    /// December 2026) went to this Mac's model, which only knows English,
+    /// and "No speech found" came back.
+    #[test]
+    fn facebooks_lone_automatic_transcript_is_in_the_videos_own_language() {
+        let facebook = site(Platform::Facebook);
+        assert_eq!(
+            pick_auto_caption_lang(&auto(&["vi_VN"]), "en", &facebook).as_deref(),
+            Some("vi_VN")
+        );
+        assert_eq!(
+            pick_auto_caption_lang(&auto(&["de_DE"]), "fr", &facebook).as_deref(),
+            Some("de_DE")
+        );
+    }
+
+    #[test]
+    fn captions_are_asked_for_as_each_site_has_them() {
+        assert_eq!(Captions::for_site(&youtube()), Captions::Json3);
+        assert_eq!(Captions::for_site(&site(Platform::TikTok)), Captions::Text);
+        assert!(Captions::Json3.readable("captions.en.json3"));
+        assert!(!Captions::Json3.readable("captions.en.vtt"));
+        for name in ["captions.en.vtt", "captions.eng-US.srt"] {
+            assert!(Captions::Text.readable(name), "{name}");
+        }
+        assert!(!Captions::Text.readable("captions.en.ttml"));
+        assert!(nothing_saved(&Captions::Text.none_saved("captions were")));
+        assert!(nothing_saved(&Captions::Json3.none_saved("captions were")));
+    }
+
+    /// YouTube's stays as it was; Facebook's comes from listening to real
+    /// videos' streams (see `audio_choice`).
+    #[test]
+    fn the_sound_is_chosen_as_each_site_has_it() {
+        assert_eq!(audio_choice(&youtube()), ("ba/b", "lang,acodec:opus,+abr"));
+        assert_eq!(
+            audio_choice(&site(Platform::Facebook)),
+            (
+                "ba[asr>=?16000][abr>=?32]/hd/b/ba",
+                "lang,acodec:opus,+abr:48,+res,+size"
+            )
+        );
+        // Sites not enabled on this branch keep what they had.
+        for other in [site(Platform::TikTok), Site::Other("example.com".into())] {
+            assert_eq!(
+                audio_choice(&other),
+                ("ba/b", "lang,acodec:opus,+abr,+res,+size")
+            );
+        }
+    }
+
+    #[test]
+    fn a_videos_id_can_be_text_or_a_number() {
+        let read = |json: &str| serde_json::from_str::<VideoInfo>(json).unwrap().id();
+        assert_eq!(
+            read(r#"{"id":"abc123XYZ_0"}"#).as_deref(),
+            Some("abc123XYZ_0")
+        );
+        assert_eq!(read(r#"{"id":76979871}"#).as_deref(), Some("76979871"));
+        assert_eq!(read(r#"{"id":null}"#), None);
+        assert_eq!(read(r#"{}"#), None);
     }
 }

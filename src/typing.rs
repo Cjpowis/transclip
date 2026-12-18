@@ -153,7 +153,7 @@ pub fn arrived(first: Event, behind: &mut impl FnMut(Duration) -> Option<Event>)
 }
 
 fn has_a_link(words: &str) -> bool {
-    words.contains("://") || words.to_lowercase().contains("youtu")
+    words.contains("://") || crate::links::has_a_link(words)
 }
 
 #[cfg(test)]

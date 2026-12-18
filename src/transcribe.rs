@@ -653,6 +653,14 @@ pub fn to_wav16k(input: &Path, output: &Path) -> Result<()> {
     // If it was stopped, go no further (audit B1).
     crate::cleanup::after_helper(out.status, false);
     if !out.status.success() {
+        // Pictures and no sound at all, as some Reels are: there was nothing
+        // for ffmpeg to convert. Said as what came, as yt-dlp could also
+        // have found no sound for a video that has some.
+        if String::from_utf8_lossy(&out.stderr).contains("does not contain any stream") {
+            return Err(crate::plain(
+                "No sound came with that video, so there's nothing to transcribe.",
+            ));
+        }
         bail!(
             "ffmpeg couldn't convert the audio: {}",
             crate::text::strip_controls(String::from_utf8_lossy(&out.stderr).trim())
@@ -929,6 +937,44 @@ fn quiet_split(s: &[f32], target: usize, window: usize, frame: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real speech model, loaded and heard, twice in one run as the home
+    /// screen does for one video after another, on six seconds of
+    /// public-domain speech converted by ffmpeg as a download is (see
+    /// tests/fixtures/README.md). Run on the Mac runner, where the model is
+    /// (TRANSCLIP_REAL_MODEL is its folder), so that a speech library that
+    /// builds but can't load or hear the model fails there: as parakeet-rs
+    /// 0.5 does without being given ONNX Runtime's environment, which it
+    /// allows only once a run.
+    #[test]
+    #[ignore = "needs the real speech model and ffmpeg: TRANSCLIP_REAL_MODEL is its folder"]
+    fn the_real_model_hears_speech() {
+        let dir = std::env::var_os("TRANSCLIP_REAL_MODEL")
+            .expect("TRANSCLIP_REAL_MODEL should be the speech model's folder");
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-score.opus");
+        let work = tempfile::tempdir().unwrap();
+        let wav = work.path().join("four-score.wav");
+        to_wav16k(&clip, &wav).unwrap();
+        let samples = read_wav(&wav).unwrap();
+        for _ in 0..2 {
+            let mut model = load(Path::new(&dir)).unwrap();
+            let said = run(&mut model, &samples, |_| Ok(())).unwrap();
+            let heard = said
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            for words in [
+                "seven years ago",
+                "our fathers",
+                "brought forth",
+                "this continent",
+            ] {
+                assert!(heard.contains(words), "{words:?} not in {heard:?}");
+            }
+        }
+    }
 
     /// What a test server sends back: the part of the file asked for (as
     /// `body` says it is) or the whole of it, up to `until`, then it hangs up.

@@ -521,7 +521,7 @@ fn deleting_one_asks_and_then_it_is_gone() {
     run.send("d");
     run.shows("It can't be undone.");
     run.send(ENTER);
-    run.shows("Paste a YouTube link here");
+    run.shows("Paste a video link here");
     run.shows_no("Recent, on this");
     assert_eq!(kept(&run), (0, 0));
     // So pasting it again just does it.
@@ -540,7 +540,7 @@ fn deleting_one_asks_and_then_it_is_gone() {
     run.send("d");
     run.shows("It can't be undone.");
     run.send(ENTER);
-    run.shows("Paste a YouTube link here");
+    run.shows("Paste a video link here");
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
     // d on one that has just been made does nothing.
@@ -1008,7 +1008,7 @@ fn one_deleted_elsewhere_says_so_on_the_home_screen() {
         db(&run).execute("DELETE FROM transcripts", []).unwrap();
         run.send(ENTER);
         run.shows("That transcript isn't in your history any more.");
-        run.shows("Paste a YouTube link here");
+        run.shows("Paste a video link here");
         let now = common::screen(&run.written).join("\n");
         assert!(!now.contains("--report"), "{now}");
         run.send("\x03");
