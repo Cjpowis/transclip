@@ -1,9 +1,9 @@
 # Transclip
 
-Get the full transcript of a YouTube video onto your clipboard, ready to
-paste into ChatGPT, your notes, or anywhere else.
+Get the full transcript of a YouTube or Facebook video onto your clipboard,
+ready to paste into ChatGPT, your notes, or anywhere else.
 
-**Early preview, version 0.3.** For Macs with Apple Silicon (M1 or later) and
+**Early preview, version 0.4.** For Macs with Apple Silicon (M1 or later) and
 macOS 13.4 or newer. Free and open source.
 
 ## What it runs on
@@ -42,7 +42,9 @@ Already have Transclip 0.2? `brew upgrade transclip`, then
 
 ## Use
 
-Type `transclip` and press Return, then paste a YouTube link and press Return.
+Type `transclip` and press Return, then paste a YouTube or Facebook link and
+press Return. Facebook videos, Reels and share links (`fb.watch/…`,
+`facebook.com/share/…`) all work. Other sites aren't supported.
 
 You watch it work on one screen: it looks the video up, tries each place the
 words can come from, and shows which one it used. The transcript is copied to
@@ -62,14 +64,21 @@ Transclip takes the first of these that works:
 
 1. **The video's own captions.** Instant, and only as good as whoever, or
    whatever, made them.
-2. **YouTube's automatic transcript** in the video's own language, if it has
-   punctuation. On videos YouTube has dubbed into other languages, it takes
-   the speaker's own transcript, not a dub's.
+2. **The site's automatic transcript.** YouTube's in the video's own
+   language, if it has punctuation; on videos YouTube has dubbed into other
+   languages, the speaker's own transcript, not a dub's. Facebook's, which it
+   makes from what's said, so it's in the video's own language too.
 3. **Transcribing the audio on your Mac** with NVIDIA's speech model
    (English only). A 15-minute video takes about 30 seconds.
 
-Want a fresh transcript made on your Mac? Use `transclip -t` to skip YouTube's
-captions and automatic transcript and go straight to step 3. English only.
+Want a fresh transcript made on your Mac? Use `transclip -t` to skip the
+site's captions and automatic transcript and go straight to step 3. English
+only.
+
+For step 3 Transclip downloads as little as it can without losing words: on
+YouTube a small track of only sound, and on Facebook the same when there is
+one, or else the smaller of Facebook's two video files when its sound is just
+as good (often a tenth of the size), and the larger only when it isn't.
 
 If the captions or the automatic transcript fail to download, Transclip tries
 once more a few seconds later. If that fails too, it says why and goes on to
@@ -81,13 +90,16 @@ languages still try captions, since step 3 is English only.)
 
 The speech model only understands English. For a video YouTube says is in
 another language, Transclip uses YouTube's own transcript, or says there isn't
-one. YouTube often doesn't say, and then Transclip warns you that a video that
-isn't in English comes out as nonsense. So does a part in another language,
-such as an interview in an English video, and that has no warning. The warning
-is on the transcript screen, under the speech model's name, and there again
-when you open the transcript from your History. On a short screen it's on the
-top edge of the transcript's box instead, unless the screen is too narrow for
-that as well.
+one. YouTube often doesn't say, and Facebook never does, and then Transclip
+warns you that a video that isn't in English comes out as nonsense. So does a
+part in another language, such as an interview in an English video, and that
+has no warning. The warning is on the transcript screen, under the speech
+model's name, and there again when you open the transcript from your History.
+On a short screen it's on the top edge of the transcript's box instead, unless
+the screen is too narrow for that as well.
+
+A Facebook video's own automatic transcript is made from what's said, so
+Transclip uses it whatever its language, before transcribing on your Mac.
 
 ## History
 
@@ -131,7 +143,7 @@ so.
 
 | Option | What it does |
 | --- | --- |
-| `-t`, `--transcribe` | Skip YouTube's text and always transcribe on your Mac |
+| `-t`, `--transcribe` | Skip the site's text and always transcribe on your Mac |
 | `-p`, `--print` | Print the transcript instead of showing it on screen |
 | `--lang CODE` | Caption language to look for first, like `fr` (default: your Mac's language) |
 | `--no-copy` | Don't copy to the clipboard |
@@ -177,8 +189,8 @@ And five messages on standard error changed:
 
 ## Keep yt-dlp up to date
 
-YouTube changes often, and yt-dlp keeps up within days. If a video won't
-download, Transclip tells you when your yt-dlp is out of date and how to
+YouTube and Facebook change often, and yt-dlp keeps up within days. If a video
+won't download, Transclip tells you when your yt-dlp is out of date and how to
 update it. For the most reliable results, switch to yt-dlp's latest code:
 
 ```
@@ -195,6 +207,12 @@ own yt-dlp settings (`~/.config/yt-dlp/config`) still apply.
 
 - Live streams, playlists and channel links aren't supported. Give it a
   single video.
+- Transclip doesn't sign in to Facebook, so it can only get Facebook videos
+  anyone can watch without an account. For one that's deleted, private, for
+  signed-in people only or age-restricted, it says so in one plain line.
+- A Facebook video's title is shown without the view and reaction counts
+  Facebook puts in front of it, and the link copied, saved and kept in your
+  History is without what Facebook adds to follow who shared it.
 - What's saved on your Mac: your History (it keeps no transcripts until you
   say yes), the speech model, and in `~/Library/Caches/transclip` the last
   error message (for `--report`) and, if YouTube says captions were asked for
