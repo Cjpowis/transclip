@@ -281,7 +281,7 @@ fn esc_stops_and_quits_when_started_with_a_link() {
     assert_eq!(code, Some(130));
     restored(&written);
     run.nothing_left(&pids);
-    assert!(!written.contains("Paste a YouTube link"));
+    assert!(!written.contains("Paste a video link"));
 }
 
 /// A program that stops, but leaves one it started running, which doesn't: a
@@ -470,7 +470,7 @@ fn a_paste_right_behind_enter_is_kept_unless_a_video_is_started() {
     run.home_again();
     // A key there isn't: it was for what Enter would have started.
     run.send("see you at 8\r\x1b");
-    run.shows("There's no YouTube link in that. Paste a link to one video.");
+    run.shows("There's no video link in that. Paste a link to one video.");
     run.shows("see you at 8");
     run.send(ESC);
     run.home_again();
@@ -669,7 +669,7 @@ fn plain_answers_and_failures_are_said_under_the_box() {
     // Known from the link alone: YouTube isn't asked.
     run.paste("see you at 8");
     run.send(ENTER);
-    run.shows("There's no YouTube link in that. Paste a link to one video.");
+    run.shows("There's no video link in that. Paste a link to one video.");
     run.paste("https://www.youtube.com/results?search_query=bridges");
     run.send(ENTER);
     run.shows("That's a YouTube search page, not a video. Paste a link to one video.");

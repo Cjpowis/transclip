@@ -4,13 +4,14 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::Transcript;
 use crate::again::{self, Choice, Now};
 use crate::dates::Day;
-use crate::history::{self, History, Late, Made, Mark, Trouble, Video};
+use crate::history::{self, History, Late, Made, Mark, Trouble, Video, VideoKey};
 use crate::home::{RECENT, Recent};
+use crate::platform::Site;
 use crate::progress::{AMBER, RESET};
 use crate::question::Question;
-use crate::{Transcript, links};
 
 /// Said when an answer couldn't be written down, and by the time it could,
 /// another copy of Transclip had been answered since.
@@ -255,6 +256,10 @@ impl Keep {
     /// it's tried again at the end (see `finish`), and until then it's said
     /// that it couldn't be.
     pub fn save(&self, t: &Transcript, video: &Video) {
+        let video = &Video {
+            id: self.key_for(&video.id, &t.url),
+            ..video.clone()
+        };
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
@@ -327,22 +332,31 @@ impl Keep {
             .unwrap_or_default()
     }
 
-    /// If the video that's linked to is in the history already, what to ask
-    /// about it, and what each answer does.
+    /// What a video's copies are kept under (see `History::key_for`): `key`,
+    /// if that can't be told.
+    pub fn key_for(&self, key: &VideoKey, url: &str) -> VideoKey {
+        self.kept()
+            .and_then(|history| self.read(history.key_for(key, url)))
+            .unwrap_or_else(|| key.clone())
+    }
+
+    /// If the video is in the history already, what to ask about it, and
+    /// what each answer does. `link` is what was pasted, on `site`.
     pub fn already_have(
         &self,
+        video: &VideoKey,
         link: &str,
+        site: &Site,
         now: impl FnOnce(Day) -> Now,
         back: bool,
     ) -> Option<(Question, Vec<Choice>)> {
-        let id = links::video_id(link).or_else(|| links::bare_id(link))?;
         let history = self.on()?;
-        let copies = self.read(history.copies(id))?;
+        let copies = self.read(history.copies(video))?;
         if copies.is_empty() {
             return None;
         }
         let today = self.read(history.today())?;
-        again::question(&copies, link, now(today), back)
+        again::question(&copies, link, site, now(today), back)
     }
 
     /// What went wrong, for the terminal once the screen has closed.
@@ -435,8 +449,11 @@ mod tests {
             }],
         };
         let video = Video {
-            id: "abc123XYZ_0".into(),
-            ..Video::default()
+            id: VideoKey::youtube("abc123XYZ_0").unwrap(),
+            link: t.url.clone(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
         };
         history.save_saying_yes(&t, &video, None).unwrap();
         drop(history);
@@ -503,9 +520,11 @@ mod tests {
             }],
         };
         let video = Video {
-            id: "abc123XYZ_0".into(),
+            id: VideoKey::youtube("abc123XYZ_0").unwrap(),
             link: t.url.clone(),
-            ..Video::default()
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
         };
         (t, video)
     }
@@ -859,7 +878,7 @@ mod tests {
             }],
         };
         let video = Video {
-            id: "abc123XYZ_0".into(),
+            id: VideoKey::youtube("abc123XYZ_0").unwrap(),
             link: t.url.clone(),
             channel_id: None,
             language: None,

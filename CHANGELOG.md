@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.0 (18 December 2026)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before.
+
+- **Facebook videos.** Paste a Facebook video, Reel or share link
+  (`fb.watch/…`, `facebook.com/share/…`, `m.` and `web.` links too) as you
+  would a YouTube link. Transclip takes the video's own captions, then
+  Facebook's automatic transcript, then transcribes the audio on your Mac, as
+  for YouTube. Facebook's automatic transcript is made from what's said, so
+  it's used whatever its language; Facebook doesn't say what language a
+  video is in, and the speech model only understands English.
+- **Small downloads.** To transcribe a Facebook video on your Mac, Transclip
+  downloads its track of only sound when there's one good enough for speech,
+  or else the smaller of Facebook's two video files when its sound is just as
+  good (often a tenth of the size), and the larger only when it isn't.
+- **Plain answers** for a Facebook video that's deleted, private, only for
+  signed-in people or age-restricted. Transclip doesn't sign in.
+- **Clean titles and links.** A Facebook video's title is shown without the
+  view and reaction counts Facebook puts in front of it, and the link copied,
+  saved and kept in History is without what Facebook adds to follow who
+  shared it (`share_url`, `rdid`, `mibextid`, `fbclid` and the like). History
+  knows a video whichever link it came by.
+- **Only YouTube and Facebook.** Links to other sites are refused before
+  anything is downloaded, and so is a share link that leads to one.
+
+YouTube transcripts are as before. Five messages on standard error changed:
+
+- Something that isn't a link (search words, a file's path) is refused before
+  yt-dlp runs.
+- yt-dlp's advice about signing in with a browser's cookies isn't passed on.
+- A link yt-dlp doesn't support gets a plain answer.
+- An error from a site Transclip doesn't recognise says sites change often,
+  rather than naming YouTube.
+- A video with no sound says so plainly, not with ffmpeg's error.
+
 ## 0.3.0 (30 November 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and **macOS 13.4 or newer**.

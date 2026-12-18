@@ -11,6 +11,7 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, params};
 
 use crate::dates::{Day, When};
+use crate::platform::{Platform, Site};
 use crate::text::{self, Block};
 use crate::{Source, Transcript, links, transcribe};
 
@@ -115,11 +116,88 @@ pub struct Made {
     pub chosen: Option<i64>,
 }
 
+/// What History knows a video by, kept in its `video_id` column: one of
+/// three kinds, which can't be taken for each other.
+///
+/// - A YouTube video: its 11-character id, as every version has kept them.
+///   No space can be in one.
+/// - A video yt-dlp read on another site: yt-dlp's own name for it, as its
+///   `--download-archive` writes it: the key of the extractor that read it,
+///   in lower case, a space, and the extractor's id ("facebook 1234567890123456"). The
+///   same video linked to in different ways (a short link, a shared one) has
+///   the same name, and two sites' videos with the same id have different ones.
+/// - A video yt-dlp found only as a file or a web page: its address, as 0.3
+///   kept every video not on YouTube. It always has "://" in it, which the
+///   others can't have before a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoKey(String);
+
+impl VideoKey {
+    /// A YouTube video, if `id` is one.
+    pub fn youtube(id: &str) -> Option<VideoKey> {
+        links::bare_id(id).map(|id| VideoKey(id.to_string()))
+    }
+
+    /// A video on another site, by the key of yt-dlp's extractor that read it
+    /// ("Facebook") and the extractor's id for it. None if either is missing.
+    pub fn extracted(extractor: &str, id: &str) -> Option<VideoKey> {
+        let id = text::strip_controls(id);
+        let id = id.trim();
+        let extractor_ok =
+            !extractor.is_empty() && extractor.bytes().all(|b| b.is_ascii_alphanumeric());
+        (extractor_ok && !id.is_empty())
+            .then(|| VideoKey(format!("{} {id}", extractor.to_ascii_lowercase())))
+    }
+
+    /// A video found only at an address.
+    pub fn address(url: &str) -> VideoKey {
+        VideoKey(text::strip_controls(url))
+    }
+
+    /// The YouTube video a link is to, where the link says so, or that's
+    /// meant by just its id.
+    pub fn from_link(link: &str) -> Option<VideoKey> {
+        links::video_id(link)
+            .or_else(|| links::bare_id(link))
+            .and_then(VideoKey::youtube)
+    }
+
+    /// As it's kept.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether it's yt-dlp's name for a video on another site.
+    fn is_extracted(&self) -> bool {
+        self.0
+            .split_once(' ')
+            .is_some_and(|(extractor, _)| !extractor.contains("://"))
+    }
+
+    /// Where the video is from, given the link kept with it.
+    pub fn site(&self, link: &str) -> Site {
+        if links::bare_id(&self.0).is_some() {
+            return Site::Known(Platform::YouTube);
+        }
+        let extractor = match self.0.split_once(' ') {
+            Some((extractor, _)) if !extractor.contains("://") => Some(extractor),
+            _ => None,
+        };
+        extractor
+            .and_then(Platform::from_extractor)
+            .map(Site::Known)
+            .or_else(|| Site::of_link(link))
+            .or_else(|| Site::of_link(&self.0))
+            .or_else(|| extractor.map(|e| Site::Other(e.to_string())))
+            .unwrap_or_else(|| Site::Other(String::new()))
+    }
+}
+
 /// What's kept about a video beside its transcript.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Video {
-    /// YouTube's id for it.
-    pub id: String,
+    /// What History knows it by.
+    pub id: VideoKey,
     /// The link to it, as pasted.
     pub link: String,
     pub channel_id: Option<String>,
@@ -162,6 +240,8 @@ pub struct Listed {
     pub title: String,
     pub words: usize,
     pub when: When,
+    /// Where the video is from.
+    pub site: Site,
 }
 
 /// Which transcript is meant, and no other: not by its number alone, as the
@@ -205,7 +285,7 @@ pub struct Saved {
     pub place: Place,
     pub when: When,
     pub model: Option<String>,
-    /// The video's own language, if YouTube said.
+    /// The video's own language, if the site said.
     pub video_language: Option<String>,
 }
 
@@ -330,14 +410,37 @@ impl History {
         self.save_made(t, video, late, Some(made))
     }
 
+    /// What a video's copies are kept under: `key`; or, for a video on
+    /// another site that 0.3 kept by its address `url` and that has none
+    /// under `key` yet, that address, so that its copies stay together.
+    pub fn key_for(&self, key: &VideoKey, url: &str) -> Result<VideoKey> {
+        if !key.is_extracted() {
+            return Ok(key.clone());
+        }
+        let open = self.lock();
+        let has = |video: &VideoKey| -> rusqlite::Result<bool> {
+            open.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM transcripts WHERE video_id = ?1)",
+                [video.as_str()],
+                |r| r.get(0),
+            )
+        };
+        let old = VideoKey::address(url);
+        Ok(if !has(key)? && has(&old)? {
+            old
+        } else {
+            key.clone()
+        })
+    }
+
     /// Which copy of a video is chosen as the one to use, if one is.
-    pub fn chosen_copy(&self, video_id: &str) -> Result<Option<i64>> {
+    pub fn chosen_copy(&self, video: &VideoKey) -> Result<Option<i64>> {
         Ok(self
             .lock()
             .db
             .query_row(
                 "SELECT id FROM transcripts WHERE video_id = ?1 AND chosen <> 0",
-                [video_id],
+                [video.as_str()],
                 |r| r.get(0),
             )
             .optional()?)
@@ -393,7 +496,7 @@ impl History {
         tx.execute(
             "UPDATE transcripts SET chosen = 0
              WHERE video_id = ?1 AND chosen <> 0 AND (?2 IS NULL OR id IS ?3)",
-            params![video.id, made_at, made.and_then(|m| m.chosen)],
+            params![video.id.as_str(), made_at, made.and_then(|m| m.chosen)],
         )?;
         let insert = |later: u32| {
             tx.execute(
@@ -410,7 +513,7 @@ impl History {
                                        COALESCE(?16, strftime('%s', 'now')), 'unixepoch', ?7)
                               AS now)",
                 params![
-                    video.id,
+                    video.id.as_str(),
                     video.link,
                     t.title,
                     t.channel,
@@ -528,7 +631,8 @@ impl History {
     /// the newest.
     pub fn recent(&self, n: usize) -> Result<Vec<Listed>> {
         self.list(
-            "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime')
+            "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'),
+               video_id, link
              FROM transcripts AS t
              WHERE id = (SELECT id FROM transcripts WHERE video_id = t.video_id
                          ORDER BY chosen DESC, transcribed_at DESC LIMIT 1)
@@ -543,7 +647,8 @@ impl History {
     /// Every copy of every video, newest first.
     pub fn all(&self) -> Result<Vec<Listed>> {
         self.list(
-            "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime')
+            "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'),
+               video_id, link
              FROM transcripts ORDER BY transcribed_at DESC, id DESC",
             [],
         )
@@ -556,11 +661,13 @@ impl History {
             let Some(when) = when(r, 3)? else {
                 return Ok(None);
             };
+            let key = VideoKey(r.get(4)?);
             Ok(Some(Listed {
                 id: r.get(0)?,
                 title: cleaned(r, 1)?,
                 words: r.get::<_, i64>(2)?.max(0) as usize,
                 when,
+                site: key.site(&cleaned(r, 5)?),
             }))
         })?;
         known(rows)
@@ -568,7 +675,7 @@ impl History {
 
     /// The copies there are of a video, the one to use first and then the
     /// newest.
-    pub fn copies(&self, video_id: &str) -> Result<Vec<Copy>> {
+    pub fn copies(&self, video: &VideoKey) -> Result<Vec<Copy>> {
         let open = self.lock();
         let mut query = open.db.prepare(
             "SELECT id, title, source, model, video_language, words,
@@ -577,7 +684,7 @@ impl History {
              FROM transcripts WHERE video_id = ?1
              ORDER BY chosen DESC, transcribed_at DESC, id DESC",
         )?;
-        let rows = query.query_map([video_id], |r| {
+        let rows = query.query_map([video.as_str()], |r| {
             let Some(when) = when(r, 6)? else {
                 return Ok(None);
             };
@@ -1134,6 +1241,160 @@ mod tests {
         }
     }
 
+    fn elsewhere(id: VideoKey, link: &str) -> Video {
+        Video {
+            id,
+            link: link.into(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
+        }
+    }
+
+    /// The three kinds of key can't be taken for each other, and the same id
+    /// on two sites is two videos.
+    #[test]
+    fn keys_for_videos_on_different_sites_never_meet() {
+        let keys = [
+            yt("abc123XYZ_0"),
+            VideoKey::extracted("Reddit", "abc123XYZ_0").unwrap(),
+            VideoKey::extracted("TikTok", "abc123XYZ_0").unwrap(),
+            // As long as a YouTube id, but with a space in it.
+            VideoKey::extracted("Reddit", "123").unwrap(),
+            VideoKey::address("https://example.com/abc123XYZ_0"),
+            VideoKey::address("https://example.org/abc123XYZ_0"),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(keys[3].as_str(), "reddit 123");
+        assert_eq!(VideoKey::youtube(keys[3].as_str()), None);
+    }
+
+    #[test]
+    fn a_key_for_another_site_needs_an_extractor_and_an_id() {
+        assert_eq!(VideoKey::extracted("", "1"), None);
+        assert_eq!(VideoKey::extracted("Reddit", " "), None);
+        assert_eq!(VideoKey::extracted("facebook:reel", "1"), None);
+        assert_eq!(
+            VideoKey::extracted("Reddit", "1\u{1b}[2J")
+                .unwrap()
+                .as_str(),
+            "reddit 1[2J"
+        );
+    }
+
+    #[test]
+    fn a_youtube_key_is_taken_from_a_link_to_one_video() {
+        for link in [
+            "https://youtu.be/abc123XYZ_0?si=x",
+            "https://www.youtube.com/watch?v=abc123XYZ_0",
+            "abc123XYZ_0",
+        ] {
+            assert_eq!(VideoKey::from_link(link), Some(yt("abc123XYZ_0")), "{link}");
+        }
+        for link in [
+            "https://www.youtube.com/@channel",
+            "https://www.facebook.com/watch/?v=1234567890123456",
+            "https://www.tiktok.com/@nasa/video/7106594312292453675",
+        ] {
+            assert_eq!(VideoKey::from_link(link), None, "{link}");
+        }
+    }
+
+    /// The independent review: a video 0.3 kept by its address went under a
+    /// new key in 0.4, apart from its copies. It stays under the address.
+    #[test]
+    fn a_video_kept_by_its_address_stays_under_it() {
+        let (_dir, history) = new();
+        let t = transcript("Rockets", Source::Parakeet, vec![para(0.0, "words")]);
+        let url = "https://www.facebook.com/watch/?v=1234567890123456";
+        let facebook = VideoKey::extracted("Facebook", "1234567890123456").unwrap();
+        // Nothing kept before: its new key.
+        assert_eq!(history.key_for(&facebook, url).unwrap(), facebook);
+        history
+            .save(&t, &elsewhere(VideoKey::address(url), url))
+            .unwrap();
+        assert_eq!(
+            history.key_for(&facebook, url).unwrap(),
+            VideoKey::address(url)
+        );
+        // Another video, or one kept under its new key already, keeps its own.
+        let other = VideoKey::extracted("Facebook", "1").unwrap();
+        assert_eq!(
+            history
+                .key_for(&other, "https://www.facebook.com/watch/?v=1")
+                .unwrap(),
+            other
+        );
+        let tiktok = VideoKey::extracted("TikTok", "2").unwrap();
+        let link = "https://www.tiktok.com/@a/video/2";
+        history
+            .save(&t, &elsewhere(VideoKey::address(link), link))
+            .unwrap();
+        history.save(&t, &elsewhere(tiktok.clone(), link)).unwrap();
+        assert_eq!(history.key_for(&tiktok, link).unwrap(), tiktok);
+        // YouTube's ids and addresses are what they are.
+        assert_eq!(
+            history.key_for(&yt("abc123XYZ_0"), url).unwrap(),
+            yt("abc123XYZ_0")
+        );
+    }
+
+    /// Kept apart in the history, and each grouped with its own copies.
+    #[test]
+    fn the_same_id_on_two_sites_is_two_videos_in_the_history() {
+        let (_dir, history) = new();
+        let t = transcript("Same id", Source::Parakeet, vec![para(0.0, "words")]);
+        let reddit = VideoKey::extracted("Reddit", "abc123XYZ_0").unwrap();
+        history.save(&t, &video("abc123XYZ_0")).unwrap();
+        for _ in 0..2 {
+            let link = "https://www.reddit.com/r/space/comments/abc123XYZ_0/";
+            history.save(&t, &elsewhere(reddit.clone(), link)).unwrap();
+        }
+        assert_eq!(history.copies(&yt("abc123XYZ_0")).unwrap().len(), 1);
+        assert_eq!(history.copies(&reddit).unwrap().len(), 2);
+        assert_eq!(history.recent(5).unwrap().len(), 2);
+    }
+
+    /// Where each in a list is from: YouTube's by their ids, others by what
+    /// read them, or by their address, as 0.3 kept those.
+    #[test]
+    fn a_list_says_where_each_video_is_from() {
+        let (_dir, history) = new();
+        let t = transcript("Somewhere", Source::Parakeet, vec![para(0.0, "words")]);
+        let tiktok = "https://www.tiktok.com/@nasa/video/7106594312292453675";
+        let file = "https://example.com/a/video.mp4";
+        let bilibili = "https://www.bilibili.com/video/BV1xx411c7mD";
+        for video in [
+            video("abc123XYZ_0"),
+            elsewhere(
+                VideoKey::extracted("TikTok", "7106594312292453675").unwrap(),
+                tiktok,
+            ),
+            elsewhere(VideoKey::address(file), file),
+            elsewhere(
+                VideoKey::extracted("BiliBili", "BV1xx411c7mD").unwrap(),
+                bilibili,
+            ),
+        ] {
+            history.save(&t, &video).unwrap();
+        }
+        let mut sites: Vec<Site> = history.all().unwrap().into_iter().map(|l| l.site).collect();
+        sites.sort_by_key(|s| s.name().to_string());
+        assert_eq!(
+            sites,
+            [
+                Site::Known(Platform::TikTok),
+                Site::Known(Platform::YouTube),
+                Site::Other("bilibili.com".into()),
+                Site::Other("example.com".into()),
+            ]
+        );
+    }
+
     /// A transcript saved late goes under the time it was made, and a copy of
     /// the same video made since stays the one to use.
     #[test]
@@ -1184,7 +1445,7 @@ mod tests {
         let t = |title| transcript(title, Source::Parakeet, vec![para(0.0, "cables")]);
         history.save(&t("First"), &video("abc123XYZ_0")).unwrap();
         history.save(&t("Second"), &video("abc123XYZ_0")).unwrap();
-        let first = history.copies("abc123XYZ_0").unwrap()[1].id;
+        let first = history.copies(&yt("abc123XYZ_0")).unwrap()[1].id;
         let mark = history.saved(first).unwrap().unwrap().mark;
         history.choose(&mark).unwrap();
         let now = std::time::SystemTime::now()
@@ -1202,7 +1463,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let copies = history.copies("abc123XYZ_0").unwrap();
+        let copies = history.copies(&yt("abc123XYZ_0")).unwrap();
         assert_eq!(copies.len(), 3);
         assert_eq!(copies[0].id, first);
     }
@@ -1215,10 +1476,13 @@ mod tests {
         let t = |title| transcript(title, Source::Parakeet, vec![para(0.0, "cables")]);
         history.save(&t("First"), &video("abc123XYZ_0")).unwrap();
         history.save(&t("Second"), &video("abc123XYZ_0")).unwrap();
-        let first = history.copies("abc123XYZ_0").unwrap()[1].id;
+        let first = history.copies(&yt("abc123XYZ_0")).unwrap()[1].id;
         let mark = history.saved(first).unwrap().unwrap().mark;
         history.choose(&mark).unwrap();
-        assert_eq!(history.chosen_copy("abc123XYZ_0").unwrap(), Some(first));
+        assert_eq!(
+            history.chosen_copy(&yt("abc123XYZ_0")).unwrap(),
+            Some(first)
+        );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1230,14 +1494,18 @@ mod tests {
         history
             .save_made_at(&t("Late"), &video("abc123XYZ_0"), None, made)
             .unwrap();
-        let copies = history.copies("abc123XYZ_0").unwrap();
+        let copies = history.copies(&yt("abc123XYZ_0")).unwrap();
         assert_eq!(copies[0].title, "Late");
-        assert_eq!(history.chosen_copy("abc123XYZ_0").unwrap(), None);
+        assert_eq!(history.chosen_copy(&yt("abc123XYZ_0")).unwrap(), None);
+    }
+
+    fn yt(id: &str) -> VideoKey {
+        VideoKey::youtube(id).unwrap()
     }
 
     fn video(id: &str) -> Video {
         Video {
-            id: id.into(),
+            id: yt(id),
             link: format!("https://youtu.be/{id}?si=x"),
             channel_id: Some("UCabc".into()),
             language: Some("en".into()),
@@ -1321,14 +1589,19 @@ mod tests {
         let (_dir, history) = new();
         let t = transcript("Elsewhere", Source::Parakeet, vec![para(0.0, "Words.")]);
         let elsewhere = Video {
-            id: "123456789".into(),
-            link: "https://vimeo.com/123456789".into(),
-            ..Video::default()
+            id: VideoKey::extracted("Reddit", "123456789").unwrap(),
+            link: "https://www.reddit.com/r/space/comments/123456789/".into(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
         };
         history.save(&t, &elsewhere).unwrap();
         let id = history.all().unwrap()[0].id;
         let saved = history.saved(id).unwrap().unwrap();
-        assert_eq!(saved.t.url, "https://vimeo.com/123456789");
+        assert_eq!(
+            saved.t.url,
+            "https://www.reddit.com/r/space/comments/123456789/"
+        );
     }
 
     #[test]
@@ -1349,7 +1622,7 @@ mod tests {
         // Each video once, as the copy to use.
         let recent = |n| ids(history.recent(n).unwrap());
         let copies = || -> Vec<i64> {
-            let copies = history.copies("abc123XYZ_0").unwrap();
+            let copies = history.copies(&yt("abc123XYZ_0")).unwrap();
             copies.iter().map(|c| c.id).collect()
         };
         assert_eq!(recent(5), [other, third]);
@@ -1370,8 +1643,8 @@ mod tests {
         choose(other);
         let fourth = put(&history, "abc123XYZ_0", "Bridges", "four words are here");
         assert_eq!(copies(), [fourth, third, second, first]);
-        assert_eq!(history.copies("def456UVW_1").unwrap()[0].id, other);
-        assert_eq!(history.copies("notsaved___").unwrap(), []);
+        assert_eq!(history.copies(&yt("def456UVW_1")).unwrap()[0].id, other);
+        assert_eq!(history.copies(&yt("notsaved___")).unwrap(), []);
 
         // Deleting the newest goes back to the one before.
         let mark = history.saved(fourth).unwrap().unwrap().mark;
@@ -1392,7 +1665,7 @@ mod tests {
             ..video("abc123XYZ_0")
         };
         history.save(&t, &video).unwrap();
-        let copy = history.copies("abc123XYZ_0").unwrap().remove(0);
+        let copy = history.copies(&yt("abc123XYZ_0")).unwrap().remove(0);
         assert_eq!(copy.place, Place::Auto);
         assert_eq!(copy.language.as_deref(), Some("en"));
         assert_eq!(copy.model, None);
@@ -1609,7 +1882,7 @@ mod tests {
         assert_eq!(history.count().unwrap(), 1);
         let newest = put(&history, "def456UVW_1", "Arches again", "stone");
         history.choose(&same_number).unwrap();
-        assert_eq!(history.copies("def456UVW_1").unwrap()[0].id, newest);
+        assert_eq!(history.copies(&yt("def456UVW_1")).unwrap()[0].id, newest);
     }
 
     #[test]
@@ -1812,7 +2085,7 @@ mod tests {
         let titles = |l: Vec<Listed>| l.into_iter().map(|l| l.title).collect::<Vec<_>>();
         assert_eq!(titles(history.all().unwrap()), ["Arches"]);
         assert_eq!(titles(history.recent(5).unwrap()), ["Arches"]);
-        assert_eq!(history.copies("abc123XYZ_0").unwrap(), []);
+        assert_eq!(history.copies(&yt("abc123XYZ_0")).unwrap(), []);
     }
 
     #[test]
@@ -1821,7 +2094,7 @@ mod tests {
         let old = put(&history, "abc123XYZ_0", "The old one", "cables");
         age(&history, old, "+1 day");
         let new = put(&history, "abc123XYZ_0", "The new one", "cables");
-        assert_eq!(history.copies("abc123XYZ_0").unwrap()[0].id, new);
+        assert_eq!(history.copies(&yt("abc123XYZ_0")).unwrap()[0].id, new);
         assert_eq!(history.recent(5).unwrap()[0].title, "The new one");
     }
 
@@ -1853,7 +2126,7 @@ mod tests {
             language.clone(),
             blocks.iter().map(Block::words).collect(),
             history.all().unwrap()[0].title.clone(),
-            history.copies("abc123XYZ_0").unwrap()[0].title.clone(),
+            history.copies(&yt("abc123XYZ_0")).unwrap()[0].title.clone(),
         ] {
             assert!(text.contains("Evil") || text.contains("PWNED"), "{text:?}");
             assert!(

@@ -6,6 +6,7 @@ use crate::field::{Field, Look};
 use crate::history::{Copy, Place};
 use crate::home::HEADING;
 use crate::look::ENTER;
+use crate::platform::{Site, capitalised};
 use crate::question::{Question, bold, gap, muted, plain};
 use crate::{HERE, text, transcribe};
 
@@ -76,21 +77,17 @@ fn listening(copy: &Copy, now: Now) -> Listening {
     }
 }
 
-fn place_name(place: Place) -> String {
+fn place_name(place: Place, site: &Site) -> String {
     match place {
         Place::Captions => "the video's own captions".into(),
-        Place::Auto => "YouTube's automatic transcript".into(),
+        Place::Auto => site.automatic_transcript(),
         Place::Here => format!("listening on {HERE}"),
     }
 }
 
 /// The same, for a copy that was made so.
-fn made_by(place: Place) -> String {
-    let name = place_name(place);
-    match name.chars().next() {
-        Some(first) => first.to_uppercase().to_string() + &name[first.len_utf8()..],
-        None => name,
-    }
+fn made_by(place: Place, site: &Site) -> String {
+    capitalised(&place_name(place, site))
 }
 
 /// When a copy was made, as shortly as tells it from the others: the time of
@@ -114,10 +111,12 @@ fn when(copy: &Copy, copies: &[Copy], today: Day) -> String {
 }
 
 /// The question, and what each of its answers does. `copies` has the one to
-/// use first, and there's at least one. `pasted` is the link.
+/// use first, and there's at least one. `pasted` is the link, to a video on
+/// `site`.
 pub fn question(
     copies: &[Copy],
     pasted: &str,
+    site: &Site,
     now: Now,
     back: bool,
 ) -> Option<(Question, Vec<Choice>)> {
@@ -141,7 +140,7 @@ pub fn question(
                 0 => (format!("default  {when}"), Choice::Open(c.id)),
                 _ => (when, Choice::OpenInstead(c.id)),
             };
-            add(made_by(c.place), &right, choice);
+            add(made_by(c.place, site), &right, choice);
         }
     } else {
         let open = if now.copies {
@@ -160,7 +159,7 @@ pub fn question(
             _ if copy.had_nothing.contains(&place) => "none before",
             _ => "",
         };
-        let words = format!("Again, {}", place_name(place));
+        let words = format!("Again, {}", place_name(place, site));
         add(words, right, Choice::Again(place));
     }
     let keeps_both = if several {
@@ -171,8 +170,10 @@ pub fn question(
     // Where each comes from. Nothing here says one is better: that hasn't
     // been shown.
     let from = format!(
-        "The video's own captions and YouTube's automatic transcript are fetched from YouTube. \
-         Listening on {HERE} makes a new transcript from the video's sound, with NVIDIA's speech model."
+        "The video's own captions and {} are fetched from {}. \
+         Listening on {HERE} makes a new transcript from the video's sound, with NVIDIA's speech model.",
+        site.automatic_transcript(),
+        site.called()
     );
     let mut under = match listening {
         Listening::New => format!("{from} {keeps_both}"),
@@ -194,7 +195,7 @@ pub fn question(
     } else {
         let last_time = format!(
             "Last time: {}, {}, {} words",
-            place_name(copy.place),
+            place_name(copy.place, site),
             copy.when.day.written(),
             text::thousands(copy.words)
         );
@@ -274,7 +275,8 @@ mod tests {
     }
 
     fn ask(copies: &[Copy], now: Now) -> (Question, Vec<Choice>) {
-        question(copies, "https://youtu.be/abc123XYZ_0", now, true).unwrap()
+        let youtube = Site::Known(crate::platform::Platform::YouTube);
+        question(copies, "https://youtu.be/abc123XYZ_0", &youtube, now, true).unwrap()
     }
 
     #[cfg(target_os = "macos")]
@@ -282,7 +284,7 @@ mod tests {
     fn one_from_youtube_is_opened_and_can_be_done_again_here() {
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a YouTube video                      │",
+            "│ Get the words from a video                              │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://youtu.be/abc123XYZ_0                      ⏎ │ │",

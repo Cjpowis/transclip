@@ -1,9 +1,12 @@
 //! `transclip --report`: a short description of this setup and the last
 //! problem, to paste into a GitHub issue. The home folder's path (it holds
-//! the username), links and YouTube video IDs are left out.
+//! the username), links, and the ids of videos, playlists and accounts on
+//! any site are left out.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::platform::{self, Platform};
 
 pub const NEW_ISSUE: &str = "https://github.com/Cjpowis/transclip/issues/new";
 
@@ -148,7 +151,7 @@ fn ago(secs: u64) -> String {
 }
 
 /// Leave out what could identify the person: the home folder's path,
-/// links, and YouTube video IDs.
+/// links, and the ids of videos, playlists and accounts.
 pub fn scrub(s: &str) -> String {
     let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     scrub_with(s, home.as_deref())
@@ -163,7 +166,7 @@ fn scrub_with(s: &str, home: Option<&str>) -> String {
             s = replace_ignoring_case(&s, &form, "~");
         }
     }
-    hide_lists_and_channels(&hide_video_ids(&hide_links(&hide_user_names(&s))))
+    hide_names(&hide_links(&hide_user_names(&s)))
 }
 
 /// Replace `find` wherever it's a whole path: not where it's only the start
@@ -219,69 +222,75 @@ fn hide_user_names(s: &str) -> String {
     out
 }
 
+/// Links: those that start "http://" or "https://", and those to a site
+/// Transclip names written without that ("tiktok.com/@someone/video/…").
 fn hide_links(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find("http") {
+    // In any case: "HTTPS://Example.com/…" is a link too.
+    while let Some(i) = rest.to_ascii_lowercase().find("http") {
         let (before, from) = rest.split_at(i);
         out.push_str(before);
-        if from.starts_with("https://") || from.starts_with("http://") {
+        let scheme = from.get(..8).unwrap_or(from).to_ascii_lowercase();
+        if scheme.starts_with("https://") || scheme.starts_with("http://") {
             let end = from.find(char::is_whitespace).unwrap_or(from.len());
             out.push_str("(link)");
             rest = &from[end..];
         } else {
-            out.push_str("http");
+            out.push_str(&from[..4]);
             rest = &from[4..];
         }
     }
     out.push_str(rest);
-    out
+    hide_bare_links(&out)
 }
 
-/// yt-dlp names the video in its messages: "[youtube] dQw4w9WgXcQ: ...".
-fn hide_video_ids(s: &str) -> String {
-    const TAG: &str = "[youtube] ";
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(TAG) {
-        let (before, from) = rest.split_at(i + TAG.len());
-        out.push_str(before);
-        let id_len = from
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .unwrap_or(from.len());
-        if id_len == 11 {
-            out.push_str("(video)");
-            rest = &from[11..];
-        } else {
-            rest = from;
-        }
-    }
-    out.push_str(rest);
-    out
+/// A word that's a link to a site Transclip names or refuses, written
+/// without its "https://": its address and a path after it.
+fn hide_bare_links(s: &str) -> String {
+    s.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let (link, space) = word.split_at(word.trim_end().len());
+            let inner = link.trim_matches(|c: char| "'\"()<>[],;".contains(c));
+            let host = inner.split('/').next().unwrap_or("");
+            let has_path = inner.len() > host.len() + 1;
+            let host = host.to_ascii_lowercase();
+            let known =
+                Platform::from_host(&host).is_some() || platform::refused_host(&host).is_some();
+            if has_path && known {
+                format!("{}{space}", link.replace(inner, "(link)"))
+            } else {
+                word.to_string()
+            }
+        })
+        .collect()
 }
 
-/// yt-dlp names a playlist or a channel after a tag of its own, as it does a
-/// video: "[youtube:tab] PL…: …", "[youtube:tab] @someone: …" (audit C12).
-/// What it says itself ("[youtube:tab] Downloading webpage") stays.
-fn hide_lists_and_channels(s: &str) -> String {
-    const TAG: &str = "[youtube:";
-    const NAMED: &str = "(playlist or channel)";
+/// yt-dlp names the video in its messages, after the name of the part of it
+/// that reads the site: "[youtube] dQw4w9WgXcQ: …", "[Reddit] 1abcde: …",
+/// "[TikTok] 7106594312292453675: …". A playlist or an account is named after
+/// a name of its own: "[youtube:tab] PL…: …", "[youtube:tab] @someone: …"
+/// (audit C12), "[tiktok:user] @someone: …". What yt-dlp says itself
+/// ("[youtube:tab] Downloading webpage") stays. A YouTube video's id is
+/// eleven letters, so "[youtube] search: …" is kept too.
+fn hide_names(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find(TAG) {
+    while let Some(i) = rest.find('[') {
         let (before, from) = rest.split_at(i);
         out.push_str(before);
-        // A tag is one word: "[youtube:tab] ", "[youtube:shorts:pivot] ".
-        let tag_end = from[TAG.len()..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || "_-:".contains(c)))
-            .map(|at| TAG.len() + at);
-        let Some(end) = tag_end.filter(|&end| from[end..].starts_with("] ")) else {
-            out.push_str(TAG);
-            rest = &from[TAG.len()..];
+        // A tag is one word: "[youtube] ", "[youtube:shorts:pivot] ".
+        let tag_end = from[1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "_-:.".contains(c)))
+            .map(|at| 1 + at);
+        let Some(end) = tag_end.filter(|&end| end > 1 && from[end..].starts_with("] ")) else {
+            out.push('[');
+            rest = &from[1..];
             continue;
         };
         let (tag, after) = from.split_at(end + 2);
         out.push_str(tag);
+        let tag = &tag[1..end];
         // What it names runs up to a colon, with no space in it, or up to
         // " page 2:" and the like, when yt-dlp goes through it a page at a time.
         let name = after
@@ -291,11 +300,22 @@ fn hide_lists_and_channels(s: &str) -> String {
             .strip_prefix(" page ")
             .map(|n| n.trim_start_matches(|c: char| c.is_ascii_digit()))
             .is_some_and(|n| n.starts_with(':') && n.len() < after.len() - name - 6);
-        if name > 0 && (after[name..].starts_with(':') || paged) {
-            out.push_str(NAMED);
-            rest = &after[name..];
-        } else {
-            rest = after;
+        let named = name > 0 && (after[name..].starts_with(':') || paged);
+        // A YouTube video's id is eleven of these, whatever follows it.
+        let id = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        let hidden = match tag.split_once(':') {
+            None if tag == "youtube" => (id == 11).then_some(("(video)", id)),
+            Some(("youtube", _)) => named.then_some(("(playlist or channel)", name)),
+            _ => named.then_some(("(id)", name)),
+        };
+        match hidden {
+            Some((words, length)) => {
+                out.push_str(words);
+                rest = &after[length..];
+            }
+            None => rest = after,
         }
     }
     out.push_str(rest);
@@ -421,5 +441,107 @@ mod tests {
         assert_eq!(ago(10 * 60), "10 minutes ago");
         assert_eq!(ago(3 * 3_600), "3 hours ago");
         assert_eq!(ago(3 * 86_400), "3 days ago");
+    }
+
+    /// A video's id, a playlist's or an account's name, on any site, says as
+    /// much as a YouTube video's id does: real error lines from each.
+    #[test]
+    fn leaves_out_every_sites_ids() {
+        for (said, left) in [
+            (
+                "yt-dlp couldn't read that link: [facebook] 1234567890123456: This video is private",
+                "yt-dlp couldn't read that link: [facebook] (id): This video is private",
+            ),
+            (
+                "[TikTok] 7106594312292453675: Video not available, status code 10204",
+                "[TikTok] (id): Video not available, status code 10204",
+            ),
+            (
+                "[instagram] C1a2B3c4D5e: Requested content is not available",
+                "[instagram] (id): Requested content is not available",
+            ),
+            (
+                "[facebook] 1234567890123456: This video is only available for registered users",
+                "[facebook] (id): This video is only available for registered users",
+            ),
+            (
+                "[twitter] 1234567890123456789: Requested tweet is unavailable",
+                "[twitter] (id): Requested tweet is unavailable",
+            ),
+            (
+                "[Reddit] 1abcde: No media found",
+                "[Reddit] (id): No media found",
+            ),
+            (
+                "[BiliBili] BV1xx411c7mD: Video geo-restricted by the owner",
+                "[BiliBili] (id): Video geo-restricted by the owner",
+            ),
+            (
+                "[facebook:reel] 1234567890123456: This reel is only available to friends",
+                "[facebook:reel] (id): This reel is only available to friends",
+            ),
+            (
+                "[tiktok:user] @someone.else_99: This account is private",
+                "[tiktok:user] (id): This account is private",
+            ),
+            (
+                "[generic] video_of_my_kids: Unable to download webpage",
+                "[generic] (id): Unable to download webpage",
+            ),
+            (
+                "[instagram:user] someone page 2: Downloading JSON",
+                "[instagram:user] (id) page 2: Downloading JSON",
+            ),
+        ] {
+            assert_eq!(scrub_with(said, None), left, "{said}");
+        }
+        // What yt-dlp says for itself stays, and so does what isn't a tag.
+        for kept in [
+            "[instagram] Downloading webpage",
+            "[generic] Unable to download webpage: HTTP Error 404: Not Found",
+            "<urlopen error [Errno 8] nodename nor servname provided>",
+            "[WinError 32] The process cannot access the file",
+            "[] nothing",
+        ] {
+            assert_eq!(scrub_with(kept, None), kept);
+        }
+    }
+
+    /// The independent review: a link written in capitals was kept.
+    #[test]
+    fn leaves_out_links_whatever_their_case() {
+        assert_eq!(
+            scrub_with(
+                "no video at HTTPS://Example.com/my-kids/video.mp4: or Https://example.org/x",
+                None
+            ),
+            "no video at (link) or (link)"
+        );
+        assert_eq!(scrub_with("HTTPD and httpx", None), "HTTPD and httpx");
+    }
+
+    /// Links to the sites Transclip names are left out however they're
+    /// written; words that only look like an address aren't.
+    #[test]
+    fn leaves_out_links_written_without_https() {
+        assert_eq!(
+            scrub_with(
+                "couldn't read tiktok.com/@someone/video/7106594312292453675, nor (vm.tiktok.com/ZMabc/) or 'x.com/someone/status/1'",
+                None
+            ),
+            "couldn't read (link), nor ((link)) or '(link)'"
+        );
+        // Nor those to a site Transclip refuses.
+        assert_eq!(
+            scrub_with("from vimeo.com/76979871 and twitch.tv/videos/1", None),
+            "from (link) and (link)"
+        );
+        for kept in [
+            "x.com and tiktok.com are sites",
+            "version 2.3/4 of example.com/page",
+            "a/b/c",
+        ] {
+            assert_eq!(scrub_with(kept, None), kept);
+        }
     }
 }

@@ -408,7 +408,8 @@ impl Browse {
                 list.add(Line::default(), None);
             }
             let when = format!("  {:>6} ", l.when.day.short(today));
-            list.add(row(TICKED, &l.title, &when, width, i == chosen), Some(i));
+            let title = crate::home::shown_title(l);
+            list.add(row(TICKED, &title, &when, width, i == chosen), Some(i));
             let under = if i.abs_diff(chosen) <= near {
                 let search = &found.search;
                 let look = || Under::of(history, search, *id).ok();
@@ -597,7 +598,7 @@ fn around(words: &str, hit: Range<usize>, width: usize) -> Range<usize> {
 mod tests {
     use super::*;
     use crate::dates::When;
-    use crate::history::Video;
+    use crate::history::{Video, VideoKey};
     use crate::text::Block;
     use crate::{Source, Transcript};
     use ratatui::Terminal;
@@ -620,8 +621,11 @@ mod tests {
                 .collect(),
         };
         let video = Video {
-            id: format!("video{n:06}"),
-            ..Video::default()
+            id: VideoKey::youtube(&format!("video{n:06}")).unwrap(),
+            link: String::new(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
         };
         history.save(&t, &video).unwrap();
     }
@@ -699,6 +703,7 @@ mod tests {
             title: title.into(),
             words,
             when: When::read(when).unwrap(),
+            site: crate::platform::Site::Known(crate::platform::Platform::YouTube),
         };
         browse.today = When::read("2026-11-23 16:00").unwrap().day;
         browse.all = vec![
