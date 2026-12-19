@@ -3,7 +3,7 @@
 Get the full transcript of a YouTube or Facebook video onto your clipboard,
 ready to paste into ChatGPT, your notes, or anywhere else.
 
-**Early preview, version 0.4.** For Macs with Apple Silicon (M1 or later) and
+**Early preview, version 0.5.** For Macs with Apple Silicon (M1 or later) and
 macOS 13.4 or newer. Free and open source.
 
 ## What it runs on
@@ -37,8 +37,8 @@ macOS 13.4 or newer. Free and open source.
    NVIDIA's speech model (about 650 MB), so it's ready for the first video
    that needs it.
 
-Already have Transclip 0.2? `brew upgrade transclip`, then
-`transclip --delete-model` to free the 650 MB the old version downloaded.
+Already have Transclip? `brew upgrade transclip` gets 0.5. Coming from 0.2,
+also run `transclip --delete-model` to free the 650 MB it downloaded.
 
 ## Use
 
@@ -108,23 +108,65 @@ straight away and search it. The first time the home screen opens, Transclip
 asks whether to. Neither answer is chosen for you: press `1` or `2`, or an
 arrow and then Return. No transcripts are kept until you say yes.
 
-- **Recent:** the home screen shows your newest five videos. Press `↓` to pick
-  one, or to see all of History.
-- **History** lists every transcript under the date it was made. Type to
-  search the titles and the words; Return opens one at the first match, and
-  `n` goes to the next. In Japanese, Chinese and Thai, only the start of a
-  phrase can be found, not a word in the middle of one.
-- **Opening one** shows it as it was, and copies it. `d` deletes it, after
-  asking.
+- **Recent:** the home screen fills the window with your newest videos, as
+  columns: where each is from, its title, how many words and when. A video
+  done more than once has ×2, ×3 beside it. Press `↓` to pick one, or to see
+  all of History, and `P` to pin the one picked to the top (up to five, or as
+  many as Options allows; `P` again unpins it). Overview at the bottom has
+  the totals, when there's room for it. `/` goes to History's search, and `?`
+  shows every key.
+- **History** lists every video under the day it was made. Type to search the
+  titles and the words; Return opens one at the first match, and `n` goes to
+  the next. In Japanese, Chinese and Thai, only the start of a phrase can be
+  found, not a word in the middle of one. `↓` goes into the list, where
+  letters are keys (`/` goes back to the search, `?` lists them):
+  - `s` sorts: newest or oldest, most or fewest words, longest or shortest,
+    title, YouTube then Facebook, by channel, most or fewest words a minute,
+    and fastest or slowest channels. Words a minute is a video's words over
+    its length; a channel's is all its videos' words over all their minutes.
+  - `→` shows a video's copies, ⭐ the one that opens; `d` makes the copy
+    you're on the default, `o` deletes the others, `←` closes them.
+  - `Space` picks videos, `a` picks them all, and `x` deletes them, or the one
+    you're on, asking "y or n?" first. For ten seconds, or as long as Options
+    says, `u` brings them back.
+  - `p` pins or unpins one.
+- **Opening one** shows it as it was, and copies it (unless Options says only
+  with `c`). `x` deletes it, asking "y or n?" first.
 - **A video you already have:** pasting it again asks whether to open the
   saved one (instant) or make it again.
 
 History is kept in `~/Library/Application Support/transclip/transclip.db`,
 which only your user can read. To delete it, quit Transclip, then delete
 `transclip.db` and, if they're there, `transclip.db-wal` and
-`transclip.db-shm` beside it. The first question is then asked again. This is
-also how to stop keeping transcripts: the answer can't be changed inside
-Transclip yet.
+`transclip.db-shm` beside it. The first question is then asked again. Keeping
+History can also be turned off, or all of it deleted, in Options.
+
+## Settings
+
+Press `O` on the home screen, with nothing in the box, for Options. A live
+preview at the top shows what the setting you're on changes. `↑` `↓` choose,
+`←` `→` change, `r` puts one back, and Esc is done; each change is kept as you
+make it.
+
+- **Front screen:** a blank line between videos, a label beside the pin, how
+  many can be pinned (0 turns pinning off), how many videos to show, the space
+  above Overview, and Overview itself.
+- **Look:** the site icons (YouTube's and Facebook's logos, which need a font
+  with icons such as a Nerd Font; a red ▶ and a blue f, the default; or none),
+  colours (ask the terminal, dark or light), the accent colour, and a 24- or
+  12-hour clock.
+- **Transcripts:** copy as soon as it's ready or only with `c`, timestamps by
+  paragraph or by sentence, also save a text file to Downloads, Desktop or
+  Documents, and where the words come from (captions first, or always your
+  Mac).
+- **Your data:** keep History on or off, how long `u` can undo a delete,
+  delete all History (it asks if you're sure, then for DELETE ALL typed in
+  capitals), tidy up transcripts older than 30 days, 3 months or a year
+  (pinned ones stay; it asks before deleting any), delete older copies, and
+  delete the speech model.
+
+These are for Transclip on screen only: `--print`, and output to a pipe or a
+file, stay as they were.
 
 ## Over SSH, to your phone
 
@@ -139,7 +181,7 @@ Inside tmux it works without changing any setting. Long copies need tmux 3.3
 or newer: tmux 3.2a drops a copy over about 20,000 characters, without saying
 so.
 
-## Options
+## Command-line options
 
 | Option | What it does |
 | --- | --- |
