@@ -573,10 +573,10 @@ fn history_knows_each_video_by_what_yt_dlp_calls_it() {
     let fb_vtt = ("facebook 2222222222222222".to_string(), FB_VTT.to_string());
     assert_eq!(rows, [fb_srt.clone(), fb_srt, fb_vtt]);
 
-    // Recent has each video once, with where it's from.
+    // Recent has each video once, with where it's from: Facebook's f.
     run.begin(&[], &[]);
-    run.shows("Rockets on Facebook VTT · Facebook");
-    run.shows("Rockets on Facebook SRT · Facebook");
+    run.shows("f Rockets on Facebook VTT");
+    run.shows("f Rockets on Facebook SRT");
     let now = common::screen(&run.written).join("\n");
     assert_eq!(now.matches("Rockets on Facebook SRT").count(), 1, "{now}");
 }
@@ -689,7 +689,7 @@ fn a_video_you_have_on_another_site_is_asked_about_once_looked_up() {
     run.shows("Esc  Back");
     run.send(ESC);
     run.home_again();
-    run.shows("Rockets on Facebook SRT · Facebook");
+    run.shows("f Rockets on Facebook SRT");
     assert_eq!(run.lookups(), 1);
 
     run.go(FB_SHARED);

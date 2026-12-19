@@ -1,22 +1,27 @@
-//! The History screen: every transcript, newest first under dates, and a box
-//! at the top to search them with.
+//! The History screen: every video, newest first under dates or sorted
+//! another way, with a box at the top to search them with, and what can be
+//! done to one or several at once: pin, choose the copy to use, delete with
+//! a moment to undo it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
-use ratatui::style::{Style, Stylize};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::dates::Day;
 use crate::field::{Edit, Field, Look};
-use crate::history::{History, Hits, Listed, Search, Trouble};
-use crate::home::{TICKED, transcripts};
-use crate::look::{AMBER, ENTER, MUTED, RED, capped, cut, fitted, keys_on_edge_to_fit, page, row};
+use crate::history::{History, Hits, Kept, Listed, Search, Trouble};
+use crate::look::{self, AMBER, ENTER, MUTED, RED, capped, cut, green, keys_on_edge, page};
 use crate::progress::CROSS;
+use crate::settings::Settings;
 use crate::text;
 use crate::typing::{Run, right_behind, typed};
 use crate::{cleanup, viewer};
@@ -37,6 +42,61 @@ enum Act {
     Open,
     Back,
     Quit,
+}
+
+/// The ways the list can be sorted.
+pub const SORTS: [&str; 13] = [
+    "Newest first",
+    "Oldest first",
+    "Most words",
+    "Fewest words",
+    "Longest video",
+    "Shortest video",
+    "Title A to Z",
+    "YouTube, then Facebook",
+    "By channel",
+    "Most words a minute",
+    "Fewest words a minute",
+    "Fastest channels",
+    "Slowest channels",
+];
+const HINTS: [&str; 13] = [
+    "▼ date",
+    "▲ date",
+    "▼ words",
+    "▲ words",
+    "▼ length",
+    "▲ length",
+    "",
+    "",
+    "",
+    "▼ speed",
+    "▲ speed",
+    "▼ speed",
+    "▲ speed",
+];
+
+/// A row of the list: a video, or one of its copies under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Video(usize),
+    Copy(usize, usize),
+}
+
+/// Being asked before it's done.
+struct Confirm {
+    ids: Vec<i64>,
+    question: String,
+    /// What's said once it's done.
+    done: String,
+}
+
+/// Deleted, but not for good until `until`: undone, they come back.
+struct Pending {
+    ids: Vec<i64>,
+    said: String,
+    from: Instant,
+    until: Instant,
 }
 
 /// What a search found.
@@ -61,9 +121,15 @@ pub struct Browse {
     field: Field,
     /// Read, or to be done, but not taken in yet.
     next: VecDeque<Event>,
+    /// Every copy of every video, for searching.
     all: Vec<Listed>,
     /// Where each is in that.
     places: HashMap<i64, usize>,
+    videos: Vec<Kept>,
+    /// The video each copy is of.
+    video_of: HashMap<i64, usize>,
+    /// Pinned videos.
+    pins: Vec<String>,
     today: Day,
     /// While there's something in the box.
     found: Option<Found>,
@@ -71,38 +137,86 @@ pub struct Browse {
     failed: bool,
     /// Something that went wrong.
     problem: Option<String>,
+    /// Something done, said quietly until the next key.
+    note: Option<String>,
     chosen: usize,
     /// The first line of the list that's shown.
     top: usize,
     /// How many rows to move by a page.
     page: usize,
+    settings: Settings,
+    /// Whether keys are for the list, rather than typing in the box.
+    in_list: bool,
+    /// Videos whose copies are shown under them.
+    open: HashSet<String>,
+    /// Videos chosen to do something to together.
+    picked: HashSet<String>,
+    /// The rows of the list, as last made.
+    entries: Vec<Entry>,
+    confirm: Option<Confirm>,
+    pending: Option<Pending>,
+    /// The sort menu, open, with the one highlighted.
+    sorting: Option<usize>,
+    help: bool,
+    /// Where the sort chosen is remembered, with what's chosen in Options.
+    kept_in: Option<PathBuf>,
 }
 
 impl Browse {
     pub fn new(history: &History) -> Result<Browse, Trouble> {
-        let all = history.all()?;
-        Ok(Browse {
+        let mut browse = Browse {
             field: Field::new(),
             next: VecDeque::new(),
-            places: places(&all),
-            all,
+            all: Vec::new(),
+            places: HashMap::new(),
+            videos: Vec::new(),
+            video_of: HashMap::new(),
+            pins: Vec::new(),
             today: history.today()?,
             found: None,
             failed: false,
             problem: None,
+            note: None,
             chosen: 0,
             top: 0,
             page: 1,
-        })
+            settings: Settings::kept(),
+            kept_in: crate::icons::path(),
+            in_list: false,
+            open: HashSet::new(),
+            picked: HashSet::new(),
+            entries: Vec::new(),
+            confirm: None,
+            pending: None,
+            sorting: None,
+            help: false,
+        };
+        browse.read(history)?;
+        Ok(browse)
+    }
+
+    /// Read it all again.
+    fn read(&mut self, history: &History) -> Result<(), Trouble> {
+        self.all = history.all()?;
+        self.places = places(&self.all);
+        self.videos = history.videos()?;
+        self.video_of = self
+            .videos
+            .iter()
+            .enumerate()
+            .flat_map(|(i, v)| v.copies.iter().map(move |c| (c.id, i)))
+            .collect();
+        self.pins = history.pins()?;
+        self.today = history.today()?;
+        self.rebuild();
+        Ok(())
     }
 
     /// After one was opened, and maybe deleted. What was chosen stays so if
     /// it's still there, and otherwise the one that has taken its place is.
     pub fn refresh(&mut self, history: &History) -> Result<(), Trouble> {
         let id = self.chosen_id();
-        self.all = history.all()?;
-        self.places = places(&self.all);
-        self.today = history.today()?;
+        self.read(history)?;
         self.search(history);
         let ids = self.ids();
         self.chosen = id
@@ -121,52 +235,298 @@ impl Browse {
         self.all.is_empty()
     }
 
+    fn hidden(&self, id: i64) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.ids.contains(&id))
+    }
+
+    /// A video's copies that aren't waiting to be deleted, and which of them
+    /// is the one to use.
+    fn shown_copies(&self, v: &Kept) -> (Vec<usize>, Option<usize>) {
+        let shown: Vec<usize> = (0..v.copies.len())
+            .filter(|c| !self.hidden(v.copies[*c].id))
+            .collect();
+        let main = if shown.contains(&v.main) {
+            Some(v.main)
+        } else {
+            shown.first().copied()
+        };
+        (shown, main)
+    }
+
+    /// The videos to list, sorted and under headings.
+    fn groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut order: Vec<usize> = (0..self.videos.len())
+            .filter(|i| self.shown_copies(&self.videos[*i]).1.is_some())
+            .collect();
+        let main = |i: usize| {
+            let v = &self.videos[i];
+            &v.copies[self.shown_copies(v).1.unwrap_or(0)]
+        };
+        let time = |l: &Listed| {
+            let d = l.when.day;
+            (d.year, d.month, d.day, l.when.hour, l.when.minute)
+        };
+        let length = |i: usize| self.videos[i].length.map(|s| s as u64);
+        // Words a minute: the default copy's words over the video's length.
+        let speed = |i: usize| -> Option<u64> {
+            let secs = self.videos[i].length.filter(|s| *s >= 1.0)?;
+            Some((main(i).words as f64 / (secs / 60.0)).round() as u64)
+        };
+        // A channel's: all its videos' words over all their minutes, so a
+        // long one counts for more than a short one.
+        let mut channel_speed: HashMap<String, (f64, f64, usize)> = HashMap::new();
+        for i in &order {
+            if let (Some(c), Some(secs)) = (&self.videos[*i].channel, self.videos[*i].length) {
+                let e = channel_speed.entry(c.clone()).or_default();
+                e.0 += main(*i).words as f64;
+                e.1 += secs / 60.0;
+                e.2 += 1;
+            }
+        }
+        let chan = |i: usize| -> Option<(u64, String, usize)> {
+            let c = self.videos[i].channel.clone()?;
+            let (words, mins, n) = channel_speed.get(&c)?;
+            (*mins > 0.0).then(|| ((words / mins).round() as u64, c, *n))
+        };
+        match self.settings.sort {
+            9 => order.sort_by_key(|i| (speed(*i).is_none(), std::cmp::Reverse(speed(*i)))),
+            10 => order.sort_by_key(|i| (speed(*i).is_none(), speed(*i))),
+            11 => order.sort_by_key(|i| {
+                let c = chan(*i);
+                (
+                    c.is_none(),
+                    std::cmp::Reverse(c.as_ref().map(|c| c.0)),
+                    c.map(|c| c.1),
+                    std::cmp::Reverse(speed(*i)),
+                )
+            }),
+            12 => order.sort_by_key(|i| {
+                let c = chan(*i);
+                (
+                    c.is_none(),
+                    c.as_ref().map(|c| c.0),
+                    c.map(|c| c.1),
+                    speed(*i),
+                )
+            }),
+            1 => order.sort_by_key(|i| time(main(*i))),
+            2 => order.sort_by_key(|i| std::cmp::Reverse(main(*i).words)),
+            3 => order.sort_by_key(|i| main(*i).words),
+            4 => order.sort_by_key(|i| (length(*i).is_none(), std::cmp::Reverse(length(*i)))),
+            5 => order.sort_by_key(|i| (length(*i).is_none(), length(*i))),
+            6 => order.sort_by_key(|i| main(*i).title.to_lowercase()),
+            7 => order.sort_by_key(|i| {
+                let site = main(*i).site.name().to_string();
+                let rank = match site.as_str() {
+                    "YouTube" => 0,
+                    "Facebook" => 1,
+                    _ => 2,
+                };
+                (rank, std::cmp::Reverse(time(main(*i))))
+            }),
+            8 => order.sort_by_key(|i| {
+                let channel = self.videos[*i].channel.clone().map(|c| c.to_lowercase());
+                (
+                    channel.is_none(),
+                    channel,
+                    std::cmp::Reverse(time(main(*i))),
+                )
+            }),
+            _ => order.sort_by_key(|i| std::cmp::Reverse(time(main(*i)))),
+        }
+        let heading = |i: usize| -> String {
+            let l = main(i);
+            match self.settings.sort {
+                2 | 3 => match l.words {
+                    5000.. => "5,000 words or more".into(),
+                    1000..5000 => "1,000 to 4,999 words".into(),
+                    _ => "Under 1,000 words".into(),
+                },
+                4 | 5 => match length(i) {
+                    Some(1200..) => "20 minutes or more".into(),
+                    Some(300..1200) => "5 to 20 minutes".into(),
+                    Some(_) => "Under 5 minutes".into(),
+                    None => "Length not known".into(),
+                },
+                6 => l
+                    .title
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .filter(|c| c.is_alphabetic())
+                    .map_or("#".into(), |c| c.to_uppercase().to_string()),
+                7 => match l.site.name() {
+                    "" => "Other sites".into(),
+                    name => name.to_string(),
+                },
+                8 => self.videos[i]
+                    .channel
+                    .clone()
+                    .unwrap_or_else(|| "Channel not known".into()),
+                9 | 10 => match speed(i) {
+                    Some(181..) => "Fast · over 180 words a minute".into(),
+                    Some(130..=180) => "Steady · 130 to 180".into(),
+                    Some(_) => "Slow · under 130".into(),
+                    None => "Length not known".into(),
+                },
+                11 | 12 => match chan(i) {
+                    Some((avg, c, 1)) => format!("{c} · {avg} a minute · 1 video"),
+                    Some((avg, c, n)) => format!("{c} · {avg} a minute · {n} videos"),
+                    None => "Speed not known".into(),
+                },
+                _ => l.when.day.heading(self.today),
+            }
+        };
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for i in order {
+            let h = heading(i);
+            match groups.last_mut() {
+                Some((last, list)) if *last == h => list.push(i),
+                _ => groups.push((h, vec![i])),
+            }
+        }
+        groups
+    }
+
+    /// Make the rows again, after anything that changes them.
+    fn rebuild(&mut self) {
+        let mut entries = Vec::new();
+        for (_, list) in self.groups() {
+            for v in list {
+                entries.push(Entry::Video(v));
+                let kept = &self.videos[v];
+                let (shown, _) = self.shown_copies(kept);
+                if shown.len() > 1 && self.open.contains(&kept.key) {
+                    entries.extend(shown.into_iter().map(|c| Entry::Copy(v, c)));
+                }
+            }
+        }
+        self.entries = entries;
+        // A search lists its hits, which can be more than there are rows.
+        self.chosen = self.chosen.min(self.ids().len().saturating_sub(1));
+    }
+
     fn ids(&self) -> Vec<i64> {
         match &self.found {
-            Some(found) => found.ids.clone(),
+            Some(found) => found
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| !self.hidden(*id))
+                .collect(),
             None if self.failed => Vec::new(),
-            None => self.all.iter().map(|l| l.id).collect(),
+            None => self.entries.iter().map(|e| self.id_of(*e)).collect(),
         }
+    }
+
+    fn id_of(&self, e: Entry) -> i64 {
+        match e {
+            Entry::Video(v) => {
+                let kept = &self.videos[v];
+                kept.copies[self.shown_copies(kept).1.unwrap_or(0)].id
+            }
+            Entry::Copy(v, c) => self.videos[v].copies[c].id,
+        }
+    }
+
+    /// The row chosen, while it's the whole list that's shown: not what a
+    /// search found, or nothing after one that failed.
+    fn list_entry(&self) -> Option<Entry> {
+        self.entries
+            .get(self.chosen)
+            .copied()
+            .filter(|_| self.found.is_none() && !self.failed)
     }
 
     fn chosen_id(&self) -> Option<i64> {
+        self.ids().get(self.chosen).copied()
+    }
+
+    /// The video of the row that's chosen.
+    fn chosen_video(&self) -> Option<usize> {
         match &self.found {
-            Some(found) => found.ids.get(self.chosen).copied(),
+            Some(_) => self
+                .chosen_id()
+                .and_then(|id| self.video_of.get(&id).copied()),
             None if self.failed => None,
-            None => self.all.get(self.chosen).map(|l| l.id),
+            None => self.entries.get(self.chosen).map(|e| match e {
+                Entry::Video(v) | Entry::Copy(v, _) => *v,
+            }),
         }
     }
 
-    /// Show it until something's asked for.
+    /// Show it until something's asked for. What was said yes to deleting
+    /// is deleted however it's left, the screen going wrong included.
     pub fn ask(&mut self, terminal: &mut DefaultTerminal, history: &History) -> Result<Asked> {
+        let asked = self.asking(terminal, history);
+        if asked.is_err() {
+            self.finish_deleting(history);
+        }
+        asked
+    }
+
+    fn asking(&mut self, terminal: &mut DefaultTerminal, history: &History) -> Result<Asked> {
         self.field.touch();
         self.drop_what_was_for_a_transcript();
         loop {
+            // The time to undo has run out.
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|p| Instant::now() >= p.until)
+            {
+                self.finish_deleting(history);
+            }
             let cursor = self.field.blink();
             cleanup::on_screen(|| terminal.draw(|f| self.draw(f, history, cursor)))?;
             let event = match self.next.pop_front() {
                 Some(event) => event,
-                None if event::poll(Duration::from_millis(250))? => event::read()?,
+                None if event::poll(Duration::from_millis(200))? => event::read()?,
                 None => continue,
             };
             self.hears(&event);
-            match self.take(event, &mut right_behind) {
+            match self.take(event, history, &mut right_behind) {
                 Act::Nothing => {}
-                Act::Search => {
-                    self.problem = None;
-                    self.search(history);
-                    (self.chosen, self.top) = (0, 0);
+                Act::Search => self.look_again(history),
+                Act::Open if self.quitting() => {
+                    self.finish_deleting(history);
+                    return Ok(Asked::Quit);
                 }
-                Act::Open if self.quitting() => return Ok(Asked::Quit),
                 Act::Open => {
                     if let Some(id) = self.chosen_id() {
+                        self.finish_deleting(history);
                         let search = self.found.as_ref().map(|f| f.search.clone());
                         return Ok(Asked::Open(id, search));
                     }
                 }
-                Act::Back => return Ok(Asked::Back),
-                Act::Quit => return Ok(Asked::Quit),
+                Act::Back => {
+                    self.finish_deleting(history);
+                    return Ok(Asked::Back);
+                }
+                Act::Quit => {
+                    self.finish_deleting(history);
+                    return Ok(Asked::Quit);
+                }
             }
+        }
+    }
+
+    /// What's in the box changed: look for it, from the top. What was picked
+    /// is let go, so nothing that isn't shown can be deleted with what is.
+    fn look_again(&mut self, history: &History) {
+        self.problem = None;
+        self.picked.clear();
+        self.search(history);
+        (self.chosen, self.top) = (0, 0);
+    }
+
+    /// Delete for good what's waiting to be.
+    fn finish_deleting(&mut self, history: &History) {
+        if let Some(p) = self.pending.take() {
+            if let Err(e) = history.delete_ids(&p.ids) {
+                self.problem = Some(format!("Couldn't delete: {e}"));
+            }
+            let _ = self.read(history);
+            self.search(history);
         }
     }
 
@@ -183,6 +543,9 @@ impl Browse {
         if pressed && !self.failed {
             self.problem = None;
         }
+        if pressed {
+            self.note = None;
+        }
     }
 
     /// A key that came right behind Enter was for what it opened, not for here
@@ -198,9 +561,17 @@ impl Browse {
         self.next.iter().any(quits)
     }
 
-    fn take(&mut self, event: Event, behind: &mut impl FnMut(Duration) -> Option<Event>) -> Act {
+    fn take(
+        &mut self,
+        event: Event,
+        history: &History,
+        behind: &mut impl FnMut(Duration) -> Option<Event>,
+    ) -> Act {
         match event {
-            Event::Paste(pasted) => self.insert(pasted.trim()),
+            Event::Paste(pasted) => {
+                self.in_list = false;
+                self.insert(pasted.trim())
+            }
             Event::Mouse(m) => {
                 match m.kind {
                     MouseEventKind::ScrollDown => self.move_by(1),
@@ -209,25 +580,76 @@ impl Browse {
                 }
                 Act::Nothing
             }
-            Event::Key(k) if k.kind == KeyEventKind::Press => match typed(&k) {
-                Some(first) => {
-                    let run = Run::from(first, behind);
-                    self.next.extend(run.next);
-                    let act = self.insert(&run.words);
-                    if !run.enter {
-                        act
-                    } else if act == Act::Search {
-                        // Enter on what was typed a moment before opens it
-                        // once it's been looked for.
-                        self.next.push_front(Event::Key(KeyCode::Enter.into()));
-                        act
-                    } else {
-                        Act::Open
-                    }
+            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                if viewer::is_ctrl_c(&k) {
+                    return Act::Quit;
                 }
-                None => self.key(&k),
-            },
+                if self.help {
+                    self.help = false;
+                    return Act::Nothing;
+                }
+                if self.sorting.is_some() {
+                    return self.sort_key(&k, history);
+                }
+                if self.confirm.is_some() {
+                    // Only a plain y on its own says yes: not Ctrl-Y, or one
+                    // at the start of a paste that came as keys.
+                    let yes = match k.code {
+                        KeyCode::Char(c @ ('y' | 'Y')) if !crate::typing::held(&k) => {
+                            let run = Run::from(c, behind);
+                            self.next.extend(run.next);
+                            run.words.chars().count() == 1 && !run.enter
+                        }
+                        _ => false,
+                    };
+                    return self.confirm_key(yes, history);
+                }
+                let letter = matches!(k.code, KeyCode::Char(_)) && !crate::typing::held(&k);
+                match typed(&k) {
+                    // In the list a letter on its own does something; several
+                    // at once are a paste that came as keys (on Windows), so
+                    // its letters aren't keys, and it goes in the box.
+                    Some(first) if self.in_list && letter => {
+                        let run = Run::from(first, behind);
+                        if run.words.chars().count() == 1
+                            && !run.enter
+                            && let Some(act) = self.list_key(&k, history)
+                        {
+                            self.next.extend(run.next);
+                            return act;
+                        }
+                        self.typed_run(run)
+                    }
+                    _ if self.in_list
+                        && let Some(act) = self.list_key(&k, history) =>
+                    {
+                        act
+                    }
+                    Some(first) => {
+                        let run = Run::from(first, behind);
+                        self.typed_run(run)
+                    }
+                    None => self.key(&k),
+                }
+            }
             _ => Act::Nothing,
+        }
+    }
+
+    /// What was typed goes in the box.
+    fn typed_run(&mut self, run: Run) -> Act {
+        self.in_list = false;
+        self.next.extend(run.next);
+        let act = self.insert(&run.words);
+        if !run.enter {
+            act
+        } else if act == Act::Search {
+            // Enter on what was typed a moment before opens it once it's been
+            // looked for.
+            self.next.push_front(Event::Key(KeyCode::Enter.into()));
+            act
+        } else {
+            Act::Open
         }
     }
 
@@ -239,10 +661,287 @@ impl Browse {
         }
     }
 
-    fn key(&mut self, k: &KeyEvent) -> Act {
-        if viewer::is_ctrl_c(k) {
-            return Act::Quit;
+    /// A key while the list has them. None: it's for the box after all.
+    fn list_key(&mut self, k: &KeyEvent, history: &History) -> Option<Act> {
+        let held = crate::typing::held(k);
+        let video = self.chosen_video();
+        let entry = self.list_entry();
+        // A search lists transcripts, not videos with their copies.
+        let whole_list = self.found.is_none() && !self.failed;
+        let copies_hidden = "Clear the search to see a video's copies.";
+        match (k.code, typed(k)) {
+            (KeyCode::Esc, _) if !self.picked.is_empty() => self.picked.clear(),
+            (KeyCode::Esc, _) => return Some(Act::Back),
+            (KeyCode::Enter, _) => return Some(Act::Open),
+            (KeyCode::Right | KeyCode::Left, _) if !whole_list => {
+                self.note = Some(copies_hidden.into());
+            }
+            (KeyCode::Right, _) => {
+                if let Some(v) = video
+                    && self.videos[v].copies.len() > 1
+                {
+                    self.open.insert(self.videos[v].key.clone());
+                    self.rebuild();
+                }
+            }
+            (KeyCode::Left, _) => {
+                if let Some(v) = video {
+                    self.open.remove(&self.videos[v].key);
+                    self.rebuild();
+                    if let Some(at) = self.entries.iter().position(|e| *e == Entry::Video(v)) {
+                        self.chosen = at;
+                    }
+                }
+            }
+            (_, Some(_)) if held => return None,
+            (_, Some('/')) => self.in_list = false,
+            (_, Some('s')) => self.sorting = Some(self.settings.sort as usize),
+            (_, Some('?')) => self.help = true,
+            (_, Some(' ')) => {
+                if let Some(v) = video {
+                    let key = self.videos[v].key.clone();
+                    if !self.picked.remove(&key) {
+                        self.picked.insert(key);
+                    }
+                    self.move_by(1);
+                }
+            }
+            (_, Some('a')) => {
+                let videos: Vec<usize> = match &self.found {
+                    Some(_) => self
+                        .ids()
+                        .iter()
+                        .filter_map(|id| self.video_of.get(id).copied())
+                        .collect(),
+                    None => self
+                        .entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            Entry::Video(v) => Some(*v),
+                            Entry::Copy(..) => None,
+                        })
+                        .collect(),
+                };
+                for v in videos {
+                    self.picked.insert(self.videos[v].key.clone());
+                }
+            }
+            (_, Some('p' | 'P')) => {
+                if let Some(v) = video {
+                    self.pin(v, history);
+                }
+            }
+            (_, Some('u')) if self.pending.is_some() => {
+                self.pending = None;
+                self.note = Some("Brought back.".into());
+                self.rebuild();
+            }
+            (_, Some('d' | 'o')) if !whole_list => self.note = Some(copies_hidden.into()),
+            (_, Some('d')) => match entry {
+                Some(Entry::Copy(v, c)) => {
+                    let id = self.videos[v].copies[c].id;
+                    match history.choose_id(id) {
+                        Ok(()) => {
+                            let _ = self.read(history);
+                            self.note = Some("That copy is now the default.".into());
+                        }
+                        Err(e) => self.problem = Some(format!("Couldn't choose it: {e}")),
+                    }
+                }
+                _ => self.note = Some("Open a video's copies with → to choose the default.".into()),
+            },
+            (_, Some('x')) => self.ask_to_delete(),
+            (_, Some('o')) => {
+                if let Some(v) = video {
+                    let kept = &self.videos[v];
+                    let (shown, main) = self.shown_copies(kept);
+                    let others: Vec<i64> = shown
+                        .iter()
+                        .filter(|c| Some(**c) != main)
+                        .map(|c| kept.copies[*c].id)
+                        .collect();
+                    match others.len() {
+                        0 => self.note = Some("It has only the one copy.".into()),
+                        n => {
+                            let copies = if n == 1 {
+                                "copy".to_string()
+                            } else {
+                                format!("{n} copies")
+                            };
+                            self.confirm = Some(Confirm {
+                                ids: others,
+                                question: format!(
+                                    "Delete the other {copies}? The ⭐ one stays. y or n?"
+                                ),
+                                done: format!("Deleted the other {copies}."),
+                            });
+                        }
+                    }
+                }
+            }
+            (_, Some(_)) => return None,
+            _ => return None,
         }
+        Some(Act::Nothing)
+    }
+
+    /// Pin or unpin a video.
+    fn pin(&mut self, v: usize, history: &History) {
+        let key = self.videos[v].key.clone();
+        let mut pins = self.pins.clone();
+        if let Some(at) = pins.iter().position(|p| *p == key) {
+            pins.remove(at);
+            self.note = Some("Unpinned.".into());
+        } else if pins.len() >= self.settings.pins_most {
+            self.note = Some(match self.settings.pins_most {
+                0 => "Pinning is off in Options.".into(),
+                n => format!("You can pin up to {n}. Unpin one first, or allow more in Options."),
+            });
+            return;
+        } else {
+            pins.insert(0, key);
+            self.note = Some("Pinned to the top of the front screen.".into());
+        }
+        match history.set_pins(&pins) {
+            Ok(()) => self.pins = pins,
+            Err(e) => self.problem = Some(format!("Couldn't pin it: {e}")),
+        }
+    }
+
+    /// Ask before deleting what's picked, or else the row that's chosen:
+    /// only ever what's shown.
+    fn ask_to_delete(&mut self) {
+        let picked = |me: &Browse, v: usize| me.picked.contains(&me.videos[v].key);
+        let ids: Vec<i64> = if self.failed {
+            Vec::new()
+        } else if self.found.is_some() {
+            // A search lists transcripts: just those, not their videos'
+            // other copies.
+            if self.picked.is_empty() {
+                self.chosen_id().into_iter().collect()
+            } else {
+                self.ids()
+                    .into_iter()
+                    .filter(|id| self.video_of.get(id).is_some_and(|v| picked(self, *v)))
+                    .collect()
+            }
+        } else {
+            match self.list_entry() {
+                // One copy, on its own.
+                Some(Entry::Copy(v, c)) if self.picked.is_empty() => {
+                    vec![self.videos[v].copies[c].id]
+                }
+                // Each video's copies, as many as its row says.
+                _ => {
+                    let videos: Vec<usize> = if self.picked.is_empty() {
+                        self.chosen_video().into_iter().collect()
+                    } else {
+                        (0..self.videos.len())
+                            .filter(|v| picked(self, *v))
+                            .collect()
+                    };
+                    videos
+                        .iter()
+                        .flat_map(|v| {
+                            let kept = &self.videos[*v];
+                            self.shown_copies(kept)
+                                .0
+                                .into_iter()
+                                .map(|c| kept.copies[c].id)
+                        })
+                        .collect()
+                }
+            }
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut videos: Vec<usize> = ids
+            .iter()
+            .filter_map(|id| self.video_of.get(id).copied())
+            .collect();
+        videos.sort_unstable();
+        videos.dedup();
+        let pinned = videos
+            .iter()
+            .filter(|v| self.pins.contains(&self.videos[**v].key))
+            .count();
+        let what = match ids.len() {
+            1 => "this transcript".to_string(),
+            n => format!("these {n} transcripts"),
+        };
+        let pinned = match pinned {
+            0 => String::new(),
+            1 if videos.len() == 1 => " It's pinned.".into(),
+            n => format!(" {n} of them pinned."),
+        };
+        let done = match ids.len() {
+            1 => "Deleted 1 transcript.".to_string(),
+            n => format!("Deleted {n} transcripts."),
+        };
+        self.confirm = Some(Confirm {
+            ids,
+            question: format!("Delete {what}?{pinned} y or n?"),
+            done,
+        });
+    }
+
+    /// `yes`: y was pressed on its own. Anything else keeps them.
+    fn confirm_key(&mut self, yes: bool, history: &History) -> Act {
+        let Some(confirm) = self.confirm.take() else {
+            return Act::Nothing;
+        };
+        if !yes {
+            return Act::Nothing;
+        }
+        self.picked.clear();
+        // Anything waiting goes for good now.
+        self.finish_deleting(history);
+        if self.settings.undo == 0 {
+            if let Err(e) = history.delete_ids(&confirm.ids) {
+                self.problem = Some(format!("Couldn't delete: {e}"));
+            }
+            let _ = self.read(history);
+            self.search(history);
+            self.note = Some(confirm.done);
+        } else {
+            let now = Instant::now();
+            self.pending = Some(Pending {
+                ids: confirm.ids,
+                said: confirm.done,
+                from: now,
+                until: now + Duration::from_secs(u64::from(self.settings.undo)),
+            });
+            self.rebuild();
+        }
+        Act::Nothing
+    }
+
+    fn sort_key(&mut self, k: &KeyEvent, _history: &History) -> Act {
+        let Some(at) = self.sorting else {
+            return Act::Nothing;
+        };
+        match k.code {
+            KeyCode::Up => self.sorting = Some(at.saturating_sub(1)),
+            KeyCode::Down => self.sorting = Some((at + 1).min(SORTS.len() - 1)),
+            KeyCode::Enter => {
+                self.sorting = None;
+                self.settings.sort = at as u8;
+                // Remembered for next time.
+                if let Some(path) = &self.kept_in {
+                    let mut kept = Settings::read(path);
+                    kept.sort = at as u8;
+                    let _ = kept.write(path);
+                }
+                (self.chosen, self.top) = (0, 0);
+                self.rebuild();
+            }
+            _ => self.sorting = None,
+        }
+        Act::Nothing
+    }
+
+    fn key(&mut self, k: &KeyEvent) -> Act {
         match k.code {
             KeyCode::Esc if self.field.is_empty() => return Act::Back,
             KeyCode::Esc => {
@@ -250,9 +949,19 @@ impl Browse {
                 return Act::Search;
             }
             KeyCode::Up => self.move_by(-1),
-            KeyCode::Down => self.move_by(1),
+            KeyCode::Down => {
+                // Into the list, where keys do things.
+                if self.in_list {
+                    self.move_by(1);
+                }
+                self.in_list = true;
+            }
             KeyCode::PageUp => self.move_by(-(self.page as isize)),
-            KeyCode::PageDown => self.move_by(self.page as isize),
+            KeyCode::PageDown => {
+                self.in_list = true;
+                self.move_by(self.page as isize);
+            }
+            KeyCode::Enter => return Act::Open,
             _ if self.field.key(k) == Edit::Changed => return Act::Search,
             _ => {}
         }
@@ -260,11 +969,7 @@ impl Browse {
     }
 
     fn move_by(&mut self, by: isize) {
-        let count = match &self.found {
-            Some(found) => found.ids.len(),
-            None if self.failed => 0,
-            None => self.all.len(),
-        };
+        let count = self.ids().len();
         self.chosen = self
             .chosen
             .saturating_add_signed(by)
@@ -278,8 +983,7 @@ impl Browse {
             // made: it's made again, without any deleted elsewhere.
             let ids = found.iter().flat_map(|(_, ids)| ids);
             if found.is_none() || ids.clone().any(|id| !self.places.contains_key(id)) {
-                self.all = history.all()?;
-                self.places = places(&self.all);
+                self.read(history)?;
             }
             Ok(found)
         });
@@ -302,14 +1006,17 @@ impl Browse {
     }
 
     fn draw(&mut self, f: &mut Frame, history: &History, cursor: bool) {
+        self.rebuild();
         let area = capped(f.area());
         let width = area.width.saturating_sub(4).max(10) as usize;
         let room = (area.height as usize).saturating_sub(2);
         let look = Look {
             label: "Search",
             placeholder: "Search your transcripts",
+            mark: None,
+            hint: "",
             key: None,
-            focus: Some(cursor),
+            focus: (!self.in_list).then_some(cursor),
         };
         let mut lines = self.field.lines(width, &look).to_vec();
         let count = match self.all.len() {
@@ -327,7 +1034,9 @@ impl Browse {
             ]));
             lines.push(Line::default());
         }
-        let room = room.saturating_sub(lines.len());
+        // At the bottom: what's being asked, or can be undone, or was done.
+        let bottom = self.bottom_lines(width);
+        let room = room.saturating_sub(lines.len() + bottom.len());
         lines.extend(if self.found.is_some() {
             self.found_lines(history, width, room)
         } else if self.failed {
@@ -335,63 +1044,438 @@ impl Browse {
         } else {
             self.all_lines(width, room)
         });
-        let keys = keys_on_edge_to_fit(
-            &[
-                &[("↑↓", "Choose"), (ENTER, "Open"), ("Esc", "Back")],
-                &[(ENTER, "Open"), ("Esc", "Back")],
-                &[("Esc", "Back")],
-            ],
-            area.width,
-        );
+        while lines.len() + bottom.len() < (area.height as usize).saturating_sub(2) {
+            lines.push(Line::default());
+        }
+        lines.extend(bottom);
+        let keys = keys_on_edge(&self.keys());
         let today = Some(self.today.written());
-        let frame = page("HISTORY", Some(count), today, area.width).title_bottom(keys);
-        fitted(f, area, frame, lines);
+        let mut frame = page("HISTORY", Some(count), today, area.width).title_bottom(keys);
+        if self.in_list && self.confirm.is_none() && self.sorting.is_none() {
+            let mut help = look::keys(&[("?", "Keys")], 0).spans;
+            help.extend([
+                Span::raw(" "),
+                Span::styled("─", Style::new().fg(look::quiet())),
+            ]);
+            frame = frame.title_bottom(Line::from(help).right_aligned());
+        }
+        f.render_widget(Paragraph::new(lines).block(frame), area);
+        if let Some(at) = self.sorting {
+            sort_menu(f, area, at, self.settings.sort as usize);
+        }
+        if self.help {
+            help_box(f, area);
+        }
     }
 
-    /// Every transcript, under dates.
-    fn all_lines(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
-        let when: Vec<String> = self
-            .all
-            .iter()
-            .map(|l| l.when.in_history(self.today))
-            .collect();
-        let mut list = List::default();
-        let mut under = None;
-        let rows = transcripts(&self.all, &when, width);
-        for (i, (l, (words, right))) in self.all.iter().zip(rows).enumerate() {
-            let heading = l.when.day.heading(self.today);
-            if under.as_ref() != Some(&heading) {
-                if i > 0 {
-                    list.add(Line::default(), None);
-                }
-                // Moving up to a row shows what it's under as well.
-                list.headings.push(list.lines.len());
-                list.add(Line::from(heading.clone()).bold(), Some(i));
-                under = Some(heading);
-            }
-            let line = row(TICKED, &words, &right, width, i == self.chosen);
-            list.add(line, Some(i));
+    fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        if self.confirm.is_some() {
+            return vec![("y", "Yes, delete"), ("n", "No, keep")];
         }
-        if self.all.is_empty() {
+        if self.sorting.is_some() {
+            return vec![("↑↓", "Choose"), (ENTER, "Sort"), ("Esc", "Close")];
+        }
+        if !self.in_list {
+            return vec![("↑↓", "Choose"), (ENTER, "Open"), ("Esc", "Back")];
+        }
+        if self.pending.is_some() {
+            return vec![("u", "Undo"), ("↑↓", "Choose"), (ENTER, "Open")];
+        }
+        if !self.picked.is_empty() {
+            return vec![
+                ("Space", "Choose"),
+                ("a", "All"),
+                ("x", "Delete"),
+                ("Esc", "Clear"),
+            ];
+        }
+        match self.list_entry() {
+            Some(Entry::Copy(..)) => {
+                vec![("d", "Default"), ("o", "Delete older"), ("x", "Delete")]
+            }
+            _ => vec![("s", "Sort"), ("/", "Search"), ("Space", "Choose")],
+        }
+    }
+
+    /// The question, the time left to undo, or what was done.
+    fn bottom_lines(&self, width: usize) -> Vec<Line<'static>> {
+        if let Some(c) = &self.confirm {
+            return vec![
+                Line::default(),
+                Line::styled(cut(&c.question, width), Style::new().fg(AMBER).bold()),
+            ];
+        }
+        if let Some(p) = &self.pending {
+            let total = p.until.duration_since(p.from).as_secs_f32().max(0.1);
+            let left = p
+                .until
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32();
+            let secs = format!("{}s", left.ceil() as u64);
+            let said = format!("{} ", p.said);
+            // From the box, ↓ goes back to the list, where u works.
+            let keys: Vec<Span<'static>> = if self.in_list {
+                vec![Span::styled(" u ", look::key_style())]
+            } else {
+                vec![
+                    Span::styled(" ↓ ", look::key_style()),
+                    Span::raw(" "),
+                    Span::styled(" u ", look::key_style()),
+                ]
+            };
+            let keys_w: usize = keys.iter().map(Span::width).sum();
+            let gap = width.saturating_sub(2 + said.len() + keys_w + 6 + secs.len() + 1);
+            let span = width.saturating_sub(3);
+            let lit = ((span as f32) * left / total).round() as usize;
+            return vec![
+                Line::from(
+                    vec![
+                        Span::styled(concat!(tick!(), " "), Style::new().fg(green())),
+                        Span::styled(said, Style::new().fg(MUTED)),
+                        Span::raw(" ".repeat(gap)),
+                    ]
+                    .into_iter()
+                    .chain(keys)
+                    .chain([
+                        Span::styled(" Undo ", Style::new().fg(MUTED)),
+                        Span::styled(secs, look::text().bold()),
+                    ])
+                    .collect::<Vec<_>>(),
+                ),
+                Line::from(vec![
+                    Span::styled("━".repeat(lit.min(span)), Style::new().fg(green())),
+                    Span::styled(
+                        "─".repeat(span - lit.min(span)),
+                        Style::new().fg(look::quiet()),
+                    ),
+                ]),
+            ];
+        }
+        if let Some(note) = &self.note {
+            return vec![
+                Line::default(),
+                Line::styled(cut(note, width), Style::new().fg(MUTED)),
+            ];
+        }
+        Vec::new()
+    }
+
+    /// What the columns are, as the list is sorted.
+    fn columns(&self) -> (&'static str, Option<&'static str>, &'static str) {
+        let right = match self.settings.sort {
+            0 | 1 => "TIME",
+            4 | 5 => "LENGTH",
+            9..=12 => "PER MIN",
+            _ => "DATE",
+        };
+        let lit = match self.settings.sort {
+            0 | 1 => Some("TIME"),
+            2 | 3 => Some("WORDS"),
+            4 | 5 => Some("LENGTH"),
+            6 => Some("NAME OF VIDEO"),
+            9..=12 => Some("PER MIN"),
+            _ => None,
+        };
+        let arrow = match self.settings.sort {
+            1 | 3 | 5 | 6 | 10 | 12 => "▲",
+            _ => "▼",
+        };
+        (right, lit, arrow)
+    }
+
+    /// What's on the right of a video's row.
+    fn right_of(&self, v: usize, l: &Listed) -> String {
+        match self.settings.sort {
+            0 | 1 => l.when.in_history(self.today),
+            4 | 5 => self.videos[v].length.map_or("—".into(), text::clock),
+            9..=12 => self.videos[v]
+                .length
+                .filter(|s| *s >= 1.0)
+                .map_or("—".into(), |s| {
+                    format!("{}", (l.words as f64 / (s / 60.0)).round())
+                }),
+            _ => l.when.day.short(self.today),
+        }
+    }
+
+    /// Every video, under headings, as sorted.
+    fn all_lines(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let mut list = List::default();
+        if self.entries.is_empty() {
             list.add(Line::from("No transcripts yet.").fg(MUTED), None);
+            return self.show(list, room);
+        }
+        let (right_name, lit, arrow) = self.columns();
+        let picking = !self.picked.is_empty();
+        let mains: Vec<(usize, Listed)> = self
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Video(v) => {
+                    let kept = &self.videos[*v];
+                    Some((
+                        *v,
+                        kept.copies[self.shown_copies(kept).1.unwrap_or(0)].clone(),
+                    ))
+                }
+                Entry::Copy(..) => None,
+            })
+            .collect();
+        let words_w = mains
+            .iter()
+            .map(|(_, l)| text::thousands(l.words).len())
+            .chain([5 + if lit == Some("WORDS") { 2 } else { 0 }])
+            .max()
+            .unwrap_or(5);
+        let right_w = mains
+            .iter()
+            .map(|(v, l)| Span::raw(self.right_of(*v, l)).width())
+            .chain([right_name.len() + if lit == Some(right_name) { 2 } else { 0 }])
+            .max()
+            .unwrap_or(4);
+        let span = width.saturating_sub(3);
+        let lead = if picking { 2 } else { 0 };
+        let title_w = span.saturating_sub(2 + lead + 3 + words_w + 3 + right_w);
+        let cols = Cols {
+            title: title_w,
+            words: words_w,
+            right: right_w,
+            lead,
+        };
+        // The names of the columns, once, at the top.
+        let name = |n: &str, w: usize, left: bool| {
+            let on = lit == Some(n);
+            let t = if on {
+                format!("{n} {arrow}")
+            } else {
+                n.to_string()
+            };
+            let t = if left {
+                format!("{t:<w$}")
+            } else {
+                format!("{t:>w$}")
+            };
+            if on {
+                Span::styled(t, Style::new().fg(green()).bold())
+            } else {
+                Span::styled(t, Style::new().fg(look::faint()))
+            }
+        };
+        list.add(
+            Line::from(vec![
+                Span::raw(" ".repeat(4 + lead)),
+                name("NAME OF VIDEO", title_w, true),
+                Span::raw("   "),
+                name("WORDS", words_w, true),
+                Span::raw("   "),
+                name(right_name, right_w, false),
+            ]),
+            None,
+        );
+        list.add(
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("─".repeat(span), Style::new().fg(look::quiet())),
+            ]),
+            None,
+        );
+        let mut row_at = 0;
+        let groups = self.groups();
+        for (gi, (heading, videos)) in groups.iter().enumerate() {
+            list.add(Line::default(), None);
+            list.headings.push(list.lines.len());
+            let first_row = row_at;
+            list.add(
+                Line::styled(heading.clone(), look::text().add_modifier(Modifier::BOLD)),
+                Some(first_row),
+            );
+            let _ = gi;
+            for v in videos {
+                let kept = &self.videos[*v];
+                let (shown, main) = self.shown_copies(kept);
+                let l = kept.copies[main.unwrap_or(0)].clone();
+                let line = self.video_row(*v, &l, shown.len(), &cols, row_at == self.chosen);
+                list.add(line, Some(row_at));
+                row_at += 1;
+                if shown.len() > 1 && self.open.contains(&kept.key) {
+                    let oldest = shown.last().copied();
+                    for c in &shown {
+                        let line = self.copy_row(
+                            kept,
+                            *c,
+                            Some(*c) == main,
+                            Some(*c) == oldest,
+                            &cols,
+                            row_at == self.chosen,
+                            span,
+                        );
+                        list.add(line, Some(row_at));
+                        row_at += 1;
+                    }
+                }
+            }
         }
         self.show(list, room)
+    }
+
+    fn video_row(
+        &self,
+        v: usize,
+        l: &Listed,
+        copies: usize,
+        cols: &Cols,
+        chosen: bool,
+    ) -> Line<'static> {
+        let kept = &self.videos[v];
+        let style = if chosen {
+            Style::new().fg(green()).add_modifier(Modifier::BOLD)
+        } else {
+            look::text()
+        };
+        let mut spans = vec![marker(chosen), Span::raw(" ")];
+        if cols.lead > 0 {
+            let on = self.picked.contains(&kept.key);
+            spans.push(if on {
+                Span::styled("●", Style::new().fg(green()).bold())
+            } else {
+                Span::styled("○", Style::new().fg(look::quiet()))
+            });
+            spans.push(Span::raw(" "));
+        }
+        spans.push(
+            self.settings
+                .icons
+                .site_mark(&l.site)
+                .unwrap_or_else(|| Span::raw(" ")),
+        );
+        spans.push(Span::raw(" "));
+        let pinned = self.pins.contains(&kept.key);
+        let chip = (copies > 1).then(|| format!(" ×{copies} "));
+        let pin = if pinned { 2 } else { 0 };
+        let room = cols
+            .title
+            .saturating_sub(pin + chip.as_ref().map_or(0, |c| c.chars().count() + 1));
+        let title = crate::home::shown_title(l);
+        let t = cut(&title, room);
+        let pad = cols.title.saturating_sub(
+            Span::raw(t.as_str()).width()
+                + pin
+                + chip.as_ref().map_or(0, |c| c.chars().count() + 1),
+        );
+        spans.push(Span::styled(t, style));
+        if pinned {
+            spans.push(Span::raw(" "));
+            spans.push(
+                self.settings
+                    .icons
+                    .pin_mark()
+                    .map(|s| s.patch_style(Style::new().fg(look::faint())))
+                    .unwrap_or_else(|| Span::styled("*", Style::new().fg(look::faint()))),
+            );
+        }
+        if let Some(chip) = chip {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                chip,
+                look::text()
+                    .bold()
+                    .bg(ratatui::style::Color::Rgb(44, 50, 72)),
+            ));
+        }
+        spans.push(Span::raw(" ".repeat(pad)));
+        let words = text::thousands(l.words);
+        let right = self.right_of(v, l);
+        let rest = Style::new().fg(if chosen { green() } else { MUTED });
+        let rest = if chosen {
+            rest.add_modifier(Modifier::BOLD)
+        } else {
+            rest
+        };
+        spans.push(Span::styled(
+            format!(
+                "   {words:<w$}   {right:>r$}",
+                w = cols.words,
+                r = cols.right
+            ),
+            rest,
+        ));
+        banded(spans, chosen)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one row, in pieces")]
+    fn copy_row(
+        &self,
+        kept: &Kept,
+        c: usize,
+        default: bool,
+        oldest: bool,
+        cols: &Cols,
+        chosen: bool,
+        span: usize,
+    ) -> Line<'static> {
+        let l = &kept.copies[c];
+        let what = format!(
+            "{}, {} {}",
+            kept.from.get(c).copied().unwrap_or("Captions"),
+            l.when.day.short(self.today),
+            l.when.clock()
+        );
+        let words = format!("{} words", text::thousands(l.words));
+        let tag = if oldest && !default { "oldest" } else { "" };
+        let style = if chosen {
+            Style::new().fg(green()).add_modifier(Modifier::BOLD)
+        } else if default {
+            look::text()
+        } else {
+            Style::new().fg(MUTED)
+        };
+        let star = if default {
+            Span::raw(if cfg!(windows) { "★  " } else { "⭐ " })
+        } else {
+            Span::raw("   ")
+        };
+        // As wide as a video's row: the words, then the tag, at its end.
+        let room = (span + 2).saturating_sub(18 + cols.lead + words.len());
+        let what = cut(&what, room);
+        let pad = room.saturating_sub(Span::raw(what.as_str()).width());
+        let spans = vec![
+            marker(chosen),
+            Span::raw(" ".repeat(1 + cols.lead)),
+            Span::styled("  └ ", Style::new().fg(look::quiet())),
+            star,
+            Span::styled(what, style),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(format!(" {words} "), Style::new().fg(MUTED)),
+            Span::styled(format!("{tag:>6}"), Style::new().fg(look::faint())),
+        ];
+        banded(spans, chosen)
     }
 
     /// What was found, with the words round the first of it.
     fn found_lines(&mut self, history: &History, width: usize, room: usize) -> Vec<Line<'static>> {
         let (chosen, today) = (self.chosen, self.today);
+        let icons = self.settings.icons;
+        let ids = self.ids();
+        let picked: Vec<bool> = ids
+            .iter()
+            .map(|id| {
+                self.video_of
+                    .get(id)
+                    .is_some_and(|v| self.picked.contains(&self.videos[*v].key))
+            })
+            .collect();
+        let picking = !self.picked.is_empty();
         let Some(found) = &mut self.found else {
             return Vec::new();
         };
         let said = found.search.said();
-        let count = match found.ids.len() {
+        let count = match ids.len() {
             0 => format!("No transcripts mention {said}"),
             1 => format!("1 transcript mentions {said}"),
             n => format!("{} transcripts mention {said}", text::thousands(n)),
         };
         let mut lines = vec![Line::from(cut(&count, width))];
-        if found.ids.is_empty() {
+        if ids.is_empty() {
             return lines;
         }
         lines.push(Line::default());
@@ -400,16 +1484,38 @@ impl Browse {
         const EACH: usize = 4;
         let near = room / EACH + 1;
         let mut list = List::default();
-        for (i, id) in found.ids.iter().enumerate() {
+        for (i, id) in ids.iter().enumerate() {
             let Some(l) = self.places.get(id).and_then(|at| self.all.get(*at)) else {
                 continue;
             };
             if i > 0 {
                 list.add(Line::default(), None);
             }
-            let when = format!("  {:>6} ", l.when.day.short(today));
+            let when = l.when.day.short(today);
             let title = crate::home::shown_title(l);
-            list.add(row(TICKED, &title, &when, width, i == chosen), Some(i));
+            let mut spans = vec![marker(i == chosen), Span::raw(" ")];
+            if picking {
+                spans.push(if picked[i] {
+                    Span::styled("●", Style::new().fg(green()).bold())
+                } else {
+                    Span::styled("○", Style::new().fg(look::quiet()))
+                });
+                spans.push(Span::raw(" "));
+            }
+            spans.push(icons.site_mark(&l.site).unwrap_or_else(|| Span::raw(" ")));
+            spans.push(Span::raw(" "));
+            let room = width.saturating_sub(4 + if picking { 2 } else { 0 } + 10);
+            let t = cut(&title, room);
+            let pad = room.saturating_sub(Span::raw(t.as_str()).width());
+            let style = if i == chosen {
+                Style::new().fg(green()).bold()
+            } else {
+                look::text()
+            };
+            spans.push(Span::styled(t, style));
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(format!("{when:>8}"), Style::new().fg(MUTED)));
+            list.add(banded(spans, i == chosen), Some(i));
             let under = if i.abs_diff(chosen) <= near {
                 let search = &found.search;
                 let look = || Under::of(history, search, *id).ok();
@@ -456,7 +1562,7 @@ impl Browse {
         let first = rows.iter().position(mine).unwrap_or(0);
         let last = rows.iter().rposition(mine).unwrap_or(0);
         let shown = room.saturating_sub(1).max(1);
-        // The row itself before the date it's under, or the words under it.
+        // The row itself before the heading it's under, or the words under it.
         let itself = (first..=last)
             .find(|i| !headings.contains(i))
             .unwrap_or(first);
@@ -481,6 +1587,86 @@ impl Browse {
     }
 }
 
+/// How wide each column is.
+struct Cols {
+    title: usize,
+    words: usize,
+    right: usize,
+    /// Room in front for whether it's chosen, while choosing several.
+    lead: usize,
+}
+
+/// A slim bar at the left of the row that's chosen.
+fn marker(chosen: bool) -> Span<'static> {
+    if chosen {
+        Span::styled("▌", Style::new().fg(green()))
+    } else {
+        Span::raw(" ")
+    }
+}
+
+/// The row's spans, with a soft band behind them if it's the one chosen.
+fn banded(spans: Vec<Span<'static>>, chosen: bool) -> Line<'static> {
+    if !chosen {
+        return Line::from(spans);
+    }
+    Line::from(
+        spans
+            .into_iter()
+            .map(|s| s.patch_style(Style::new().bg(look::band())))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The ways to sort, with the one in use marked and the one highlighted lit.
+fn sort_menu(f: &mut Frame, area: Rect, at: usize, current: usize) {
+    let inner = look::over(f, area, 40, SORTS.len() as u16 + 4, "SORT BY");
+    let width = inner.width as usize;
+    let mut lines = vec![Line::default()];
+    for (i, name) in SORTS.iter().enumerate() {
+        let lit = i == at;
+        let dot = if i == current { "● " } else { "  " };
+        let style = if lit {
+            Style::new().fg(green()).bold()
+        } else {
+            look::text()
+        };
+        let hint = HINTS[i];
+        let gap = width.saturating_sub(1 + 2 + name.len() + hint.chars().count() + 1);
+        lines.push(banded(
+            vec![
+                marker(lit),
+                Span::styled(dot, Style::new().fg(green())),
+                Span::styled(name.to_string(), style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(format!("{hint} "), Style::new().fg(look::faint())),
+            ],
+            lit,
+        ));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Every key the list takes, and what it does.
+fn help_box(f: &mut Frame, area: Rect) {
+    let keys = [
+        ("↑↓", "Choose a video"),
+        (ENTER, "Open it"),
+        ("→  ←", "Show or hide its copies"),
+        ("d", "Make the copy chosen the default"),
+        ("o", "Delete its older copies"),
+        ("P", "Pin it to the front screen, or unpin"),
+        ("Space", "Choose several"),
+        ("a", "Choose all of them"),
+        ("x", "Delete what's chosen"),
+        ("u", "Undo a delete, while it counts down"),
+        ("s", "Sort"),
+        ("/", "Search"),
+        ("Esc", "Back"),
+    ];
+    look::key_help(f, area, &keys);
+}
+
 fn places(all: &[Listed]) -> HashMap<i64, usize> {
     all.iter().enumerate().map(|(i, l)| (l.id, i)).collect()
 }
@@ -490,7 +1676,7 @@ fn places(all: &[Listed]) -> HashMap<i64, usize> {
 struct List {
     lines: Vec<Line<'static>>,
     rows: Vec<Option<usize>>,
-    /// Which lines are a date, that the row after is under.
+    /// Which lines are a heading, that the row after is under.
     headings: Vec<usize>,
 }
 
@@ -597,28 +1783,33 @@ fn around(words: &str, hit: Range<usize>, width: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dates::When;
     use crate::history::{Video, VideoKey};
     use crate::text::Block;
     use crate::{Source, Transcript};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyModifiers;
     use tempfile::TempDir;
 
-    fn put(history: &History, n: usize, title: &str, paras: &[&str]) {
+    /// Save one of `words` words, and return its id.
+    fn put(
+        history: &History,
+        n: usize,
+        title: &str,
+        words: usize,
+        channel: Option<&str>,
+        secs: Option<f64>,
+    ) -> i64 {
         let t = Transcript {
             title: title.into(),
-            channel: None,
+            channel: channel.map(str::to_string),
             url: String::new(),
-            duration: None,
+            duration: secs,
             source: Source::Parakeet,
-            blocks: paras
-                .iter()
-                .map(|text| Block::Para {
-                    start: 0.0,
-                    text: (*text).into(),
-                })
-                .collect(),
+            blocks: vec![Block::Para {
+                start: 0.0,
+                text: vec!["word"; words].join(" "),
+            }],
         };
         let video = Video {
             id: VideoKey::youtube(&format!("video{n:06}")).unwrap(),
@@ -628,9 +1819,19 @@ mod tests {
             had_nothing: Vec::new(),
         };
         history.save(&t, &video).unwrap();
+        history.all().unwrap().iter().map(|l| l.id).max().unwrap()
     }
 
-    /// One that's been said yes to.
+    /// One that's been said yes to, and History on it with the settings as
+    /// they start, kept beside it.
+    fn open(history: &History, dir: &TempDir) -> Browse {
+        let mut browse = Browse::new(history).unwrap();
+        browse.settings = Settings::default();
+        browse.kept_in = Some(dir.path().join("options"));
+        browse.rebuild();
+        browse
+    }
+
     fn new() -> (TempDir, History) {
         let dir = tempfile::tempdir().unwrap();
         let history = History::open(&dir.path().join("transclip.db")).unwrap();
@@ -638,23 +1839,41 @@ mod tests {
         (dir, history)
     }
 
-    /// With this many, every one an hour before the last.
-    fn many(n: usize) -> (TempDir, History, Browse) {
+    /// Four videos on two channels, at different speeds, the last the newest.
+    fn four() -> (TempDir, History, Browse) {
         let (dir, history) = new();
-        for i in 0..n {
-            put(&history, i, &format!("Bridge {i}"), &["It has cables."]);
-        }
-        let mut browse = Browse::new(&history).unwrap();
-        let today = browse.today;
-        for (i, l) in browse.all.iter_mut().enumerate() {
-            l.title = format!("Bridge {i}");
-            l.when = When {
-                day: today,
-                hour: 23 - (i as u32 % 24),
-                minute: 2,
-            };
-        }
+        put(&history, 4, "42 domes", 1500, None, None);
+        put(&history, 3, "Cables", 500, Some("Slow talk"), Some(250.0));
+        put(&history, 2, "bridges", 2000, Some("Fast talk"), Some(600.0));
+        put(&history, 1, "Arches", 6000, Some("Fast talk"), Some(1800.0));
+        let browse = open(&history, &dir);
         (dir, history, browse)
+    }
+
+    fn press(browse: &mut Browse, history: &History, code: KeyCode) -> Act {
+        browse.take(Event::Key(code.into()), history, &mut |_| None)
+    }
+
+    fn typed_in(browse: &mut Browse, history: &History, keys: &str) {
+        for c in keys.chars() {
+            press(browse, history, KeyCode::Char(c));
+        }
+    }
+
+    /// The headings, each with the titles under it.
+    fn sorted(browse: &mut Browse, sort: u8) -> Vec<(String, Vec<String>)> {
+        browse.settings.sort = sort;
+        browse
+            .groups()
+            .into_iter()
+            .map(|(heading, videos)| {
+                let titles = videos
+                    .iter()
+                    .map(|v| browse.videos[*v].copies[0].title.clone())
+                    .collect();
+                (heading, titles)
+            })
+            .collect()
     }
 
     fn rows(browse: &mut Browse, history: &History, w: u16, h: u16) -> Vec<String> {
@@ -666,489 +1885,474 @@ mod tests {
             .collect()
     }
 
-    /// Which row is a bar right across.
-    fn bar(browse: &mut Browse, history: &History, w: u16, h: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| browse.draw(f, history, true)).unwrap();
-        let buf = term.backend().buffer();
-        let lit = |x, y| buf[(x, y)].bg == crate::look::GREEN;
-        let bars: Vec<u16> = (0..h).filter(|y| (2..w - 2).all(|x| lit(x, *y))).collect();
-        assert_eq!(bars.len(), 1, "{w}x{h}");
-        (0..w).map(|x| buf[(x, bars[0])].symbol()).collect()
+    fn group(heading: &str, titles: &[&str]) -> (String, Vec<String>) {
+        (
+            heading.to_string(),
+            titles.iter().map(|t| t.to_string()).collect(),
+        )
     }
 
-    fn delete(history: &History, id: i64) {
-        let mark = history.saved(id).unwrap().unwrap().mark;
-        history.delete(&mark).unwrap();
-    }
-
-    fn press(browse: &mut Browse, code: KeyCode) -> Act {
-        browse.take(Event::Key(code.into()), &mut |_| None)
-    }
-
-    fn type_in(browse: &mut Browse, history: &History, words: &str) {
-        for c in words.chars() {
-            assert_eq!(press(browse, KeyCode::Char(c)), Act::Search);
-            browse.search(history);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
     #[test]
-    fn every_transcript_under_dates() {
-        let (_dir, history) = new();
-        let mut browse = Browse::new(&history).unwrap();
-        let listed = |title: &str, words, when: &str| Listed {
-            id: 1,
-            title: title.into(),
-            words,
-            when: When::read(when).unwrap(),
-            site: crate::platform::Site::Known(crate::platform::Platform::YouTube),
-        };
-        browse.today = When::read("2026-11-23 16:00").unwrap().day;
-        browse.all = vec![
-            listed("How bridges hold themselves up", 2277, "2026-11-23 15:02"),
-            listed("Google's Neon is wild...", 2881, "2026-11-23 09:40"),
-            listed("From the day before", 1, "2026-11-22 23:59"),
-            listed(
-                "The bridge that tore itself apart",
-                3104,
-                "2026-11-21 20:31",
-            ),
-            listed(
-                "Arches: the oldest trick in the book",
-                1512,
-                "2026-11-16 10:00",
-            ),
-            listed("Building a bridge across a fjord", 3388, "2026-11-09 10:00"),
-            listed("How engineers test a new bridge", 2045, "2026-10-28 10:00"),
-            listed("Swing bridges", 1233, "2025-10-17 10:00"),
-        ];
-        let want = [
-            "╭─ HISTORY  8 transcripts ──────── Mon 23rd November 2026 ╮",
-            "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │ Search  Search your transcripts                     │ │",
-            "│ ╰─────────────────────────────────────────────────────╯ │",
-            "│                                                         │",
-            "│ Today                                                   │",
-            "│   ✓ How bridges hold themselves…   2,277 words   15:02  │",
-            "│   ✓ Google's Neon is wild...       2,881 words   09:40  │",
-            "│                                                         │",
-            "│ Yesterday                                               │",
-            "│   ✓ From the day before                1 word    23:59  │",
-            "│                                                         │",
-            "│ Saturday 21 November                                    │",
-            "│   ✓ The bridge that tore itself…   3,104 words   20:31  │",
-            "│                                                         │",
-            "│ Earlier in November                                     │",
-            "│   ✓ Arches: the oldest trick in…   1,512 words  16 Nov  │",
-            "│   ✓ Building a bridge across a f…  3,388 words   9 Nov  │",
-            "│                                                         │",
-            "│ October                                                 │",
-            "│   ✓ How engineers test a new bri…  2,045 words  28 Oct  │",
-            "│                                                         │",
-            "│ October 2025                                            │",
-            "│   ✓ Swing bridges                  1,233 words  17 Oct  │",
-            "╰─ ↑↓  Choose   ⏎  Open   Esc  Back ──────────────────────╯",
-        ];
-        assert_eq!(rows(&mut browse, &history, 59, 30)[..25], want);
-        // A narrow screen hasn't room for the date on its edge.
-        let top = rows(&mut browse, &history, 40, 30).remove(0);
-        assert!(
-            !top.contains("2026") && top.contains("8 transcripts"),
-            "{top}"
+    fn each_sort_has_its_own_headings() {
+        let (_dir, _history, mut browse) = four();
+        assert_eq!(
+            sorted(&mut browse, 2),
+            [
+                group("5,000 words or more", &["Arches"]),
+                group("1,000 to 4,999 words", &["bridges", "42 domes"]),
+                group("Under 1,000 words", &["Cables"]),
+            ]
+        );
+        assert_eq!(
+            sorted(&mut browse, 5),
+            [
+                group("Under 5 minutes", &["Cables"]),
+                group("5 to 20 minutes", &["bridges"]),
+                group("20 minutes or more", &["Arches"]),
+                group("Length not known", &["42 domes"]),
+            ]
+        );
+        assert_eq!(
+            sorted(&mut browse, 6),
+            [
+                group("#", &["42 domes"]),
+                group("A", &["Arches"]),
+                group("B", &["bridges"]),
+                group("C", &["Cables"]),
+            ]
+        );
+        assert_eq!(
+            sorted(&mut browse, 8),
+            [
+                group("Fast talk", &["Arches", "bridges"]),
+                group("Slow talk", &["Cables"]),
+                group("Channel not known", &["42 domes"]),
+            ]
         );
     }
 
+    /// Words a minute: a video's words over its length; a channel's, all its
+    /// videos' words over all their minutes.
     #[test]
-    fn a_long_list_fills_the_screen_and_scrolls() {
-        let (_dir, history, mut browse) = many(60);
-        let all = rows(&mut browse, &history, 59, 24);
-        assert!(all[23].starts_with('╰'), "{all:#?}");
-        assert!(all[22].contains("↓ 44 more"), "{all:#?}");
-        assert!(bar(&mut browse, &history, 59, 24).contains("Bridge 0 "));
-        // Wherever it's gone to, the row that's chosen can be seen, and what
-        // it says comes after is right.
-        for step in [
-            KeyCode::Down,
-            KeyCode::PageDown,
-            KeyCode::Up,
-            KeyCode::PageUp,
-        ] {
-            for _ in 0..70 {
-                press(&mut browse, step);
-                let bar = bar(&mut browse, &history, 59, 24);
-                let title = format!("Bridge {} ", browse.chosen);
-                assert!(bar.contains(&title), "{bar}");
-                let all = rows(&mut browse, &history, 59, 24).join("\n");
-                let last = (0..60).rfind(|i| all.contains(&format!("Bridge {i} ")));
-                let more = 59 - last.unwrap();
-                assert_eq!(all.contains(&format!("↓ {more} more")), more > 0, "{all}");
-                assert_eq!(all.contains("more"), more > 0, "{all}");
-                assert_eq!(all.lines().count(), 24);
-                assert!(all.lines().last().unwrap().starts_with('╰'), "{all}");
-            }
-        }
-        assert_eq!(browse.chosen, 0);
-        // Back at the top, the first date is in view again.
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("Today"), "{all}");
-        // The end of it needs no row to say there's more.
-        for _ in 0..70 {
-            press(&mut browse, KeyCode::Down);
-        }
-        assert!(rows(&mut browse, &history, 59, 24)[22].contains("Bridge 59"));
+    fn speed_is_words_over_minutes() {
+        let (_dir, history, mut browse) = four();
+        assert_eq!(
+            sorted(&mut browse, 9),
+            [
+                group("Fast · over 180 words a minute", &["Arches", "bridges"]),
+                group("Slow · under 130", &["Cables"]),
+                group("Length not known", &["42 domes"]),
+            ]
+        );
+        assert_eq!(
+            sorted(&mut browse, 10)[0],
+            group("Slow · under 130", &["Cables"])
+        );
+        assert_eq!(
+            sorted(&mut browse, 11),
+            [
+                group(
+                    "Fast talk · 200 a minute · 2 videos",
+                    &["Arches", "bridges"]
+                ),
+                group("Slow talk · 120 a minute · 1 video", &["Cables"]),
+                group("Speed not known", &["42 domes"]),
+            ]
+        );
+        assert_eq!(
+            sorted(&mut browse, 12)[0],
+            group("Slow talk · 120 a minute · 1 video", &["Cables"])
+        );
+        // What's on the right goes with it.
+        browse.settings.sort = 9;
+        let screen = rows(&mut browse, &history, 80, 24).join("\n");
+        assert!(screen.contains("PER MIN ▼"), "{screen}");
+        assert!(screen.contains(" 200"), "{screen}");
+        assert!(screen.contains(" 120"), "{screen}");
+    }
+
+    /// s opens the menu at the sort there is; the one chosen is kept.
+    #[test]
+    fn the_sort_chosen_is_remembered() {
+        let (dir, history, mut browse) = four();
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "s");
+        assert_eq!(browse.sorting, Some(0));
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Enter);
+        assert_eq!((browse.sorting, browse.settings.sort), (None, 2));
+        assert_eq!(Settings::read(&dir.path().join("options")).sort, 2);
+        // Anything else closes it as it was.
+        typed_in(&mut browse, &history, "s");
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Esc);
+        assert_eq!((browse.sorting, browse.settings.sort), (None, 2));
     }
 
     #[test]
-    fn the_wheel_chooses_too() {
-        let (_dir, history, mut browse) = many(3);
-        for (kind, want) in [
-            (MouseEventKind::ScrollDown, 1),
-            (MouseEventKind::ScrollDown, 2),
-            (MouseEventKind::ScrollDown, 2),
-            (MouseEventKind::ScrollUp, 1),
+    fn the_columns_are_named_once_at_the_top() {
+        let (_dir, history, mut browse) = four();
+        let screen = rows(&mut browse, &history, 80, 24);
+        let names: Vec<&String> = screen
+            .iter()
+            .filter(|r| r.contains("NAME OF VIDEO"))
+            .collect();
+        assert_eq!(names.len(), 1, "{screen:#?}");
+        assert!(names[0].contains("WORDS"), "{}", names[0]);
+        assert!(names[0].contains("TIME ▼"), "{}", names[0]);
+        assert!(screen.iter().any(|r| r.contains("Today")), "{screen:#?}");
+        // Letters are typed in the box until ↓ goes into the list.
+        typed_in(&mut browse, &history, "s");
+        assert_eq!(browse.field.text(), "s");
+        assert_eq!(browse.sorting, None);
+    }
+
+    /// x asks; n keeps it; y takes it off the list but it can be brought
+    /// back with u until the time runs out.
+    #[test]
+    fn deleting_asks_and_can_be_undone() {
+        let (_dir, history, mut browse) = four();
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "x");
+        let question = browse.confirm.as_ref().map(|c| c.question.clone());
+        assert_eq!(question.as_deref(), Some("Delete this transcript? y or n?"));
+        typed_in(&mut browse, &history, "n");
+        assert!(browse.confirm.is_none() && browse.pending.is_none());
+        assert_eq!(history.count().unwrap(), 4);
+
+        typed_in(&mut browse, &history, "xy");
+        assert!(browse.pending.is_some());
+        assert_eq!(browse.entries.len(), 3);
+        // Not yet for good.
+        assert_eq!(history.count().unwrap(), 4);
+        let screen = rows(&mut browse, &history, 80, 24).join("\n");
+        assert!(screen.contains("Deleted 1 transcript."), "{screen}");
+        assert!(screen.contains(" u  Undo 10s"), "{screen}");
+        typed_in(&mut browse, &history, "u");
+        assert!(browse.pending.is_none());
+        assert_eq!(browse.entries.len(), 4);
+
+        typed_in(&mut browse, &history, "xy");
+        browse.finish_deleting(&history);
+        assert_eq!(history.count().unwrap(), 3);
+        assert_eq!(browse.entries.len(), 3);
+        // With no time to undo in, it goes at once.
+        browse.settings.undo = 0;
+        typed_in(&mut browse, &history, "xy");
+        assert!(browse.pending.is_none());
+        assert_eq!(history.count().unwrap(), 2);
+        assert_eq!(browse.note.as_deref(), Some("Deleted 1 transcript."));
+    }
+
+    /// Space chooses and moves on, a chooses all, Esc lets go of them first.
+    /// Deleting says how many of them are pinned.
+    #[test]
+    fn several_are_chosen_and_deleted_together() {
+        let (_dir, history, mut browse) = four();
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "p ");
+        assert_eq!((browse.picked.len(), browse.chosen), (1, 1));
+        typed_in(&mut browse, &history, " ");
+        assert_eq!(browse.picked.len(), 2);
+        typed_in(&mut browse, &history, "x");
+        let question = browse.confirm.as_ref().map(|c| c.question.clone());
+        assert_eq!(
+            question.as_deref(),
+            Some("Delete these 2 transcripts? 1 of them pinned. y or n?")
+        );
+        typed_in(&mut browse, &history, "n");
+        assert_eq!(browse.picked.len(), 2);
+        assert_eq!(press(&mut browse, &history, KeyCode::Esc), Act::Nothing);
+        assert!(browse.picked.is_empty());
+        assert_eq!(press(&mut browse, &history, KeyCode::Esc), Act::Back);
+
+        typed_in(&mut browse, &history, "a");
+        assert_eq!(browse.picked.len(), 4);
+        browse.settings.undo = 0;
+        typed_in(&mut browse, &history, "xy");
+        assert_eq!(history.count().unwrap(), 0);
+        assert!(browse.picked.is_empty());
+    }
+
+    /// p pins and unpins, up to as many as Options allows.
+    #[test]
+    fn pinning_goes_up_to_the_most_allowed() {
+        let (_dir, history, mut browse) = four();
+        browse.settings.pins_most = 2;
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "p");
+        assert_eq!(history.pins().unwrap(), ["video000001"]);
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "p");
+        // The last pinned first.
+        assert_eq!(history.pins().unwrap(), ["video000002", "video000001"]);
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "p");
+        assert_eq!(history.pins().unwrap().len(), 2);
+        assert_eq!(
+            browse.note.as_deref(),
+            Some("You can pin up to 2. Unpin one first, or allow more in Options.")
+        );
+        press(&mut browse, &history, KeyCode::Up);
+        typed_in(&mut browse, &history, "p");
+        assert_eq!(history.pins().unwrap(), ["video000001"]);
+        assert_eq!(browse.note.as_deref(), Some("Unpinned."));
+        browse.settings.pins_most = 0;
+        typed_in(&mut browse, &history, "p");
+        assert_eq!(browse.note.as_deref(), Some("Pinning is off in Options."));
+    }
+
+    /// → shows a video's copies under it, the default starred; d makes the
+    /// one chosen the default, and o deletes the rest.
+    #[test]
+    fn copies_open_under_their_video() {
+        let (dir, history) = new();
+        let old = put(&history, 1, "Bridges", 10, None, None);
+        let new = put(&history, 1, "Bridges", 20, None, None);
+        put(&history, 2, "Arches", 30, None, None);
+        let mut browse = open(&history, &dir);
+        assert_eq!(browse.entries.len(), 2);
+        press(&mut browse, &history, KeyCode::Down);
+        let screen = rows(&mut browse, &history, 80, 24).join("\n");
+        // Saved again in the same second, the copy is a second on, so newest,
+        // first and chosen. (YouTube's mark is ► on Windows.)
+        let row = format!("▌ {} Bridges  ×2", crate::icons::PLAY);
+        assert!(screen.contains(&row), "{screen}");
+        press(&mut browse, &history, KeyCode::Right);
+        assert_eq!(
+            browse.entries,
+            [
+                Entry::Video(0),
+                Entry::Copy(0, 0),
+                Entry::Copy(0, 1),
+                Entry::Video(1)
+            ]
+        );
+        let screen = rows(&mut browse, &history, 80, 24).join("\n");
+        // The star is two wide, but Windows has only a narrow one.
+        let star = if cfg!(windows) { "★" } else { "⭐" };
+        let default = format!("└ {star}  This computer, today");
+        assert!(screen.contains(&default), "{screen}");
+        assert!(screen.contains("oldest"), "{screen}");
+
+        // d on a video's own row says where to do it.
+        typed_in(&mut browse, &history, "d");
+        assert_eq!(
+            browse.note.as_deref(),
+            Some("Open a video's copies with → to choose the default.")
+        );
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "d");
+        assert_eq!(
+            browse.note.as_deref(),
+            Some("That copy is now the default.")
+        );
+        let bridges = &history.videos().unwrap()[0];
+        assert_eq!(bridges.copies[bridges.main].id, old);
+
+        typed_in(&mut browse, &history, "o");
+        let question = browse.confirm.as_ref().map(|c| c.question.clone());
+        assert_eq!(
+            question.as_deref(),
+            Some("Delete the other copy? The ⭐ one stays. y or n?")
+        );
+        browse.settings.undo = 0;
+        typed_in(&mut browse, &history, "y");
+        let ids: Vec<i64> = history.all().unwrap().iter().map(|l| l.id).collect();
+        assert!(ids.contains(&old) && !ids.contains(&new), "{ids:?}");
+        typed_in(&mut browse, &history, "o");
+        assert_eq!(browse.note.as_deref(), Some("It has only the one copy."));
+
+        // ← closes them, back on the video.
+        press(&mut browse, &history, KeyCode::Left);
+        assert!(matches!(browse.entries[browse.chosen], Entry::Video(_)));
+    }
+
+    /// What a search found: the hits are transcripts, so x deletes just the
+    /// one shown, not its video's other copies, and copies aren't opened.
+    #[test]
+    fn in_a_search_only_what_is_shown_is_deleted() {
+        let (dir, history) = new();
+        let old = put(&history, 1, "Cables", 10, None, None);
+        put(&history, 1, "Bridges", 20, None, None);
+        put(&history, 2, "Arches", 30, None, None);
+        let mut browse = open(&history, &dir);
+        browse.settings.undo = 0;
+        // Picked before searching: let go of once the search changes.
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, " ");
+        assert_eq!(browse.picked.len(), 1);
+        typed_in(&mut browse, &history, "/cables");
+        browse.look_again(&history);
+        assert!(browse.picked.is_empty());
+        assert_eq!(browse.ids(), [old]);
+        press(&mut browse, &history, KeyCode::Down);
+        for key in [
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Char('o'),
+            KeyCode::Char('d'),
         ] {
-            let mouse = ratatui::crossterm::event::MouseEvent {
-                kind,
-                column: 0,
-                row: 0,
-                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
-            };
-            browse.take(Event::Mouse(mouse), &mut |_| None);
-            assert_eq!(browse.chosen, want);
+            press(&mut browse, &history, key);
+            assert_eq!(
+                browse.note.as_deref(),
+                Some("Clear the search to see a video's copies."),
+                "{key:?}"
+            );
+            assert_eq!(browse.chosen, 0);
         }
+        typed_in(&mut browse, &history, " x");
+        let question = browse.confirm.as_ref().map(|c| c.question.clone());
+        assert_eq!(question.as_deref(), Some("Delete this transcript? y or n?"));
+        typed_in(&mut browse, &history, "y");
+        let ids: Vec<i64> = history.all().unwrap().iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.contains(&old));
+    }
+
+    /// A search can find more than there are rows in the whole list; each
+    /// of them can be chosen, and stays chosen as the screen is drawn.
+    #[test]
+    fn every_hit_can_be_chosen() {
+        let (dir, history) = new();
+        for n in 0..3 {
+            put(&history, 1, &format!("Bridge {n}"), 10, None, None);
+        }
+        put(&history, 2, "Arches", 30, None, None);
+        let mut browse = open(&history, &dir);
+        typed_in(&mut browse, &history, "bridge");
+        browse.look_again(&history);
+        assert_eq!((browse.ids().len(), browse.entries.len()), (3, 2));
+        for _ in 0..3 {
+            press(&mut browse, &history, KeyCode::Down);
+        }
+        rows(&mut browse, &history, 80, 24);
+        assert_eq!(browse.chosen, 2);
+    }
+
+    /// From the box, the undo countdown says ↓ first, as u is typing there.
+    #[test]
+    fn undo_from_the_box_says_to_go_back_to_the_list() {
+        let (_dir, history, mut browse) = four();
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "xy");
+        assert!(
+            rows(&mut browse, &history, 80, 24)
+                .join("\n")
+                .contains(" u  Undo")
+        );
+        typed_in(&mut browse, &history, "b");
+        assert!(!browse.in_list);
+        let screen = rows(&mut browse, &history, 80, 24).join("\n");
+        assert!(screen.contains(" ↓   u  Undo"), "{screen}");
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "u");
+        assert!(browse.pending.is_none());
+    }
+
+    /// Several keys at once, as a paste comes on Windows, are typing: its
+    /// letters don't delete, pin or choose.
+    #[test]
+    fn a_paste_that_comes_as_keys_is_typing() {
+        let (_dir, history, mut browse) = four();
+        browse.settings.undo = 0;
+        press(&mut browse, &history, KeyCode::Down);
+        let mut rest = "y and more".chars();
+        let mut behind = |_| rest.next().map(|c| Event::Key(KeyCode::Char(c).into()));
+        let act = browse.take(Event::Key(KeyCode::Char('x').into()), &history, &mut behind);
+        assert_eq!(act, Act::Search);
+        assert_eq!(browse.field.text(), "xy and more");
+        assert!(browse.confirm.is_none() && !browse.in_list);
+        assert_eq!(history.count().unwrap(), 4);
+    }
+
+    /// Only a plain y on its own deletes: not Ctrl-Y, or a paste that came
+    /// as keys and starts with y.
+    #[test]
+    fn only_a_plain_y_on_its_own_deletes() {
+        let (_dir, history, mut browse) = four();
+        browse.settings.undo = 0;
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "x");
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        browse.take(Event::Key(ctrl_y), &history, &mut |_| None);
+        assert!(browse.confirm.is_none());
+        typed_in(&mut browse, &history, "x");
+        let mut rest = "es please".chars();
+        let mut behind = |_| rest.next().map(|c| Event::Key(KeyCode::Char(c).into()));
+        browse.take(Event::Key(KeyCode::Char('y').into()), &history, &mut behind);
+        assert!(browse.confirm.is_none());
+        assert_eq!(history.count().unwrap(), 4);
+        typed_in(&mut browse, &history, "xY");
         assert_eq!(history.count().unwrap(), 3);
     }
 
-    #[cfg(target_os = "macos")]
+    /// After a search that couldn't be done, nothing is listed, so there's
+    /// nothing to delete.
     #[test]
-    fn what_a_search_finds() {
-        let (_dir, history) = new();
-        put(
-            &history,
-            0,
-            "How bridges hold themselves up",
-            &[
-                "On a beam bridge it presses straight down into the piers.",
-                "Suspension bridges turn the whole idea around. The deck hangs from cables, the cables pull on the towers, and the towers push the load down.",
-                "So the cables matter.",
-            ],
-        );
-        put(&history, 1, "Arches", &["No such thing here."]);
-        put(&history, 2, "Cables: a history", &["Rope came first."]);
-        let mut browse = Browse::new(&history).unwrap();
-        browse.today = When::read("2026-11-23 16:00").unwrap().day;
-        for l in &mut browse.all {
-            l.when = When::read("2026-11-21 10:00").unwrap();
-        }
-        type_in(&mut browse, &history, "cables");
-        let want = [
-            "╭─ HISTORY  3 transcripts ──────── Mon 23rd November 2026 ╮",
-            "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │ Search cables                                       │ │",
-            "│ ╰─────────────────────────────────────────────────────╯ │",
-            "│                                                         │",
-            "│ 2 transcripts mention \"cables\"                          │",
-            "│                                                         │",
-            "│   ✓ Cables: a history                              Sat  │",
-            "│     in its title                                        │",
-            "│                                                         │",
-            "│   ✓ How bridges hold themselves up                 Sat  │",
-            "│     …The deck hangs from cables, the cables pull on…    │",
-            "│     3 matches                                           │",
-            "╰─ ↑↓  Choose   ⏎  Open   Esc  Back ──────────────────────╯",
-        ];
-        assert_eq!(rows(&mut browse, &history, 59, 30)[..14], want);
-        // One, and none.
-        type_in(&mut browse, &history, " matter");
-        let all = rows(&mut browse, &history, 59, 30).join("\n");
-        assert!(
-            all.contains("1 transcript mentions \"cables matter\""),
-            "{all}"
-        );
-        assert!(all.contains("So the cables matter."), "{all}");
-        assert!(all.contains("1 match "), "{all}");
-        type_in(&mut browse, &history, "x");
-        let all = rows(&mut browse, &history, 59, 30).join("\n");
-        assert!(
-            all.contains("No transcripts mention \"cables matterx\""),
-            "{all}"
-        );
-        assert_eq!(press(&mut browse, KeyCode::Enter), Act::Open);
-        assert_eq!(browse.chosen_id(), None);
-    }
-
-    #[test]
-    fn what_matches_is_amber() {
-        let (_dir, history) = new();
-        put(&history, 0, "Bridges", &["The deck hangs from cables."]);
-        let mut browse = Browse::new(&history).unwrap();
-        type_in(&mut browse, &history, "cab");
-        let mut term = Terminal::new(TestBackend::new(59, 30)).unwrap();
-        term.draw(|f| browse.draw(f, &history, true)).unwrap();
-        let buf = term.backend().buffer();
-        let amber: String = (0..30)
-            .flat_map(|y| (0..59).map(move |x| (x, y)))
-            .filter(|at| buf[*at].fg == AMBER)
-            .map(|at| buf[at].symbol())
-            .collect();
-        assert_eq!(amber, "cables");
-    }
-
-    #[test]
-    fn typing_searches_and_esc_clears_it_then_goes_back() {
-        let (_dir, history, mut browse) = many(30);
-        press(&mut browse, KeyCode::Down);
-        // q is typing here.
-        type_in(&mut browse, &history, "q");
-        assert!(browse.found.as_ref().unwrap().ids.is_empty());
-        assert_eq!(press(&mut browse, KeyCode::Backspace), Act::Search);
-        browse.search(&history);
-        assert!(browse.found.is_none());
-        // Backspace with nothing in the box does nothing: it's typing.
-        assert_eq!(press(&mut browse, KeyCode::Backspace), Act::Nothing);
-        type_in(&mut browse, &history, "bridge");
-        assert_eq!(browse.found.as_ref().unwrap().ids.len(), 30);
-        assert_eq!(press(&mut browse, KeyCode::Esc), Act::Search);
-        browse.search(&history);
-        assert!(browse.found.is_none());
-        assert_eq!(press(&mut browse, KeyCode::Esc), Act::Back);
-        let ctrl_c = KeyEvent::new(
-            KeyCode::Char('c'),
-            ratatui::crossterm::event::KeyModifiers::CONTROL,
-        );
-        assert_eq!(browse.take(Event::Key(ctrl_c), &mut |_| None), Act::Quit);
-    }
-
-    #[test]
-    fn enter_right_behind_what_is_typed_opens_what_it_finds() {
-        let (_dir, history) = new();
-        put(&history, 0, "Arches", &["stone"]);
-        put(&history, 1, "Bridges", &["cables"]);
-        let mut browse = Browse::new(&history).unwrap();
-        let mut behind: std::collections::VecDeque<Event> = "rch\n"
-            .chars()
-            .map(|c| match c {
-                '\n' => Event::Key(KeyCode::Enter.into()),
-                c => Event::Key(KeyCode::Char(c).into()),
-            })
-            .collect();
-        let first = Event::Key(KeyCode::Char('a').into());
-        assert_eq!(browse.take(first, &mut |_| behind.pop_front()), Act::Search);
-        browse.search(&history);
-        let next = browse.next.pop_front().unwrap();
-        assert_eq!(browse.take(next, &mut |_| None), Act::Open);
-        let id = browse.chosen_id().unwrap();
-        assert_eq!(history.saved(id).unwrap().unwrap().t.title, "Arches");
-    }
-
-    #[test]
-    fn ctrl_c_right_behind_a_search_and_enter_quits() {
-        let (_dir, history, mut browse) = many(3);
-        let ctrl_c = KeyEvent::new(
-            KeyCode::Char('c'),
-            ratatui::crossterm::event::KeyModifiers::CONTROL,
-        );
-        let mut behind: VecDeque<Event> = [
-            Event::Key(KeyCode::Char('a').into()),
-            Event::Key(KeyCode::Enter.into()),
-            Event::Key(ctrl_c),
-        ]
-        .into();
-        let first = Event::Key(KeyCode::Char('c').into());
-        assert_eq!(browse.take(first, &mut |_| behind.pop_front()), Act::Search);
-        browse.search(&history);
-        // The Enter, and the Ctrl-C still behind it.
-        let next = browse.next.pop_front().unwrap();
-        assert_eq!(browse.take(next, &mut |_| None), Act::Open);
-        assert!(browse.quitting());
-        let next = browse.next.pop_front().unwrap();
-        assert_eq!(browse.take(next, &mut |_| None), Act::Quit);
-        assert!(!browse.quitting());
-    }
-
-    #[test]
-    fn one_saved_elsewhere_since_is_found_and_listed() {
-        let (_dir, history, mut browse) = many(2);
-        put(&history, 7, "Arches", &["stone"]);
-        assert_eq!(browse.all.len(), 2);
-        type_in(&mut browse, &history, "stone");
-        assert!(browse.chosen_id().is_some());
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("1 transcript mentions"), "{all}");
-        assert!(all.contains("Arches") && all.contains("1 match"), "{all}");
-        press(&mut browse, KeyCode::Esc);
-        browse.search(&history);
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(
-            all.contains("3 transcripts") && all.contains("Arches"),
-            "{all}"
-        );
-        // One deleted elsewhere isn't found, nor listed once the search is
-        // cleared.
-        let id = browse.all[0].id;
-        delete(&history, id);
-        type_in(&mut browse, &history, "stone");
-        assert_eq!(browse.chosen_id(), None);
-        press(&mut browse, KeyCode::Esc);
-        browse.search(&history);
-        assert!(browse.all.iter().all(|t| t.id != id));
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("2 transcripts"), "{all}");
-    }
-
-    #[test]
-    fn coming_back_is_to_the_same_place() {
-        let (_dir, history, mut browse) = many(30);
-        type_in(&mut browse, &history, "cables");
-        for _ in 0..5 {
-            press(&mut browse, KeyCode::Down);
-        }
-        let id = browse.chosen_id().unwrap();
-        browse.refresh(&history).unwrap();
-        assert_eq!(browse.chosen_id(), Some(id));
-        assert_eq!(browse.field.text(), "cables");
-        // Deleted, so the one after it has its place.
-        let after = browse.ids()[6];
-        delete(&history, id);
-        browse.refresh(&history).unwrap();
-        assert_eq!(browse.chosen_id(), Some(after));
-        // The last one deleted leaves the one before it.
-        for _ in 0..40 {
-            press(&mut browse, KeyCode::Down);
-        }
-        let last = browse.chosen_id().unwrap();
-        delete(&history, last);
-        browse.refresh(&history).unwrap();
-        assert_eq!(browse.chosen, 27);
-        // And all of them leaves none.
-        for id in browse.ids() {
-            delete(&history, id);
-        }
-        browse.refresh(&history).unwrap();
-        assert!(browse.is_empty());
-        rows(&mut browse, &history, 59, 24);
-    }
-
-    /// So that Enter, pressed right behind what's typed, can't open the first
-    /// of everything instead.
-    #[test]
-    fn a_search_that_fails_leaves_nothing_to_open() {
-        let (dir, history, mut browse) = many(3);
-        let db = rusqlite::Connection::open(dir.path().join("transclip.db")).unwrap();
-        db.execute_batch("ALTER TABLE transcript_search RENAME TO elsewhere")
-            .unwrap();
-        browse.insert("cables");
-        browse.search(&history);
-        assert_eq!(browse.chosen_id(), None);
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("Couldn't search: "), "{all}");
-        assert!(!all.contains("Bridge 0"), "{all}");
-        assert_eq!(press(&mut browse, KeyCode::Enter), Act::Open);
-        assert_eq!(browse.chosen_id(), None);
-        for code in [KeyCode::Down, KeyCode::PageDown, KeyCode::Up] {
-            press(&mut browse, code);
-            assert_eq!(browse.chosen_id(), None);
-        }
-        // Clearing it goes back to everything.
-        assert_eq!(press(&mut browse, KeyCode::Esc), Act::Search);
-        browse.problem = None;
-        browse.search(&history);
-        assert!(browse.chosen_id().is_some());
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(
-            all.contains("Bridge 0") && !all.contains("Couldn't"),
-            "{all}"
+    fn nothing_is_deleted_after_a_search_that_failed() {
+        let (_dir, history, mut browse) = four();
+        press(&mut browse, &history, KeyCode::Down);
+        browse.failed = true;
+        typed_in(&mut browse, &history, "x");
+        assert!(browse.confirm.is_none());
+        typed_in(&mut browse, &history, "d");
+        assert_ne!(
+            browse.note.as_deref(),
+            Some("That copy is now the default.")
         );
     }
 
-    /// On Windows a key is heard again as it's let go. What's said stays
-    /// until the next is pressed.
-    #[test]
-    fn what_is_said_stays_until_a_key_is_pressed() {
-        let (_dir, history, mut browse) = many(3);
-        browse.say("Couldn't delete it: the disk is full".into());
-        let mut let_go = KeyEvent::from(KeyCode::Enter);
-        let_go.kind = KeyEventKind::Release;
-        browse.hears(&Event::Key(let_go));
-        browse.hears(&Event::FocusGained);
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("Couldn't delete it"), "{all}");
-        browse.hears(&Event::Key(KeyCode::Down.into()));
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(!all.contains("Couldn't delete it"), "{all}");
-        browse.say("Couldn't delete it".into());
-        browse.hears(&Event::Paste("x".into()));
-        assert_eq!(browse.problem, None);
-    }
-
-    #[test]
-    fn the_row_chosen_shows_before_the_date_it_is_under() {
-        let (_dir, history, mut browse) = many(30);
-        for h in 6..12 {
-            for chosen in [0, 1, 29] {
-                browse.chosen = chosen;
-                let all = rows(&mut browse, &history, 59, h).join("\n");
-                assert!(all.contains(&format!("Bridge {chosen} ")), "{h}: {all}");
-            }
-        }
-    }
-
+    /// Any size of screen will do, whatever's showing.
     #[test]
     fn any_size_of_screen_will_do() {
-        let (_dir, history, mut browse) = many(30);
-        for search in ["", "cables", "nothing like it"] {
-            browse.field.clear();
-            browse.insert(search);
-            browse.search(&history);
-            for chosen in [0, 7, 29] {
-                browse.chosen = chosen;
-                for w in [12, 30, 59, 100, 200] {
-                    for h in 3..40 {
-                        rows(&mut browse, &history, w, h);
-                        if h > 8 && w > 20 && search != "nothing like it" {
-                            bar(&mut browse, &history, w.min(100), h);
-                        }
-                    }
+        let (_dir, history, mut browse) = four();
+        let sizes = [1, 2, 3, 5, 8, 12, 20, 24, 40, 59, 80, 120];
+        let draw_all = |browse: &mut Browse| {
+            for w in sizes {
+                for h in sizes.into_iter().filter(|h| *h <= 50) {
+                    rows(browse, &history, w, h);
                 }
             }
+        };
+        draw_all(&mut browse);
+        press(&mut browse, &history, KeyCode::Down);
+        for sort in 0..SORTS.len() as u8 {
+            browse.settings.sort = sort;
+            draw_all(&mut browse);
         }
+        typed_in(&mut browse, &history, " a");
+        draw_all(&mut browse);
+        typed_in(&mut browse, &history, "x");
+        draw_all(&mut browse);
+        typed_in(&mut browse, &history, "y");
+        draw_all(&mut browse);
+        typed_in(&mut browse, &history, "us");
+        draw_all(&mut browse);
+        press(&mut browse, &history, KeyCode::Esc);
+        typed_in(&mut browse, &history, "?");
+        draw_all(&mut browse);
     }
 
+    /// A copy on its own can be deleted, leaving the others.
     #[test]
-    fn something_going_wrong_is_said() {
-        let (_dir, history, mut browse) = many(2);
-        browse.say("Couldn't open that transcript: its file is damaged".into());
-        let all = rows(&mut browse, &history, 59, 24).join("\n");
-        assert!(all.contains("Couldn't open that transcript"), "{all}");
-        assert!(all.contains("Bridge 0"), "{all}");
-    }
-
-    #[test]
-    fn the_words_round_a_match_fit_and_hold_it() {
-        let text = "Suspension bridges turn the whole idea around. The deck hangs from cables, the cables pull on the towers.";
-        for word in ["Suspension", "deck", "towers"] {
-            let at = text.find(word).unwrap();
-            let hit = at..at + word.len();
-            for width in 12..120 {
-                let part = around(text, hit.clone(), width);
-                let shown = &text[part.clone()];
-                assert!(shown.contains(word), "{width}: {shown}");
-                let marks = usize::from(part.start > 0) + usize::from(part.end < text.len());
-                assert!(shown.len() + marks <= width, "{width}: {shown}");
-            }
-        }
-        // Whole words, where they fit.
-        let at = text.find("deck").unwrap();
-        let part = around(text, at..at + 4, 40);
-        assert!(!text[part.clone()].starts_with(' '));
-        assert!(text[..part.start].ends_with(' '));
-        assert!(text[part.end..].starts_with(' '));
-        // Letters that take up two columns, and one long word.
-        let wide = "日本語の橋のビデオ".repeat(9);
-        let at = wide.find("橋").unwrap();
-        let part = around(&wide, at..at + "橋".len(), 20);
-        assert!(textwrap::core::display_width(&wide[part]) <= 20);
+    fn one_copy_is_deleted_on_its_own() {
+        let (dir, history) = new();
+        put(&history, 1, "Bridges", 10, None, None);
+        let new = put(&history, 1, "Bridges", 20, None, None);
+        let mut browse = open(&history, &dir);
+        browse.settings.undo = 0;
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Right);
+        press(&mut browse, &history, KeyCode::Down);
+        typed_in(&mut browse, &history, "x");
+        let question = browse.confirm.as_ref().map(|c| c.question.clone());
+        assert_eq!(question.as_deref(), Some("Delete this transcript? y or n?"));
+        typed_in(&mut browse, &history, "y");
+        let ids: Vec<i64> = history.all().unwrap().iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 1);
+        assert!(!ids.contains(&new));
     }
 }

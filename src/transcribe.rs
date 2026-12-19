@@ -124,14 +124,15 @@ fn move_old_model(dir: &Path, show: &Show) {
 pub fn delete_model() -> Result<u64> {
     let mut freed = 0;
     // If the app's folder is itself a link, only the link goes, as before:
-    // unless the history is in there, which would go out of reach with it.
+    // unless the history or what's chosen in Options is in there, which would
+    // go out of reach with it.
     let app = app_dir()?;
     let app_is_link = std::fs::symlink_metadata(&app).is_ok_and(|m| m.file_type().is_symlink());
     // (One that can't be seen might be, on a disk that isn't there now, say.)
     let unseen = app_is_link && !app.exists();
-    let has_history =
-        unseen || crate::history::path().is_some_and(|file| file.try_exists().unwrap_or(true));
-    let mut dirs_to_go = vec![if app_is_link && !has_history {
+    let there = |file: Option<PathBuf>| file.is_some_and(|f| f.try_exists().unwrap_or(true));
+    let kept_there = unseen || there(crate::history::path()) || there(crate::icons::path());
+    let mut dirs_to_go = vec![if app_is_link && !kept_there {
         app.clone()
     } else {
         models_dir()?
@@ -190,8 +191,9 @@ pub fn delete_model() -> Result<u64> {
         let _ = std::fs::remove_dir(old.join("models"));
         let _ = std::fs::remove_dir(old);
     }
-    // The app's own folder too, if that leaves it empty (it always does on a
-    // Mac). It isn't empty on Windows while the cache is in it.
+    // The app's own folder too, if that leaves it empty (on a Mac it does
+    // unless History or what's chosen in Options is kept there). It isn't
+    // empty on Windows while the cache is in it.
     // (Not a link to it, which Windows removes whatever it points to.)
     if !app_is_link {
         let _ = std::fs::remove_dir(app_dir()?);

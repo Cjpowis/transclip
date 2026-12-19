@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::look::{ENTER, MUTED, boxed, capped, fitted, keys_on_edge_to_fit, row};
@@ -47,6 +47,9 @@ pub fn gap() -> Said {
 pub struct Question {
     /// The first thing on the page. A short screen leaves it out.
     pub top: Vec<Said>,
+    /// At the right of its first line, if there's room: the icons beside the
+    /// home screen's heading.
+    pub top_right: Vec<Span<'static>>,
     /// A box under that, drawn by whoever it belongs to, the width of the
     /// page. A short screen leaves that out too.
     pub field: Option<Box<dyn Fn(usize) -> Vec<Line<'static>>>>,
@@ -218,7 +221,15 @@ impl Question {
         let asks = wrapped(&self.asks, width);
         let under = wrapped(&self.under, width);
         let field = self.field.as_ref().map_or(Vec::new(), |draw| draw(width));
-        let top = wrapped(&self.top, width);
+        let mut top = wrapped(&self.top, width);
+        if let Some(first) = top.first_mut() {
+            let right: usize = self.top_right.iter().map(Span::width).sum();
+            let gap = width.saturating_sub(first.width() + right);
+            if right > 0 && gap >= 2 {
+                first.spans.push(Span::raw(" ".repeat(gap)));
+                first.spans.extend(self.top_right.iter().cloned());
+            }
+        }
         let mut left = room.saturating_sub(answers.len());
         let mut fits = |lines: Vec<Line<'static>>| {
             if lines.len() <= left {
@@ -259,6 +270,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 pub fn first_run() -> Question {
     Question {
         top: vec![plain("Welcome to Transclip"), gap()],
+        top_right: Vec::new(),
         field: None,
         asks: vec![
             bold("Keep a history of your transcripts?"),
@@ -307,6 +319,7 @@ pub fn kept_before(n: usize) -> Question {
     };
     Question {
         top: vec![plain("Welcome to Transclip"), gap()],
+        top_right: Vec::new(),
         field: None,
         asks: vec![
             bold(format!("{some} kept before you were asked.")),

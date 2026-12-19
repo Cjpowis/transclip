@@ -60,8 +60,16 @@ impl When {
         ((1..=12).contains(&when.day.month) && (1..=31).contains(&when.day.day)).then_some(when)
     }
 
-    /// "15:02"
+    /// "15:02", or "3:02 pm" where Options says 12-hour.
     pub fn clock(&self) -> String {
+        if TWELVE.load(std::sync::atomic::Ordering::Relaxed) {
+            let h = match self.hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            let half = if self.hour < 12 { "am" } else { "pm" };
+            return format!("{h}:{:02} {half}", self.minute);
+        }
         format!("{:02}:{:02}", self.hour, self.minute)
     }
 
@@ -155,6 +163,13 @@ impl Day {
             _ => month.into(),
         }
     }
+}
+
+static TWELVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Times as "3:02 pm" from now on, or as "15:02".
+pub fn set_12_hour(on: bool) {
+    TWELVE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]

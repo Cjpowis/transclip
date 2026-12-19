@@ -119,21 +119,21 @@ fn the_first_time_it_asks_and_then_never_again() {
 fn a_finished_transcript_is_kept_and_opens_again() {
     let mut run = Run::keeping(&[]);
     run.finish(QUICK);
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     run.shows("A quick video");
-    run.shows("2 words  today");
+    run.shows("2       today");
     run.shows("› 1 transcript in History");
     assert_eq!(kept(&run), (1, 1));
 
     // Opened, it says where it came from. YouTube isn't asked again.
     let lookups = run.lookups();
     run.send(DOWN);
-    run.shows("Open   Esc  Back");
+    run.shows("Open   P  Pin   Esc  Back");
     run.send(ENTER);
     run.shows("From your history: ");
     run.shows("Hello there.");
     run.shows("2 ");
-    run.shows("d  Delete");
+    run.shows("x  Delete");
     // Back to the same place, and from there to the box.
     run.send(ESC);
     run.shows("↑↓  Choose");
@@ -157,8 +157,12 @@ fn a_finished_transcript_is_kept_and_opens_again() {
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
     run.nothing_left(&[]);
-    // Closed, the one file is all there is.
-    let files = files_in(file(&run).parent().unwrap());
+    // Closed, the one file is all there is, beside Options' own (it notes
+    // that "What's new" has been seen).
+    let files: Vec<String> = files_in(file(&run).parent().unwrap())
+        .into_iter()
+        .filter(|f| !f.ends_with("/options"))
+        .collect();
     assert_eq!(files, [file(&run).display().to_string()]);
     assert_eq!(kept(&run), (1, 1));
 }
@@ -176,7 +180,7 @@ fn pasting_a_video_you_have_asks_first() {
     run.shows("2  Again, listening on this");
     run.shows("4  Again, the video's own captions");
     run.send(ESC);
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     run.shows("https://youtu.be/quickvideo_?si=x");
     assert_eq!(run.lookups(), lookups);
 
@@ -390,6 +394,27 @@ fn a_link_on_the_command_line_asks_too() {
     run.nothing_left(&[]);
 }
 
+/// "Also save a text file" in Options saves one from `transclip <link>` on
+/// screen too, making the folder if it's missing, as `--save` does. Only on
+/// a Mac, where Documents is in the home folder the test gives it.
+#[cfg(target_os = "macos")]
+#[test]
+fn options_saves_a_text_file_from_a_link_given_straight_away() {
+    let mut run = Run::new();
+    let app = run
+        .home
+        .path()
+        .join("Library/Application Support/transclip");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("options"), "save_to = documents\n").unwrap();
+    run.begin(&[], &[QUICK]);
+    run.shows("Hello there.");
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+    let saved = run.file("Documents/A quick video.txt");
+    assert!(saved.contains("Hello there."), "{saved}");
+}
+
 #[test]
 fn searching_finds_it_and_opens_it_there() {
     let mut run = Run::keeping(&[]);
@@ -424,7 +449,7 @@ fn searching_finds_it_and_opens_it_there() {
     run.send(ESC);
     run.shows("Search your transcripts");
     run.send(ESC);
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     run.shows("↑↓  Choose");
     // q is typing in a search, and Ctrl-C always quits.
     run.send(ENTER);
@@ -445,6 +470,11 @@ fn searching_finds_it_and_opens_it_there() {
 fn the_first_question_is_not_answered_by_a_stray_key() {
     let mut run = Run::new();
     run.begin(&[], &[]);
+    // After it has asked the terminal whether it's dark, whose answer would
+    // be read past an Enter typed before it.
+    run.until("its question to the terminal", |run, _| {
+        run.written.windows(3).any(|w| w == b"\x1b[c")
+    });
     run.send(ENTER);
     run.shows("Keep a history of your transcripts?");
     run.send(ENTER);
@@ -485,9 +515,9 @@ fn deleting_one_asks_and_then_it_is_gone() {
     run.send(DOWN);
     run.send(ENTER);
     run.shows("From your history: ");
-    run.send("d");
-    run.shows("Delete this transcript? It can't be undone.");
-    run.shows("Keep");
+    run.send("x");
+    run.shows("Delete this transcript? It can't be undone. y or n?");
+    run.shows("No, keep it");
     run.send(ESC);
     run.shows_no("It can't be undone.");
     run.shows("From your history: ");
@@ -499,30 +529,30 @@ fn deleting_one_asks_and_then_it_is_gone() {
         run.shows_no("It can't be undone.");
     }
     for pasted in ["so\r", "\rand", "\r\r"] {
-        run.send("d");
+        run.send("x");
         run.shows("It can't be undone.");
         run.send(pasted);
         run.shows_no("It can't be undone.");
         run.shows("From your history: ");
     }
-    run.send("d");
-    run.shows("It can't be undone.");
     run.send("x");
+    run.shows("It can't be undone.");
+    run.send("n");
     run.shows_no("It can't be undone.");
     assert_eq!(kept(&run), (1, 1));
     // Esc and Enter together, as a slow link sends them (or Option and
     // Enter): the Esc was meant, so it's kept.
-    run.send("d");
+    run.send("x");
     run.shows("It can't be undone.");
     run.send("\x1b\r");
     run.shows_no("It can't be undone.");
     run.shows("From your history: ");
     assert_eq!(kept(&run), (1, 1));
-    run.send("d");
+    run.send("x");
     run.shows("It can't be undone.");
-    run.send(ENTER);
-    run.shows("Paste a video link here");
-    run.shows_no("Recent, on this");
+    run.send("y");
+    run.shows("Paste video link");
+    run.shows_no("NAME OF VIDEO");
     assert_eq!(kept(&run), (0, 0));
     // So pasting it again just does it.
     run.go(QUICK);
@@ -537,16 +567,16 @@ fn deleting_one_asks_and_then_it_is_gone() {
     run.shows("HISTORY");
     run.send(ENTER);
     run.shows("From your history: ");
-    run.send("d");
+    run.send("x");
     run.shows("It can't be undone.");
-    run.send(ENTER);
-    run.shows("Paste a video link here");
+    run.send("y");
+    run.shows("Paste video link");
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
-    // d on one that has just been made does nothing.
+    // x on one that has just been made does nothing.
     run.begin(&[], &[QUICK]);
     run.shows("Hello there.");
-    run.send("d");
+    run.send("x");
     std::thread::sleep(Duration::from_millis(300));
     run.shows_no("It can't be undone.");
     run.send("q");
@@ -557,7 +587,7 @@ fn deleting_one_asks_and_then_it_is_gone() {
 fn nothing_is_kept_after_no_thanks() {
     let mut run = Run::start(&[]);
     run.finish(QUICK);
-    run.shows_no("Recent, on this");
+    run.shows_no("NAME OF VIDEO");
     run.finish(QUICK);
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
@@ -581,7 +611,7 @@ fn no_thanks_is_kept_to_for_the_run_whatever_happens() {
     run.home_again();
     other.execute_batch("ROLLBACK").unwrap();
     run.finish(QUICK);
-    run.shows_no("Recent, on this");
+    run.shows_no("NAME OF VIDEO");
     run.send(ESC);
     let (code, written) = run.ends();
     assert_eq!(code, Some(0));
@@ -616,7 +646,7 @@ fn no_thanks_is_written_down_on_leaving_if_it_could_not_be_before() {
     run.begin(&[], &[]);
     run.home_again();
     run.finish(QUICK);
-    run.shows_no("Recent, on this");
+    run.shows_no("NAME OF VIDEO");
     assert_eq!(kept(&run), (0, 0));
 }
 
@@ -767,7 +797,7 @@ fn no_thanks_keeps_those_kept_before_if_asked_to() {
     std::thread::sleep(SETTLE);
     run.send(ENTER);
     run.home_again();
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     // A video that's there is just done again, and not kept.
     run.finish(QUICK);
     assert_eq!(kept(&run), (1, 1));
@@ -779,16 +809,16 @@ fn no_thanks_keeps_those_kept_before_if_asked_to() {
     run.shows("mentions");
     run.send(ENTER);
     run.shows("1 of 1 match");
-    run.send("d");
+    run.send("x");
     run.shows("It can't be undone.");
-    run.send(ENTER);
+    run.send("y");
     run.until("deleted", |run, _| kept(run) == (0, 0));
     run.send("\x03");
     run.ends();
     // "No thanks" stands, and isn't asked again.
     run.begin(&[], &[]);
     run.home_again();
-    run.shows_no("Recent, on this");
+    run.shows_no("NAME OF VIDEO");
     run.send(ESC);
     run.ends();
 }
@@ -807,7 +837,7 @@ fn no_thanks_deletes_those_kept_before_only_if_asked_to() {
         run.send(leave);
         if leave == "2" {
             run.home_again();
-            run.shows_no("Recent, on this");
+            run.shows_no("NAME OF VIDEO");
             run.send(ESC);
         }
         assert_eq!(run.ends().0, Some(0), "{leave:?}");
@@ -821,7 +851,7 @@ fn no_thanks_deletes_those_kept_before_only_if_asked_to() {
         run.begin(&[], &[]);
         run.home_again();
         if leave != "2" {
-            run.shows("Recent, on this");
+            run.shows("NAME OF VIDEO");
         }
         run.send(ESC);
         run.ends();
@@ -960,7 +990,7 @@ fn keys_right_behind_enter_are_for_what_it_opens() {
     let mut run = Run::keeping(&[]);
     run.finish(QUICK);
     run.send(DOWN);
-    run.shows("Open   Esc  Back");
+    run.shows("Open   P  Pin   Esc  Back");
     run.send("\r\x03");
     assert_eq!(run.ends().0, Some(0));
     let opened = |run: &Run| String::from_utf8_lossy(&run.written).contains("From your history: ");
@@ -1004,11 +1034,16 @@ fn one_deleted_elsewhere_says_so_on_the_home_screen() {
             run.send(ENTER);
             run.shows("HISTORY");
         }
-        run.shows("Open   Esc  Back");
+        // History's keys, while its search box has them, or the home screen's.
+        run.shows(if from_history {
+            "Open   Esc  Back"
+        } else {
+            "Open   P  Pin   Esc  Back"
+        });
         db(&run).execute("DELETE FROM transcripts", []).unwrap();
         run.send(ENTER);
         run.shows("That transcript isn't in your history any more.");
-        run.shows("Paste a video link here");
+        run.shows("Paste video link");
         let now = common::screen(&run.written).join("\n");
         assert!(!now.contains("--report"), "{now}");
         run.send("\x03");
@@ -1022,7 +1057,7 @@ fn n_goes_to_the_next_match() {
     run.go("https://youtu.be/twohellos__");
     run.shows("Hello again.");
     run.send(ESC);
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     run.send(DOWN);
     run.send(DOWN);
     run.send(ENTER);
@@ -1173,7 +1208,7 @@ fn opening_one_copies_it_unless_that_is_turned_off() {
         run.send(ESC);
         run.shows("Search your transcripts");
         run.send(ESC);
-        run.shows("Recent, on this");
+        run.shows("NAME OF VIDEO");
         run.go(QUICK);
         run.shows(HAVE_IT);
         run.send("1");
@@ -1204,7 +1239,7 @@ fn days_are_this_computers_own() {
         run.zone = Some(zone);
         run.begin(&[], &[]);
         run.home_again();
-        run.shows("2 words");
+        run.shows("NAME OF VIDEO");
         run.send(DOWN);
         run.send(DOWN);
         run.send(ENTER);
@@ -1231,7 +1266,7 @@ fn a_video_in_another_language_is_not_put_forward_for_listening() {
     run.shows("English only");
     run.shows("only understands English");
     run.send(ESC);
-    run.shows("Recent, on this");
+    run.shows("NAME OF VIDEO");
     run.send(ESC);
     run.home_again();
     run.finish(QUICK);
@@ -1473,6 +1508,29 @@ fn deleting_the_model_leaves_the_history_in_a_linked_folder() {
         assert!(!model.exists() && folder.is_symlink(), "{to}");
         assert_eq!(kept(&run), (1, 1), "{to}");
     }
+}
+
+/// The same for what's chosen in Options, with no history: the link stays,
+/// so the choice is still found.
+#[test]
+fn deleting_the_model_leaves_the_options_in_a_linked_folder() {
+    let mut run = Run::new();
+    let elsewhere = run.home.path().join("elsewhere");
+    let folder = file(&run).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    std::fs::write(elsewhere.join("options"), "icons = spaced\n").unwrap();
+    common::pretend_model(run.home.path());
+    let model = folder.join("models");
+    assert!(model.exists());
+    run.begin(&[], &["--delete-model"]);
+    assert_eq!(run.ends().0, Some(0));
+    assert!(!model.exists() && folder.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("options")).unwrap(),
+        "icons = spaced\n"
+    );
 }
 
 /// Nor is the link taken away when it can't be seen whether there's a history.
