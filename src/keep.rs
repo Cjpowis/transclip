@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::Transcript;
 use crate::again::{self, Choice, Now};
 use crate::dates::Day;
-use crate::history::{self, History, Late, Made, Mark, Trouble, Video, VideoKey};
+use crate::history::{self, History, Late, Listed, Made, Mark, Trouble, Video, VideoKey};
 use crate::home::{RECENT, Recent};
 use crate::platform::Site;
 use crate::progress::{AMBER, RESET};
@@ -321,15 +321,105 @@ impl Keep {
     pub fn recent(&self) -> Recent {
         self.kept()
             .and_then(|history| {
-                self.read(history.recent(RECENT).and_then(|rows| {
+                self.read((|| {
+                    let pinned = history.of_videos(&history.pins()?)?;
+                    let ids: Vec<i64> = pinned.iter().map(|r| r.id).collect();
+                    let rows: Vec<Listed> = history
+                        .recent(RECENT + ids.len())?
+                        .into_iter()
+                        .filter(|r| !ids.contains(&r.id))
+                        .collect();
+                    let (words, last) = history.totals()?;
+                    let ids: Vec<i64> = pinned.iter().chain(rows.iter()).map(|r| r.id).collect();
+                    let copies = history.copy_counts(&ids)?;
                     Ok(Recent {
+                        pinned,
                         rows,
                         count: history.count()?,
                         today: Some(history.today()?),
+                        words,
+                        bytes: history.bytes(),
+                        last,
+                        copies,
                     })
-                }))
+                })())
             })
             .unwrap_or_default()
+    }
+
+    /// The copies that aren't the one to use of their video.
+    pub fn other_copies(&self) -> Vec<i64> {
+        self.kept()
+            .and_then(|history| self.read(history.other_copies()))
+            .unwrap_or_default()
+    }
+
+    pub fn delete_ids(&self, ids: &[i64]) {
+        if let Some(history) = self.kept() {
+            self.changed_to(history.delete_ids(ids));
+        }
+    }
+
+    /// Nothing pinned any more.
+    pub fn clear_pins(&self) {
+        if let Some(history) = self.kept() {
+            self.changed_to(history.set_pins(&[]));
+        }
+    }
+
+    /// How many tidying up after `days` days would delete.
+    pub fn older_than(&self, days: u32) -> usize {
+        self.kept()
+            .and_then(|history| {
+                self.read(
+                    history
+                        .pins()
+                        .and_then(|pins| history.older_than(days, &pins)),
+                )
+            })
+            .map_or(0, |ids| ids.len())
+    }
+
+    /// Delete those older than `days` days, leaving pinned videos; nothing
+    /// for 0.
+    pub fn tidy(&self, days: u32) {
+        let Some(history) = self.kept().filter(|_| days > 0) else {
+            return;
+        };
+        let done = history
+            .pins()
+            .and_then(|pins| history.older_than(days, &pins))
+            .and_then(|ids| history.delete_ids(&ids));
+        self.changed_to(done);
+    }
+
+    /// Pin the video a transcript is of to the top of Recent, or unpin it.
+    pub fn pin(&self, id: i64, most: usize) -> Pinned {
+        let Some(history) = self.kept() else {
+            return Pinned::Nothing;
+        };
+        let done = (|| {
+            let Some(video) = history.video_of(id)? else {
+                return Ok(Pinned::Nothing);
+            };
+            let mut pins = history.pins()?;
+            if let Some(at) = pins.iter().position(|v| *v == video) {
+                pins.remove(at);
+                history.set_pins(&pins)?;
+                return Ok(Pinned::Removed);
+            }
+            if pins.len() >= most {
+                return Ok(Pinned::Full);
+            }
+            pins.insert(0, video);
+            history.set_pins(&pins)?;
+            Ok(Pinned::Added)
+        })();
+        self.changed_to(done).unwrap_or(Pinned::Nothing)
+    }
+
+    fn changed_to<T>(&self, done: Result<T, Trouble>) -> Option<T> {
+        self.unless("Couldn't change your history", done)
     }
 
     /// What a video's copies are kept under (see `History::key_for`): `key`,
@@ -890,4 +980,14 @@ mod tests {
         assert!(again.on().unwrap());
         assert_eq!(keep.trouble(), "");
     }
+}
+
+/// What pinning did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pinned {
+    Added,
+    Removed,
+    /// As many are pinned as Options allows.
+    Full,
+    Nothing,
 }

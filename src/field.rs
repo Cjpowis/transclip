@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::look::{FIELD, GREEN, INK, MUTED, cut, label_style};
+use crate::look::{self, INK, LIGHT, MUTED, cut, green, label_style};
 use crate::text;
 
 pub struct Field {
@@ -31,6 +31,10 @@ pub struct Look<'a> {
     pub label: &'a str,
     /// While there's nothing in it.
     pub placeholder: &'a str,
+    /// In front of that, if there's room for both.
+    pub mark: Option<&'a str>,
+    /// After it, fainter, if there's room: an example.
+    pub hint: &'a str,
     /// A key button on its right.
     pub key: Option<&'a str>,
     /// Whether typing goes in it, and the cursor is showing just now.
@@ -105,15 +109,27 @@ impl Field {
         Edit::Moved
     }
 
-    /// Filled, in a green border while typing goes in it.
+    /// In a green border while typing goes in it, a quiet one while it
+    /// doesn't, and not filled in.
     pub fn lines(&self, width: usize, look: &Look) -> [Line<'static>; 3] {
         let width = width.max(4);
         let inner = width - 2;
-        let edge = Style::new().fg(if look.focus.is_some() { GREEN } else { MUTED });
-        // Only if that leaves room to type in, as with the label.
+        let edge = Style::new().fg(if look.focus.is_some() {
+            green()
+        } else {
+            look::quiet()
+        });
+        // Only if that leaves room to type in, as with the label. Lit while
+        // typing goes in the box.
+        let lit_key = if look.focus.is_some() {
+            label_style()
+        } else {
+            let ink = if look::dark() { LIGHT } else { INK };
+            Style::new().fg(ink).bg(look::quiet())
+        };
         let key = look
             .key
-            .map(|key| Span::styled(format!(" {key} "), label_style()))
+            .map(|key| Span::styled(format!(" {key} "), lit_key))
             .filter(|key| inner >= key.width() + 6);
         let key_width = key.as_ref().map_or(0, Span::width);
         // A space in front of the words, and one between them and the key.
@@ -129,7 +145,7 @@ impl Field {
         let room = inner.saturating_sub(used + key_width + 1);
         let lit = |on: bool| {
             if on {
-                Style::new().fg(INK).bg(GREEN)
+                Style::new().fg(INK).bg(green())
             } else {
                 Style::new()
             }
@@ -137,9 +153,23 @@ impl Field {
         let cursor = look.focus.unwrap_or(false);
         if self.text.is_empty() {
             spans.push(Span::styled(" ", lit(cursor)));
-            if room > 1 {
-                let words = cut(look.placeholder, room - 1);
+            let wide = textwrap::core::display_width;
+            let mut left = room.saturating_sub(1);
+            // The mark only with the whole of what goes in, then the example
+            // only if it fits whole too.
+            let mark = look.mark.map(|m| format!("{m} "));
+            if let Some(mark) = mark.filter(|m| wide(m) + wide(look.placeholder) <= left) {
+                left -= wide(&mark);
+                spans.push(Span::styled(mark, Style::new().fg(MUTED)));
+            }
+            if left > 0 && !look.placeholder.is_empty() {
+                let words = cut(look.placeholder, left);
+                left -= wide(&words);
                 spans.push(Span::styled(words, Style::new().fg(MUTED)));
+            }
+            let hint = format!("  {}", look.hint);
+            if !look.hint.is_empty() && wide(&hint) <= left {
+                spans.push(Span::styled(hint, Style::new().fg(look::faint())));
             }
         } else {
             let (before, at, after) = window(&self.text, self.cursor, room);
@@ -151,9 +181,6 @@ impl Field {
         let pad = inner.saturating_sub(used + key_width);
         spans.push(Span::raw(" ".repeat(pad)));
         spans.extend(key);
-        for span in &mut spans {
-            span.style = Style::new().bg(FIELD).patch(span.style);
-        }
         spans.insert(0, Span::styled("│", edge));
         spans.push(Span::styled("│", edge));
         let side = "─".repeat(inner);
@@ -229,6 +256,8 @@ mod tests {
                 let look = Look {
                     label,
                     placeholder: "Search your transcripts",
+                    mark: Some("\u{eb15}"),
+                    hint: "e.g. youtu.be or fb.watch",
                     key,
                     focus: Some(true),
                 };
@@ -238,6 +267,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn home_look(focus: Option<bool>) -> Look<'static> {
+        Look {
+            label: "",
+            placeholder: "Paste video link…",
+            mark: Some("\u{eb15}"),
+            hint: "e.g. youtu.be or fb.watch",
+            key: Some("⏎"),
+            focus,
+        }
+    }
+
+    #[test]
+    fn an_empty_box_shows_its_mark_what_goes_in_it_and_an_example() {
+        let field = Field::new();
+        let row = |width| field.lines(width, &home_look(Some(false)))[1].to_string();
+        assert_eq!(
+            row(55),
+            "│  \u{eb15} Paste video link…  e.g. youtu.be or fb.watch   ⏎ │"
+        );
+        // The example goes first where there isn't room for it, then the mark.
+        assert_eq!(row(40), "│  \u{eb15} Paste video link…               ⏎ │");
+        assert_eq!(row(20), "│  Paste video…  ⏎ │");
+    }
+
+    #[test]
+    fn the_box_has_no_fill_and_only_its_key_is_lit() {
+        let field = Field::new();
+        for focus in [Some(true), None] {
+            let row = &field.lines(55, &home_look(focus))[1];
+            let lit: Vec<&str> = row
+                .spans
+                .iter()
+                .filter(|s| s.style.bg.is_some())
+                .map(|s| s.content.as_ref())
+                .collect();
+            let want = if focus == Some(true) {
+                vec![" ", " ⏎ "]
+            } else {
+                vec![" ⏎ "]
+            };
+            assert_eq!(lit, want, "{focus:?}");
         }
     }
 

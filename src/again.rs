@@ -213,10 +213,13 @@ pub fn question(
     field.insert(pasted);
     let question = Question {
         top: vec![bold(HEADING), gap()],
+        top_right: Vec::new(),
         field: Some(Box::new(move |width| {
             let look = Look {
                 label: "",
                 placeholder: "",
+                mark: None,
+                hint: "",
                 key: Some(ENTER),
                 focus: None,
             };
@@ -277,6 +280,17 @@ mod tests {
     fn ask(copies: &[Copy], now: Now) -> (Question, Vec<Choice>) {
         let youtube = Site::Known(crate::platform::Platform::YouTube);
         question(copies, "https://youtu.be/abc123XYZ_0", &youtube, now, true).unwrap()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_icons_beside_the_heading_carry_on_from_the_home_screen() {
+        let (mut question, _) = ask(&[one(Place::Auto)], NOW);
+        question.top_right = crate::icons::Icons::Badges.spans();
+        let heading = format!("│ {HEADING}{} ▶   f  │", " ".repeat(22));
+        assert_eq!(frame(&question, 59, 40)[1], heading);
+        // With no room beside it, the heading alone.
+        assert!(!frame(&question, 34, 40)[1].contains(" f "));
     }
 
     #[cfg(target_os = "macos")]

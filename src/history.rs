@@ -3,6 +3,7 @@
 //! Nothing here may ever stop a transcript being made and copied.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -231,6 +232,21 @@ impl Place {
             _ => Place::Here,
         }
     }
+}
+
+/// A video, with its copies.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub key: String,
+    /// Which of `copies` is the one to use.
+    pub main: usize,
+    /// Newest first.
+    pub copies: Vec<Listed>,
+    /// How long it is, in seconds, if that's known.
+    pub length: Option<f64>,
+    pub channel: Option<String>,
+    /// Where each copy's words came from, in the same order.
+    pub from: Vec<&'static str>,
 }
 
 /// One in a list.
@@ -644,6 +660,244 @@ impl History {
         )
     }
 
+    /// The videos pinned to the top of Recent, the last pinned first. Kept
+    /// as a setting, so the file needs nothing an older Transclip lacks.
+    /// Only those with a transcript: one deleted elsewhere, or by an older
+    /// Transclip, leaves its video's id behind.
+    pub fn pins(&self) -> Result<Vec<String>> {
+        let open = self.lock();
+        let kept = pinned(&open.db)?;
+        let mut there = open
+            .db
+            .prepare("SELECT EXISTS (SELECT 1 FROM transcripts WHERE video_id = ?1)")?;
+        let mut out = Vec::new();
+        for video in kept {
+            if there.query_row([&video], |r| r.get::<_, bool>(0))? {
+                out.push(video);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_pins(&self, videos: &[String]) -> Result<()> {
+        set_pinned(&self.lock_to_write()?.db, videos)
+    }
+
+    /// The video a transcript is of.
+    pub fn video_of(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .db
+            .query_row(
+                "SELECT video_id FROM transcripts WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The copy to use of each of these videos, in the same order, leaving out
+    /// any that aren't there any more.
+    pub fn of_videos(&self, videos: &[String]) -> Result<Vec<Listed>> {
+        let mut out = Vec::new();
+        for video in videos {
+            out.extend(self.list(
+                "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'),
+                   video_id, link
+                 FROM transcripts WHERE video_id = ?1
+                 ORDER BY chosen DESC, transcribed_at DESC LIMIT 1",
+                [video.as_str()],
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// How many words there are in all, and when the last was made.
+    pub fn totals(&self) -> Result<(usize, Option<When>)> {
+        let open = self.lock();
+        let (words, last): (i64, Option<String>) = open.db.query_row(
+            "SELECT coalesce(sum(words), 0),
+               strftime('%Y-%m-%d %H:%M', max(transcribed_at), 'localtime')
+             FROM transcripts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((words.max(0) as usize, last.as_deref().and_then(When::read)))
+    }
+
+    /// How much room the file takes, with what SQLite keeps beside it.
+    pub fn bytes(&self) -> u64 {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let wal = self.path.with_extension("db-wal");
+        size(&self.path) + size(&wal)
+    }
+
+    /// Every video, newest first, each with its copies (newest first) and
+    /// which of them is the one to use: the one chosen, or else the newest.
+    pub fn videos(&self) -> Result<Vec<Kept>> {
+        let open = self.lock();
+        let mut query = open.db.prepare(
+            "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'),
+               video_id, link, chosen, length_seconds, channel, source
+             FROM transcripts ORDER BY transcribed_at DESC, id DESC",
+        )?;
+        let rows = query.query_map([], |r| {
+            let Some(when) = when(r, 3)? else {
+                return Ok(None);
+            };
+            let key: String = r.get(4)?;
+            let listed = Listed {
+                id: r.get(0)?,
+                title: cleaned(r, 1)?,
+                words: r.get::<_, i64>(2)?.max(0) as usize,
+                when,
+                site: VideoKey(key.clone()).site(&cleaned(r, 5)?),
+            };
+            let chosen: i64 = r.get(6)?;
+            let length: Option<f64> = r.get(7)?;
+            let channel: Option<String> = r.get(8)?;
+            let from = match r.get::<_, String>(9)?.as_str() {
+                "this_computer" => "This computer",
+                "youtube_auto" => "Automatic captions",
+                _ => "Captions",
+            };
+            Ok(Some((key, listed, chosen != 0, length, channel, from)))
+        })?;
+        let mut videos: Vec<Kept> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (key, listed, chosen, length, channel, from) in known(rows)? {
+            let i = *at.entry(key.clone()).or_insert_with(|| {
+                videos.push(Kept {
+                    key,
+                    main: 0,
+                    copies: Vec::new(),
+                    length: None,
+                    channel: None,
+                    from: Vec::new(),
+                });
+                videos.len() - 1
+            });
+            let v = &mut videos[i];
+            if chosen {
+                v.main = v.copies.len();
+            }
+            v.length = v.length.or(length);
+            v.channel = v
+                .channel
+                .clone()
+                .or(channel.filter(|c| !c.trim().is_empty()));
+            v.copies.push(listed);
+            v.from.push(from);
+        }
+        Ok(videos)
+    }
+
+    /// A transcript's mark, to delete or choose it by.
+    pub fn mark(&self, id: i64) -> Result<Option<Mark>> {
+        Ok(self
+            .lock()
+            .db
+            .query_row(
+                "SELECT id, mark FROM transcripts WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(Mark {
+                        id: r.get(0)?,
+                        mark: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// How many copies there are of the video each of these is of.
+    pub fn copy_counts(&self, ids: &[i64]) -> Result<HashMap<i64, usize>> {
+        let open = self.lock();
+        let mut query = open.db.prepare(
+            "SELECT count(*) FROM transcripts
+             WHERE video_id = (SELECT video_id FROM transcripts WHERE id = ?1)",
+        )?;
+        let mut out = HashMap::new();
+        for id in ids {
+            let n: i64 = query.query_row([id], |r| r.get(0))?;
+            out.insert(*id, n.max(0) as usize);
+        }
+        Ok(out)
+    }
+
+    /// The copies that aren't the one to use of their video.
+    pub fn other_copies(&self) -> Result<Vec<i64>> {
+        Ok(self
+            .videos()?
+            .into_iter()
+            .flat_map(|v| {
+                let main = v.copies[v.main].id;
+                v.copies
+                    .into_iter()
+                    .map(|c| c.id)
+                    .filter(move |id| *id != main)
+            })
+            .collect())
+    }
+
+    /// Those made more than `days` ago, leaving out the videos in `keep`.
+    pub fn older_than(&self, days: u32, keep: &[String]) -> Result<Vec<i64>> {
+        let open = self.lock();
+        let mut query = open.db.prepare(
+            "SELECT id, video_id FROM transcripts
+             WHERE transcribed_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+        )?;
+        let rows = query.query_map([format!("-{days} days")], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, video) = row?;
+            if !keep.contains(&video) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete these, as `delete` does each, all at once: the index is
+    /// tidied and the file brought together only the once.
+    pub fn delete_ids(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut open = self.lock_to_write()?;
+        let tx = open
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut gone = 0;
+        for id in ids {
+            let n = tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
+            if n > 0 {
+                tx.execute("DELETE FROM transcript_search WHERE rowid = ?1", [id])?;
+                gone += n;
+            }
+        }
+        if gone > 0 {
+            tx.execute(
+                "INSERT INTO transcript_search (transcript_search) VALUES ('optimize')",
+                [],
+            )?;
+            unpin_gone(&tx)?;
+        }
+        tx.commit()?;
+        open.all_in_one_file();
+        Ok(())
+    }
+
+    /// Make this copy the one to use of its video.
+    pub fn choose_id(&self, id: i64) -> Result<()> {
+        match self.mark(id)? {
+            Some(mark) => self.choose(&mark),
+            None => Ok(()),
+        }
+    }
+
     /// Every copy of every video, newest first.
     pub fn all(&self) -> Result<Vec<Listed>> {
         self.list(
@@ -796,6 +1050,7 @@ impl History {
                 "INSERT INTO transcript_search (transcript_search) VALUES ('optimize')",
                 [],
             )?;
+            unpin_gone(&tx)?;
         }
         tx.commit()?;
         open.all_in_one_file();
@@ -863,6 +1118,7 @@ impl History {
             "INSERT INTO transcript_search (transcript_search) VALUES ('optimize')",
             [],
         )?;
+        unpin_gone(&tx)?;
         tx.commit()?;
         open.all_in_one_file();
         Ok(written)
@@ -1205,6 +1461,51 @@ impl Search {
             }
         }
     }
+}
+
+/// The videos pinned, as kept.
+fn pinned(db: &Connection) -> Result<Vec<String>> {
+    let kept: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key = 'pinned'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(kept
+        .map(|v| {
+            v.lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn set_pinned(db: &Connection, videos: &[String]) -> Result<()> {
+    db.execute(
+        "INSERT INTO settings (key, value, changed_at)
+         VALUES ('pinned', ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT (key) DO UPDATE
+         SET value = excluded.value, changed_at = excluded.changed_at",
+        [videos.join("\n")],
+    )?;
+    Ok(())
+}
+
+/// Unpin the videos that no longer have a transcript, so one done again
+/// later isn't pinned, and pinning another isn't refused for them.
+fn unpin_gone(db: &Connection) -> Result<()> {
+    let kept = pinned(db)?;
+    let mut there = db.prepare("SELECT EXISTS (SELECT 1 FROM transcripts WHERE video_id = ?1)")?;
+    let mut left = Vec::new();
+    for video in &kept {
+        if there.query_row([video], |r| r.get::<_, bool>(0))? {
+            left.push(video.clone());
+        }
+    }
+    if left.len() < kept.len() {
+        set_pinned(db, &left)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1650,6 +1951,137 @@ mod tests {
         let mark = history.saved(fourth).unwrap().unwrap().mark;
         history.delete(&mark).unwrap();
         assert_eq!(copies(), [third, second, first]);
+    }
+
+    /// Pins are kept as a setting, in the order given, and come back so.
+    #[test]
+    fn pins_are_kept_in_order_and_need_nothing_new_in_the_file() {
+        let (dir, history) = new();
+        assert_eq!(history.pins().unwrap(), Vec::<String>::new());
+        put(&history, "abc123XYZ_0", "Bridges", "one");
+        put(&history, "def456UVW_1", "Arches", "two");
+        let pinned = vec!["def456UVW_1".to_string(), "abc123XYZ_0".to_string()];
+        history.set_pins(&pinned).unwrap();
+        assert_eq!(history.pins().unwrap(), pinned);
+        history.set_pins(&[]).unwrap();
+        assert_eq!(history.pins().unwrap(), Vec::<String>::new());
+        history.set_pins(&pinned).unwrap();
+        drop(history);
+        // Opened again, as an older Transclip would find it: the same version.
+        let again = History::open(&dir.path().join("transclip.db")).unwrap();
+        assert_eq!(again.pins().unwrap(), pinned);
+        let version: i64 = again
+            .lock()
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    /// Each video once, newest first, with its copies newest first, the one
+    /// to use, and what can be said of it.
+    #[test]
+    fn each_video_comes_with_its_copies_and_the_one_to_use() {
+        let (_dir, history) = new();
+        let first = put(&history, "abc123XYZ_0", "Bridges", "one two three");
+        let second = put(&history, "abc123XYZ_0", "Bridges", "one two");
+        let other = put(&history, "def456UVW_1", "Arches", "something else");
+        age(&history, first, "-2 days");
+        age(&history, second, "-1 days");
+        let videos = history.videos().unwrap();
+        let keys: Vec<&str> = videos.iter().map(|v| v.key.as_str()).collect();
+        assert_eq!(keys, ["def456UVW_1", "abc123XYZ_0"]);
+        let bridges = &videos[1];
+        let ids: Vec<i64> = bridges.copies.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [second, first]);
+        assert_eq!(bridges.main, 0);
+        assert_eq!(bridges.length, Some(900.0));
+        assert_eq!(bridges.channel.as_deref(), Some("Channel name"));
+        assert_eq!(bridges.from, ["This computer", "This computer"]);
+
+        // The one chosen is the one to use; the others are the ones to tidy.
+        assert_eq!(history.other_copies().unwrap(), [first]);
+        history.choose_id(first).unwrap();
+        let videos = history.videos().unwrap();
+        assert_eq!(videos[1].copies[videos[1].main].id, first);
+        assert_eq!(history.other_copies().unwrap(), [second]);
+        history.choose_id(-1).unwrap();
+
+        let counts = history.copy_counts(&[first, other]).unwrap();
+        assert_eq!((counts[&first], counts[&other]), (2, 1));
+        assert_eq!(
+            history.video_of(other).unwrap().as_deref(),
+            Some("def456UVW_1")
+        );
+        assert_eq!(history.video_of(-1).unwrap(), None);
+        let used = history
+            .of_videos(&[
+                "abc123XYZ_0".into(),
+                "gone_______".into(),
+                "def456UVW_1".into(),
+            ])
+            .unwrap();
+        assert_eq!(
+            used.iter().map(|l| l.id).collect::<Vec<_>>(),
+            [first, other]
+        );
+        let (words, last) = history.totals().unwrap();
+        assert_eq!(words, 3 + 2 + 2);
+        assert!(last.is_some());
+        assert!(history.bytes() > 0);
+
+        history.delete_ids(&[first, -1, second]).unwrap();
+        let videos = history.videos().unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].key, "def456UVW_1");
+        assert_eq!(history.totals().unwrap().0, 2);
+    }
+
+    /// A video with nothing left is unpinned, however its transcripts went,
+    /// so doing it again later doesn't bring it back pinned.
+    #[test]
+    fn a_video_with_nothing_left_is_unpinned() {
+        let (_dir, history) = new();
+        let a = put(&history, "abc123XYZ_0", "Bridges", "one");
+        let a2 = put(&history, "abc123XYZ_0", "Bridges", "one two");
+        let b = put(&history, "def456UVW_1", "Arches", "two");
+        let c = put(&history, "ghi789RST_2", "Domes", "three");
+        let pins = ["abc123XYZ_0", "def456UVW_1", "ghi789RST_2"].map(String::from);
+        history.set_pins(&pins).unwrap();
+        // One copy of two: still pinned.
+        history.delete_ids(&[a]).unwrap();
+        assert_eq!(history.pins().unwrap(), pins);
+        history.delete_ids(&[a2, b]).unwrap();
+        assert_eq!(history.pins().unwrap(), ["ghi789RST_2"]);
+        let mark = history.saved(c).unwrap().unwrap().mark;
+        history.delete(&mark).unwrap();
+        assert_eq!(history.pins().unwrap(), Vec::<String>::new());
+        put(&history, "ghi789RST_2", "Domes", "again");
+        assert_eq!(history.pins().unwrap(), Vec::<String>::new());
+
+        // One left behind by an older Transclip isn't counted.
+        history
+            .set_pins(&["gone_______".into(), "ghi789RST_2".into()])
+            .unwrap();
+        assert_eq!(history.pins().unwrap(), ["ghi789RST_2"]);
+    }
+
+    /// Tidying finds only those older than it's told, and never a pinned one.
+    #[test]
+    fn old_ones_are_found_but_not_pinned_ones() {
+        let (_dir, history) = new();
+        let old = put(&history, "abc123XYZ_0", "Bridges", "one");
+        let pinned = put(&history, "def456UVW_1", "Arches", "two");
+        let new = put(&history, "ghi789RST_2", "Domes", "three");
+        age(&history, old, "-40 days");
+        age(&history, pinned, "-400 days");
+        age(&history, new, "-10 days");
+        let keep = ["def456UVW_1".to_string()];
+        assert_eq!(history.older_than(30, &keep).unwrap(), [old]);
+        let mut all = history.older_than(5, &[]).unwrap();
+        all.sort_unstable();
+        assert_eq!(all, [old, pinned, new]);
+        assert_eq!(history.older_than(365, &keep).unwrap(), Vec::<i64>::new());
     }
 
     #[test]
@@ -2637,5 +3069,18 @@ mod tests {
         history.delete(&mark).unwrap();
         println!("deleting: {:?}", started.elapsed());
         assert!(started.elapsed() < Duration::from_secs(20));
+        // Half of them at once, as History and tidying up do.
+        let started = std::time::Instant::now();
+        let half: Vec<i64> = history
+            .all()
+            .unwrap()
+            .iter()
+            .step_by(2)
+            .map(|l| l.id)
+            .collect();
+        history.delete_ids(&half).unwrap();
+        println!("deleting {}: {:?}", half.len(), started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(history.count().unwrap(), 999 - half.len());
     }
 }

@@ -22,8 +22,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::look::{
-    AMBER, BAR_REST, DIM, ENTER, GREEN, INK, MUTED, RED, boxed, boxed_warning, capped, cut,
-    keys_to_fit, label_style,
+    AMBER, BAR_REST, DIM, INK, MUTED, RED, boxed, boxed_warning, capped, cut, green, keys_to_fit,
+    label_style,
 };
 use crate::platform::{Site, capitalised};
 use crate::progress::{CROSS, SPINNER, TICK};
@@ -98,6 +98,8 @@ pub struct FromHistory<'a> {
     pub matches: Option<Matches>,
     /// Delete it for good. Says why, if it can't be.
     pub delete: &'a mut dyn FnMut() -> Result<(), String>,
+    /// Its video is pinned to the front screen.
+    pub pinned: bool,
 }
 
 /// What was searched for, and where it is.
@@ -264,7 +266,7 @@ impl App<'_> {
         if let Some(p) = already {
             self.status = (
                 format!("{TICK} Already saved to {}", save::display(&p)),
-                GREEN,
+                green(),
             );
             return;
         }
@@ -273,7 +275,7 @@ impl App<'_> {
         self.status =
             match save::ready(dir, false).and_then(|d| save::write(&d, &self.t.title, &text)) {
                 Ok(p) => {
-                    let s = (format!("{TICK} Saved to {}", save::display(&p)), GREEN);
+                    let s = (format!("{TICK} Saved to {}", save::display(&p)), green());
                     self.saved_here = Some(p);
                     s
                 }
@@ -304,7 +306,7 @@ impl App<'_> {
                     copied_words(self.copied),
                     text::thousands(chars)
                 ),
-                GREEN,
+                green(),
             ),
             Err(e) => (format!("{CROSS} Couldn't copy: {e}"), RED),
         };
@@ -536,11 +538,10 @@ pub fn finished<'a>(
     event_loop(terminal, &mut app).map(|left| (left, app.saved_here))
 }
 
-/// Whether this, on "Delete this transcript?", deletes it: Enter, pressed on
-/// its own, not a line break in text that was pasted, and with nothing held
-/// (Esc then Enter arrive together as Alt and Enter; see `typing::held`).
+/// Whether this, on "Delete this transcript?", deletes it: y, pressed on
+/// its own, not a letter in text that was pasted, and with nothing held.
 fn deletes(k: &KeyEvent, alone: bool) -> bool {
-    k.code == KeyCode::Enter && alone && k.modifiers.is_empty()
+    matches!(k.code, KeyCode::Char('y' | 'Y')) && alone && !typing::held(k)
 }
 
 /// What's said first on the finished screen: whether it was copied, and
@@ -557,7 +558,7 @@ fn said_when_finished(
         (_, Some(Err(e))) => (format!("{CROSS} Couldn't save: {e}"), RED),
         (copied, saved) => {
             let (words, colour) = match copied {
-                Some(true) => (format!("{TICK} Copied to your clipboard"), GREEN),
+                Some(true) => (format!("{TICK} Copied to your clipboard"), green()),
                 Some(false) => ("! Couldn't copy. Press c to try again".to_string(), AMBER),
                 None => ("Press c to copy".to_string(), MUTED),
             };
@@ -587,11 +588,12 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
             Event::Key(k) if k.kind == KeyEventKind::Press && app.deleting => match k.code {
                 _ if is_ctrl_c(&k) => return Ok(Left::Quit),
                 KeyCode::Char('q') => return Ok(Left::Quit),
-                KeyCode::Enter if deletes(&k, alone) => {
+                _ if deletes(&k, alone) => {
                     if app.delete() {
                         return Ok(Left::Deleted);
                     }
                 }
+                // n, Esc or anything else keeps it.
                 _ => app.deleting = false,
             },
             Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -602,7 +604,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                     KeyCode::Char('c') => app.copy(),
                     KeyCode::Char('s') => app.save(),
                     KeyCode::Char('n') => app.next_match(),
-                    KeyCode::Char('d') if alone => app.deleting = app.from_history.is_some(),
+                    KeyCode::Char('x') if alone => app.deleting = app.from_history.is_some(),
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_by(1),
                     KeyCode::Up | KeyCode::Char('k') => app.scroll_by(-1),
                     KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => {
@@ -741,7 +743,7 @@ fn working_details(share: Option<f64>, detail: &str) -> Vec<Vec<Span<'static>>> 
     };
     let n = (share.clamp(0.0, 1.0) * 10.0).round() as usize;
     let bar = vec![
-        Span::styled("█".repeat(n), Style::new().fg(GREEN)),
+        Span::styled("█".repeat(n), Style::new().fg(green())),
         Span::styled("░".repeat(10 - n), Style::new().fg(BAR_REST)),
     ];
     let pct = Span::raw(format!("{:>4}%", (share * 100.0).round() as u32));
@@ -1046,7 +1048,14 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
 
     // The status can be long (a saved file's path), so it wraps.
     let (status, colour) = if app.deleting {
-        ("Delete this transcript? It can't be undone.", RED)
+        if app.from_history.as_ref().is_some_and(|h| h.pinned) {
+            (
+                "Delete this transcript? It's pinned. It can't be undone. y or n?",
+                RED,
+            )
+        } else {
+            ("Delete this transcript? It can't be undone. y or n?", RED)
+        }
     } else {
         (app.status.0.as_str(), app.status.1)
     };
@@ -1064,14 +1073,14 @@ fn saved_keys(app: &App, width: usize) -> Line<'static> {
     if app.deleting {
         return keys_to_fit(
             &[
-                &[(ENTER, "Delete"), ("Esc", "Keep"), ("q", "Quit")],
-                &[(ENTER, "Delete"), ("Esc", "Keep")],
+                &[("y", "Yes, delete it"), ("n", "No, keep it"), ("q", "Quit")],
+                &[("y", "Delete"), ("n", "Keep")],
             ],
             width,
         );
     }
     let (copy, save, scroll) = (("c", "Copy"), ("s", "Save"), ("↑↓", "Scroll"));
-    let (next, delete, quit) = (("n", "Next match"), ("d", "Delete"), ("q", "Quit"));
+    let (next, delete, quit) = (("n", "Next match"), ("x", "Delete"), ("q", "Quit"));
     let out = if app.has_home {
         vec![("Esc", "Back"), quit]
     } else {
@@ -1228,22 +1237,23 @@ mod tests {
 
     /// Only a plain Enter, pressed on its own, deletes.
     #[test]
-    fn only_a_plain_enter_deletes() {
+    fn only_a_plain_y_deletes() {
         use ratatui::crossterm::event::KeyModifiers;
-        let enter = KeyEvent::from(KeyCode::Enter);
-        assert!(deletes(&enter, true));
-        assert!(!deletes(&enter, false));
-        for held in [
-            KeyModifiers::ALT,
-            KeyModifiers::CONTROL,
-            KeyModifiers::SHIFT,
-        ] {
+        let y = KeyEvent::from(KeyCode::Char('y'));
+        assert!(deletes(&y, true));
+        assert!(deletes(&KeyEvent::from(KeyCode::Char('Y')), true));
+        // Not a y in text that was pasted, nor one with Alt or Ctrl held.
+        assert!(!deletes(&y, false));
+        for held in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
             assert!(
-                !deletes(&KeyEvent::new(KeyCode::Enter, held), true),
+                !deletes(&KeyEvent::new(KeyCode::Char('y'), held), true),
                 "{held:?}"
             );
         }
-        assert!(!deletes(&KeyEvent::from(KeyCode::Char('y')), true));
+        // Enter, n and the rest keep it.
+        for code in [KeyCode::Enter, KeyCode::Char('n'), KeyCode::Esc] {
+            assert!(!deletes(&KeyEvent::from(code), true), "{code:?}");
+        }
     }
 
     /// Neither is left out when both went wrong, and each is said alone.
@@ -1268,7 +1278,7 @@ mod tests {
             both_went.starts_with(&format!("{TICK} Copied to your clipboard, saved to ")),
             "{both_went}"
         );
-        assert_eq!(colour, GREEN);
+        assert_eq!(colour, green());
         assert_eq!(said_when_finished(None, &None).0, "Press c to copy");
     }
     use ratatui::Terminal;
@@ -1322,7 +1332,7 @@ mod tests {
             wrapped_for: 0,
             lines: Vec::new(),
             page: 1,
-            status: (format!("{TICK} Copied to your clipboard"), GREEN),
+            status: (format!("{TICK} Copied to your clipboard"), green()),
             copied: true,
             saved_here: None,
             has_home,
@@ -1799,6 +1809,7 @@ mod tests {
                         at: self.matches.clone(),
                     }),
                     delete: &mut delete,
+                    pinned: false,
                 }),
                 at_match: 0,
                 go_to_match: true,
@@ -1808,7 +1819,7 @@ mod tests {
                 wrapped_for: 0,
                 lines: Vec::new(),
                 page: 1,
-                status: (format!("{TICK} Copied to your clipboard"), GREEN),
+                status: (format!("{TICK} Copied to your clipboard"), green()),
                 copied: true,
                 saved_here: None,
                 has_home: self.has_home,
@@ -2219,10 +2230,11 @@ mod tests {
                 let words: Vec<&str> = s.split_whitespace().filter(|w| *w != "│").collect();
                 let words = words.join(" ");
                 assert!(
-                    words.contains("Delete this transcript? It can't be undone."),
+                    words.contains("Delete this transcript? It can't be undone. y or n?"),
                     "{s}"
                 );
-                assert!(s.contains("Delete") && s.contains("Keep"), "{s}");
+                let lower = s.to_lowercase();
+                assert!(lower.contains("delete") && lower.contains("keep"), "{s}");
                 assert!(!s.contains("Copied to"), "{s}");
             }
             assert!(app.delete());
@@ -2377,7 +2389,7 @@ mod tests {
                 go_to_match: false,
                 on_match: false,
                 deleting: false,
-                status: (String::new(), GREEN),
+                status: (String::new(), green()),
                 copied: false,
                 saved_here: None,
                 has_home: false,
@@ -2443,7 +2455,7 @@ mod tests {
                 go_to_match: false,
                 on_match: false,
                 deleting: false,
-                status: (String::new(), GREEN),
+                status: (String::new(), green()),
                 copied: false,
                 saved_here: None,
                 has_home: false,

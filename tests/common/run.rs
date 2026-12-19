@@ -188,6 +188,13 @@ impl Run {
         while let Some(terminal) = &mut self.terminal
             && let Ok(n @ 1..) = terminal.read(&mut some)
         {
+            // Asked what kind of terminal this is, which every terminal
+            // answers (Transclip asks, with whether it's dark, which this one
+            // doesn't say): answer as one would, so it needn't wait.
+            let asks = some[..n].windows(3).filter(|w| *w == b"\x1b[c").count();
+            for _ in 0..asks {
+                let _ = terminal.write_all(b"\x1b[?62;22c");
+            }
             self.written.extend_from_slice(&some[..n]);
         }
     }
@@ -243,7 +250,7 @@ impl Run {
 
     /// The home screen, with nothing in the box.
     pub fn home_again(&mut self) {
-        self.shows("Paste a video link here");
+        self.shows("Paste video link");
     }
 
     /// The slow or stubborn video has started fetching. Its process ids.

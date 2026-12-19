@@ -231,6 +231,61 @@ fn inside_tmux_a_copy_goes_the_way_tmux_lets_it() {
     }
 }
 
+/// O on the empty box opens Options. What's kept there goes beside the
+/// heading at once, and next time too, from the file it's kept in.
+#[test]
+fn what_options_keeps_is_beside_the_heading_next_time_too() {
+    let app = if cfg!(target_os = "macos") {
+        "Library/Application Support/transclip"
+    } else {
+        "transclip"
+    };
+    let spaced = "\u{f05c3}  \u{f020c}";
+    // On the heading's own row, not in Options, which shows them too.
+    let beside = |now: &str| {
+        now.lines()
+            .any(|l| l.contains("Get the words from a video") && l.contains(spaced))
+    };
+    let mut run = Run::start(&[]);
+    run.home_again();
+    // Badges until something else is chosen.
+    run.shows(" f ");
+    run.send("o");
+    run.shows("LIVE PREVIEW");
+    // Down to Site icons, one key at a time as a person presses them, and
+    // one step back from Badges is Spaced.
+    for _ in 0..6 {
+        run.send("\x1b[B");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    run.shows("Site icons");
+    run.send("\x1b[D");
+    run.shows("Spaced");
+    std::thread::sleep(Duration::from_millis(100));
+    run.send(ESC);
+    run.until("the spaced icons beside the heading", |_, now| beside(now));
+    run.send(ESC);
+    assert_eq!(run.ends().0, Some(0));
+    let kept = run.file(&format!("{app}/options"));
+    assert!(kept.lines().any(|l| l == "icons = spaced"), "{kept}");
+    // The next run starts with it, and Esc leaves Options as it was.
+    let mut again = Run::new();
+    let dir = again.home.path().join(app);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("options"), &kept).unwrap();
+    again.begin(&[], &[]);
+    again.welcome("2");
+    again.until("them beside the heading", |_, now| beside(now));
+    again.send("o");
+    again.shows("LIVE PREVIEW");
+    again.send(ESC);
+    again.home_again();
+    again.until("them still beside the heading", |_, now| beside(now));
+    again.send(ESC);
+    assert_eq!(again.ends().0, Some(0));
+    assert_eq!(again.file(&format!("{app}/options")), kept);
+}
+
 #[test]
 fn esc_on_the_empty_box_quits() {
     let mut run = Run::start(&[]);
@@ -281,7 +336,7 @@ fn esc_stops_and_quits_when_started_with_a_link() {
     assert_eq!(code, Some(130));
     restored(&written);
     run.nothing_left(&pids);
-    assert!(!written.contains("Paste a video link"));
+    assert!(!written.contains("Paste video link"));
 }
 
 /// A program that stops, but leaves one it started running, which doesn't: a

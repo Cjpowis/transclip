@@ -79,16 +79,19 @@ mod dates;
 mod field;
 mod history;
 mod home;
+mod icons;
 mod keep;
 mod links;
 mod locale;
 mod look;
+mod options;
 mod platform;
 mod program;
 mod progress;
 mod question;
 mod report;
 mod save;
+mod settings;
 mod show;
 mod text;
 mod tools;
@@ -145,8 +148,9 @@ pub(crate) fn say(message: String) {
 /// scrollable viewer. Finished transcripts are kept in a history on this
 /// computer once you say yes to that, which is asked the first time
 /// `transclip` is run on its own. Nothing else is kept on disk but the
-/// speech model, the last error message, and a note of when to try captions
-/// again if YouTube says they were asked for too often.
+/// speech model, what's chosen in Options (O on the home screen), the last
+/// error message, and a note of when to try captions again if YouTube says
+/// they were asked for too often.
 #[derive(Parser, Debug)]
 #[command(name = "transclip", version, about, long_about)]
 struct Args {
@@ -234,11 +238,50 @@ impl Transcript {
     /// The transcript itself: chapter headings, and paragraphs with the time
     /// they start in front when asked.
     pub fn body(&self, timestamps: bool) -> String {
-        self.blocks
+        // Asked for on the command line, or chosen in Options.
+        let stamps = if timestamps {
+            settings::stamps().max(1)
+        } else {
+            settings::stamps()
+        };
+        self.body_as(stamps)
+    }
+
+    /// The words, with a time in front of nothing (0), each paragraph (1) or
+    /// each sentence (2).
+    fn body_as(&self, stamps: u8) -> String {
+        let starts: Vec<Option<f32>> = self
+            .blocks
             .iter()
             .map(|b| match b {
+                Block::Para { start, .. } => Some(*start),
+                Block::Heading(_) => None,
+            })
+            .collect();
+        self.blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match b {
                 Block::Heading(h) => format!("## {h}"),
-                Block::Para { start, text } if timestamps => {
+                Block::Para { start, text } if stamps == 2 => {
+                    // Each sentence, at a time spread between this paragraph's
+                    // start and the next one's, by how far into it it is.
+                    let end = starts[i + 1..]
+                        .iter()
+                        .flatten()
+                        .next()
+                        .copied()
+                        .unwrap_or(*start + text.split_whitespace().count() as f32 / 2.5);
+                    sentences(text)
+                        .into_iter()
+                        .map(|(at, s)| {
+                            let t = start + (end - start) * at as f32 / text.len().max(1) as f32;
+                            format!("[{}] {s}", text::clock(f64::from(t)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                Block::Para { start, text } if stamps == 1 => {
                     format!("[{}] {text}", text::clock(f64::from(*start)))
                 }
                 Block::Para { text, .. } => text.clone(),
@@ -269,6 +312,27 @@ impl Transcript {
             })
             .sum()
     }
+}
+
+/// The sentences in a paragraph, each with where it starts in it.
+fn sentences(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let bytes = text.as_bytes();
+    for (i, c) in text.char_indices() {
+        let ends = matches!(c, '.' | '?' | '!')
+            && bytes.get(i + 1) == Some(&b' ')
+            && text[i + 2..].starts_with(|n: char| n.is_uppercase() || n.is_numeric() || n == '"');
+        if ends {
+            out.push((from, text[from..=i].trim()));
+            from = i + 2;
+        }
+    }
+    if from < text.len() {
+        out.push((from, text[from..].trim()));
+    }
+    out.retain(|(_, s)| !s.is_empty());
+    out
 }
 
 /// A plain answer rather than something going wrong: the link is a
@@ -308,6 +372,8 @@ fn main() {
     // --help, --version and a mistyped option end the program here, so this
     // comes before anything that has to be tidied up.
     let args = Args::parse();
+    // The colours and clock everywhere; the rest only on screen (see `run`).
+    settings::Settings::kept().apply_look();
     #[cfg(windows)]
     {
         cleanup::own_temp_folder();
@@ -403,6 +469,11 @@ fn run(args: Args) -> Result<()> {
 
     let interactive =
         !args.print && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    // What's chosen in Options for copying, timestamps and where the words
+    // come from, only on screen: what a script is given stays as it was.
+    if interactive {
+        settings::Settings::kept().apply();
+    }
     let link = match url_arg {
         Some(u) => u,
         None if interactive => return from_home(&args, save_dir.as_deref()),
@@ -418,6 +489,8 @@ fn run(args: Args) -> Result<()> {
     }
 
     if interactive {
+        // Saved as well where Options says, unless the command line said.
+        let save_dir = save_dir.or_else(|| options_folder(&settings::Settings::kept()));
         return one_link(&args, &link, save_dir.as_deref());
     }
     let show = Show::lines();
@@ -606,7 +679,8 @@ fn already_have(
     pressed: Option<Event>,
     has_home: bool,
 ) -> Next {
-    // Which way to do it has been said.
+    // Which way to do it has been said. Options saying this computer still
+    // asks: opening the one saved is quicker than either.
     if args.transcribe {
         return Next::Work(None);
     }
@@ -622,6 +696,8 @@ fn already_have(
     let Some((mut question, choices)) = keep.already_have(&key, link, &site, now, has_home) else {
         return Next::Work(None);
     };
+    // As on the home screen it carries on from.
+    question.top_right = icons::kept().spans();
     match question.ask(terminal, pressed) {
         Ok(Answer::Picked(n)) => match choices[n] {
             Choice::Open(id) => Next::Open(open_from_link(id, false, has_home)),
@@ -634,12 +710,32 @@ fn already_have(
     }
 }
 
+/// Where Options says to save a text file of each new transcript, made if
+/// it's missing, as `--save` does. None if it's off, or the folder can't be
+/// used (a file is in the way): the transcript is still made and copied.
+fn options_folder(settings: &settings::Settings) -> Option<PathBuf> {
+    save::ready(settings.save_folder()?, false).ok()
+}
+
 /// `transclip` on its own: the home screen, then each video started from it,
 /// all on one full screen, until it's left.
 fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     let mut terminal = open_screen()?;
     let mut keep = Keep::open();
     let mut home = home::Home::new();
+    let mut settings = settings::Settings::kept();
+    home.set_settings(settings.clone());
+    keep.tidy(settings.tidy);
+    // Said once, after an update.
+    const WHATS_NEW: &str = "layout-1";
+    if settings.seen != WHATS_NEW {
+        home.tell(
+            "New: pin videos with P, an Overview, History sorts with s, and Options \
+             has a live preview (O). Press ? for every key.",
+        );
+        settings.seen = WHATS_NEW.into();
+        let _ = settings.keep();
+    }
     // What stays in the terminal once the full screen closes.
     let mut after = String::new();
     let mut problem = None;
@@ -682,6 +778,10 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
         }
     };
     let ended = loop {
+        // Saved as well where Options says, unless the command line said.
+        let save_here = save_dir
+            .map(Path::to_path_buf)
+            .or_else(|| options_folder(&settings));
         home.show_recent(keep.recent());
         let pasted = match home.ask(&mut terminal) {
             Ok(home::Asked::Link(pasted)) => pasted,
@@ -693,7 +793,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                     to_file: false,
                     has_home: true,
                 };
-                match open_saved(&mut terminal, args, &keep, open, save_dir) {
+                match open_saved(&mut terminal, args, &keep, open, save_here.as_deref()) {
                     Ok(opened) => {
                         left(opened.lines, opened.problem, &mut after, &mut problem);
                         if opened.left == viewer::Left::Quit {
@@ -705,10 +805,100 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 continue;
             }
             Ok(home::Asked::History) => {
-                match browse(&mut terminal, args, &keep, save_dir, &mut after) {
+                let left = browse(&mut terminal, args, &keep, save_here.as_deref(), &mut after);
+                // History keeps the sort chosen there itself, so Options
+                // doesn't put back the one from before.
+                settings.sort = settings::Settings::kept().sort;
+                match left {
                     Ok(viewer::Left::Quit) => break Ok(()),
                     Ok(_) => {}
                     Err(e) => home.went_wrong(&e),
+                }
+                continue;
+            }
+            Ok(home::Asked::Options) => {
+                // What's deleted is what there was when it was asked about,
+                // not what another Transclip has saved since.
+                let before = keep.kept_so_far();
+                let copies = keep.other_copies();
+                let info = options::Info {
+                    keep_on: keep.on().is_some(),
+                    copies: copies.len(),
+                    model: transcribe::model_size().map(|(bytes, _)| bytes),
+                    older: [30, 90, 365].map(|days| keep.older_than(days)),
+                };
+                let left = options::Options::new(settings.clone(), keep.recent(), info.clone())
+                    .ask(&mut terminal);
+                let quit = matches!(left, Ok(options::Left::Quit(..)));
+                match left {
+                    Ok(options::Left::Done(chosen, asks) | options::Left::Quit(chosen, asks)) => {
+                        chosen.apply();
+                        home.set_settings(chosen.clone());
+                        if chosen != settings {
+                            // Not cut off halfway by a signal to stop.
+                            let kept =
+                                icons::path().map(|path| cleanup::deliver(|| chosen.write(&path)));
+                            if let Some(Err(e)) = kept {
+                                home.answer(&format!("Couldn't keep that for next time: {e:#}"));
+                            }
+                        }
+                        settings = chosen;
+                        let mut said = Vec::new();
+                        if let Some(on) = asks.keep_on.filter(|on| *on != info.keep_on) {
+                            keep.turn(on);
+                            said.push(
+                                if on {
+                                    "History is on."
+                                } else {
+                                    "History is off."
+                                }
+                                .to_string(),
+                            );
+                        }
+                        if asks.delete_all {
+                            if let Some((n @ 1.., Some(last))) = &before {
+                                keep.delete_up_to(last);
+                                said.push(format!("Deleted all {n} transcripts."));
+                            }
+                            keep.clear_pins();
+                        } else {
+                            if asks.delete_copies {
+                                keep.delete_ids(&copies);
+                                said.push(format!("Deleted {} older copies.", copies.len()));
+                            }
+                            // Said yes to in Options.
+                            if asks.tidy {
+                                keep.tidy(settings.tidy);
+                            }
+                        }
+                        if asks.delete_model {
+                            match transcribe::delete_model() {
+                                Ok(freed) => said.push(format!(
+                                    "Deleted the speech model ({} MB freed).",
+                                    freed / 1_000_000
+                                )),
+                                Err(e) => {
+                                    said.push(format!("Couldn't delete the speech model: {e:#}"))
+                                }
+                            }
+                        }
+                        if !said.is_empty() {
+                            home.tell(&said.join(" "));
+                        }
+                    }
+                    Err(e) => terminal_gone(e),
+                }
+                if quit {
+                    break Ok(());
+                }
+                continue;
+            }
+            Ok(home::Asked::Pin(id)) => {
+                if keep.pin(id, settings.pins_most) == keep::Pinned::Full {
+                    home.tell(&format!(
+                        "You can pin up to {}. Unpin one first, or allow more in Options.",
+                        settings.pins_most
+                    ));
                 }
                 continue;
             }
@@ -774,7 +964,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 only
             }
             Next::Open(open) => {
-                match open_saved(&mut terminal, args, &keep, open, save_dir) {
+                match open_saved(&mut terminal, args, &keep, open, save_here.as_deref()) {
                     Ok(opened) => {
                         left(opened.lines, opened.problem, &mut after, &mut problem);
                         if opened.left == viewer::Left::Quit {
@@ -804,7 +994,15 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             only,
             looked: looked.as_ref(),
         };
-        match one_video(&mut terminal, args, job, save_dir, &live, start, &keep) {
+        match one_video(
+            &mut terminal,
+            args,
+            job,
+            save_here.as_deref(),
+            &live,
+            start,
+            &keep,
+        ) {
             Ok(Ended::Left {
                 got,
                 saved,
@@ -959,7 +1157,9 @@ fn open_saved(
         })
     });
     let t = saved.t;
-    let copied = (!args.no_copy)
+    // Copied on opening, as a new one is when it's done, unless Options says
+    // only with c.
+    let copied = (!args.no_copy && settings::copy_when_done())
         .then(|| clipboard::copy(&t.clipboard_text(args.text_only, args.timestamps)));
     let file = save_dir.filter(|_| open.to_file).map(|dir| {
         let text = t.clipboard_text(false, args.timestamps);
@@ -989,11 +1189,31 @@ fn open_saved(
         keep.changed(history.choose(&saved.mark));
     }
     let mut delete = || history.delete(&saved.mark).map_err(|e| e.to_string());
+    // Whether its video is pinned, to say so before it's deleted.
+    let pinned = match (history.video_of(saved.mark.id), history.pins()) {
+        (Ok(Some(video)), Ok(pins)) => pins.contains(&video),
+        _ => false,
+    };
+    // Which copy of its video this is, if there's more than one.
+    let copy = history.videos().ok().and_then(|videos| {
+        videos.into_iter().find_map(|v| {
+            let at = v.copies.iter().position(|c| c.id == saved.mark.id)?;
+            (v.copies.len() > 1).then(|| {
+                let star = if at == v.main {
+                    "⭐ default copy"
+                } else {
+                    "copy"
+                };
+                format!(" · {star}, {} of {}", at + 1, v.copies.len())
+            })
+        })
+    });
     let from_history = viewer::FromHistory {
-        when: saved.when.written(),
+        when: saved.when.written() + &copy.unwrap_or_default(),
         model: saved.model,
         matches,
         delete: &mut delete,
+        pinned,
     };
     let copied_ok = copied.as_ref().map(|r| r.is_ok());
     let shown = viewer::finished(
@@ -1327,7 +1547,10 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     // left alone for a while and the audio is transcribed here instead. Not
     // for other languages: this Mac's model can't help, so captions are
     // still worth a try. Other sites aren't paused.
-    let here = args.transcribe || only == Some(Place::Here);
+    // Options says this computer unless another place was chosen just now.
+    let here = args.transcribe
+        || only == Some(Place::Here)
+        || (only.is_none() && settings::transcribe_here());
     let paused = if here || other_lang.is_some() || !youtube {
         None
     } else {
@@ -1459,6 +1682,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
                     String::new()
                 } else if args.transcribe {
                     format!("Leave off -t to use {}'s own transcript.", site.called())
+                } else if settings::transcribe_here() {
+                    format!(
+                        "Set \"Get the words from\" to Auto in Options to use {}'s own transcript.",
+                        site.called()
+                    )
                 } else if refused {
                     REFUSED.to_string()
                 } else {
@@ -1599,7 +1827,7 @@ fn known_as(info: &ytdlp::VideoInfo, url: &str, pasted: &str) -> (VideoKey, Stri
 /// live screen, copying over SSH writes to the terminal, and it mustn't land
 /// in the middle of the screen being drawn.
 fn copy_transcript(args: &Args, t: &Transcript, show: &Show) -> Option<Result<()>> {
-    let copied = (!args.no_copy)
+    let copied = (!args.no_copy && settings::copy_when_done())
         .then(|| clipboard::copy(&t.clipboard_text(args.text_only, args.timestamps)));
     show.finish(Stage::Copy, None, "");
     copied
@@ -1987,6 +2215,59 @@ mod tests {
         {
             assert_eq!(unknown_language(&made(source), language), warned, "{n}");
         }
+    }
+
+    /// Timestamps in front of nothing, each paragraph, or each sentence, the
+    /// sentences' times spread through the paragraph by how far in they are.
+    #[test]
+    fn timestamps_go_by_paragraph_or_by_sentence() {
+        let t = Transcript {
+            title: "Bridges".into(),
+            channel: None,
+            url: String::new(),
+            duration: None,
+            source: Source::Parakeet,
+            blocks: vec![
+                Block::Heading("Start".into()),
+                Block::Para {
+                    start: 60.0,
+                    text: "One goes here. Two is next! And 3.5 stays whole".into(),
+                },
+                Block::Para {
+                    start: 120.0,
+                    text: "The last one.".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            t.body_as(0),
+            "## Start\n\nOne goes here. Two is next! And 3.5 stays whole\n\nThe last one."
+        );
+        assert_eq!(
+            t.body_as(1),
+            "## Start\n\n[1:00] One goes here. Two is next! And 3.5 stays whole\n\n\
+             [2:00] The last one."
+        );
+        let by_sentence = t.body_as(2);
+        let lines: Vec<&str> = by_sentence.lines().collect();
+        assert_eq!(lines[0], "## Start");
+        assert_eq!(lines[2], "[1:00] One goes here.");
+        // 15 of the 47 characters in, so a third of the way to 2:00.
+        assert_eq!(lines[3], "[1:19] Two is next!");
+        // And 28 in.
+        assert_eq!(lines[4], "[1:36] And 3.5 stays whole");
+        // The last paragraph runs on at about how long its words take.
+        assert_eq!(lines[6], "[2:00] The last one.");
+        assert_eq!(lines.len(), 7, "{by_sentence}");
+    }
+
+    #[test]
+    fn sentences_end_only_before_a_new_one() {
+        let said: Vec<&str> = sentences("Dr. who? Yes. e.g. this. \"Quoted.\" 2 more")
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(said, ["Dr. who?", "Yes. e.g. this.", "\"Quoted.\" 2 more"]);
     }
 
     /// What yt-dlp says of a video: which extractor read it, and its id.

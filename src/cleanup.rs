@@ -420,6 +420,11 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
             hook(info);
         }));
         if terminal.is_ok() {
+            // Whether it's dark: only with nothing typed waiting, which the
+            // answer would be read past and lost (that's kept for later).
+            if !crossterm_poll_now() {
+                crate::look::find_out_if_dark();
+            }
             let _ = execute!(stdout(), EnableMouseCapture);
             // So that a pasted block arrives whole, as one thing. Not on
             // Windows: the marks a terminal puts round it would arrive as key
@@ -455,6 +460,12 @@ fn restore_terminal() {
 
 /// Open, close or draw on the full screen, taking turns with stopping. Once
 /// stopping has begun this waits until the program exits.
+/// Whether something typed is waiting to be read. If that can't be told,
+/// as if it is.
+fn crossterm_poll_now() -> bool {
+    ratatui::crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(true)
+}
+
 pub fn on_screen<R>(f: impl FnOnce() -> R) -> R {
     let _turn = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
     f()

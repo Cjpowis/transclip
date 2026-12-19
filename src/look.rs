@@ -1,13 +1,28 @@
 //! How every full screen looks: the colours, the rounded boxes with a
 //! highlighted label on the top edge, and the key buttons.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
-pub const GREEN: Color = Color::Rgb(80, 200, 120);
+/// The accent: the frame's label, the box, keys and what's chosen. Green
+/// unless Options says otherwise.
+static ACCENT: AtomicU32 = AtomicU32::new(0x50C878);
+
+pub fn green() -> Color {
+    let v = ACCENT.load(Ordering::Relaxed);
+    Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Use `rgb` as the accent from now on.
+pub fn set_accent(rgb: u32) {
+    ACCENT.store(rgb, Ordering::Relaxed);
+}
 pub const AMBER: Color = Color::Rgb(255, 184, 0);
 pub const RED: Color = Color::Rgb(235, 90, 90);
 pub const MUTED: Color = Color::Rgb(120, 140, 160);
@@ -15,10 +30,101 @@ pub const MUTED: Color = Color::Rgb(120, 140, 160);
 pub const DIM: Color = Color::Rgb(95, 107, 125);
 /// The empty part of a bar.
 pub const BAR_REST: Color = Color::Rgb(61, 90, 138);
-/// Behind the words in a box to type in.
-pub const FIELD: Color = Color::Rgb(34, 42, 60);
 /// Dark text on a coloured label.
 pub const INK: Color = Color::Rgb(21, 24, 36);
+/// Frames and the lines that divide a page: quiet, so what's in them comes
+/// first.
+const QUIET: Color = Color::Rgb(60, 66, 86);
+/// Text on a dark terminal, whose own text colour may be a colour.
+pub const LIGHT: Color = Color::Rgb(213, 217, 224);
+/// Fainter than MUTED: the names of columns, an example.
+const FAINT: Color = Color::Rgb(95, 103, 121);
+/// The way on to the rest of something.
+pub const LINK: Color = Color::Rgb(111, 150, 144);
+
+/// Whether the terminal is known to be dark, for the colours that only read
+/// well on one. Not known means not.
+static DARK: OnceLock<bool> = OnceLock::new();
+
+/// Ask the terminal, once, whether it's dark. Its answer comes back as if
+/// typed, and is read past anything typed before it, which would be lost:
+/// so the caller asks only with nothing typed waiting. One that doesn't say
+/// is taken as not. Not under GNU screen, which can answer late, when the
+/// answer would be typed into the box.
+pub fn find_out_if_dark() {
+    DARK.get_or_init(|| {
+        let term = std::env::var("TERM").unwrap_or_default();
+        let screen = std::env::var_os("STY").is_some()
+            || (term.starts_with("screen") && std::env::var_os("TMUX").is_none());
+        let ask = terminal_colorsaurus::QueryOptions::default();
+        !screen
+            && matches!(
+                terminal_colorsaurus::theme_mode(ask),
+                Ok(terminal_colorsaurus::ThemeMode::Dark)
+            )
+    });
+}
+
+/// What Options says about the terminal's colours: 0 ask it, 1 dark, 2 light.
+static COLOURS: AtomicU8 = AtomicU8::new(0);
+
+/// Whether to ask the terminal, or take it as dark or light: 0, 1 or 2.
+pub fn set_colours(how: u8) {
+    COLOURS.store(how, Ordering::Relaxed);
+}
+
+pub fn dark() -> bool {
+    match COLOURS.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => DARK.get().copied().unwrap_or(false),
+    }
+}
+
+/// A soft band behind the row that's chosen.
+pub fn band() -> Color {
+    if dark() {
+        Color::Rgb(31, 35, 56)
+    } else {
+        Color::Rgb(228, 232, 240)
+    }
+}
+
+/// Fainter than the lines that divide a page: the one under pinned videos.
+pub fn fainter() -> Color {
+    if dark() {
+        Color::Rgb(48, 54, 74)
+    } else {
+        Color::Rgb(200, 205, 214)
+    }
+}
+
+/// Frames and dividing lines: quiet on a dark terminal. On a light one the
+/// dark grey that is would be the loudest thing there.
+pub fn quiet() -> Color {
+    if dark() { QUIET } else { MUTED }
+}
+
+/// Fainter than MUTED on a dark terminal; DIM on a light one.
+pub fn faint() -> Color {
+    if dark() { FAINT } else { DIM }
+}
+
+/// Ordinary text: light on a dark terminal, else the terminal's own colour.
+pub fn text() -> Style {
+    if dark() {
+        Style::new().fg(LIGHT)
+    } else {
+        Style::new()
+    }
+}
+
+/// A key on its own, as the bottom edge shows them: bold, and green on a
+/// dark terminal, where that reads well.
+pub fn key_style() -> Style {
+    let style = Style::new().add_modifier(Modifier::BOLD);
+    if dark() { style.fg(green()) } else { style }
+}
 
 /// The Enter key, on its button. Windows 10's console font has no ⏎.
 pub const ENTER: &str = if cfg!(windows) { "Enter" } else { "⏎" };
@@ -40,7 +146,10 @@ pub fn capped(full: Rect) -> Rect {
 }
 
 pub fn label_style() -> Style {
-    Style::new().fg(INK).bg(GREEN).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(INK)
+        .bg(green())
+        .add_modifier(Modifier::BOLD)
 }
 
 /// A rounded box with a highlighted label, and maybe a note, on its top edge.
@@ -52,7 +161,7 @@ pub fn boxed(label: &str, note: Option<String>) -> Block<'static> {
 pub fn boxed_warning(label: &str, note: Option<String>, warning: Option<&str>) -> Block<'static> {
     let muted = Style::new().fg(MUTED);
     let mut title = vec![
-        Span::styled("─", muted),
+        Span::styled("─", Style::new().fg(quiet())),
         Span::styled(format!(" {label} "), label_style()),
     ];
     let mut after = Vec::new();
@@ -72,21 +181,21 @@ pub fn boxed_warning(label: &str, note: Option<String>, warning: Option<&str>) -
     }
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(MUTED))
+        .border_style(Style::new().fg(quiet()))
         .title(Line::from(title))
         .padding(Padding::horizontal(1))
 }
 
-/// Key buttons, each with its word after it, `gap` columns apart.
+/// Keys, each with its word after it, `gap` columns apart: the key bold, the
+/// word quiet, no buttons drawn round them.
 pub fn keys(keys: &[(&str, &str)], gap: usize) -> Line<'static> {
-    let chip = Style::new().fg(INK).bg(MUTED).add_modifier(Modifier::BOLD);
     let mut spans = Vec::new();
     for (i, (key, word)) in keys.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw(" ".repeat(gap)));
         }
-        spans.push(Span::styled(format!(" {key} "), chip));
-        spans.push(Span::raw(format!(" {word}")));
+        spans.push(Span::styled(format!(" {key} "), key_style()));
+        spans.push(Span::styled(format!(" {word}"), Style::new().fg(MUTED)));
     }
     Line::from(spans)
 }
@@ -103,7 +212,7 @@ pub fn keys_to_fit(choices: &[&[(&str, &str)]], width: usize) -> Line<'static> {
 
 /// The keys of a one-frame page, for its bottom edge.
 pub fn keys_on_edge(items: &[(&str, &str)]) -> Line<'static> {
-    let mut spans = vec![Span::styled("─", Style::new().fg(MUTED))];
+    let mut spans = vec![Span::styled("─", Style::new().fg(quiet()))];
     spans.extend(keys(items, 2).spans);
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -147,7 +256,7 @@ pub fn row(mark: &str, words: &str, right: &str, width: usize, chosen: bool) -> 
     let words = cut(words, room);
     let pad = room.saturating_sub(wide(&words));
     let spans = [
-        (mark.to_string(), Style::new().fg(GREEN)),
+        (mark.to_string(), Style::new().fg(green())),
         (words + &" ".repeat(pad), Style::new()),
         (right.to_string(), Style::new().fg(MUTED)),
     ];
@@ -183,6 +292,51 @@ pub fn cut(s: &str, width: usize) -> String {
         out.push(ch);
     }
     out.trim_end().to_string() + "…"
+}
+
+/// A box in the middle of `area`, `w` by `h`, cleared, with a label on its
+/// top edge. What's inside it.
+pub fn over(f: &mut Frame, area: Rect, w: u16, h: u16, label: &str) -> Rect {
+    use ratatui::widgets::Clear;
+    let w = w.min(area.width.saturating_sub(4));
+    let h = h.min(area.height.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(quiet()))
+        .title(Line::from(vec![
+            Span::styled("─", Style::new().fg(quiet())),
+            Span::styled(format!(" {label} "), label_style()),
+        ]))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    inner
+}
+
+/// Every key a screen takes, and what each does, over it until a key's
+/// pressed.
+pub fn key_help(f: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
+    let inner = over(f, area, 52, keys.len() as u16 + 5, "KEYS");
+    let mut lines = vec![Line::default()];
+    for (k, what) in keys {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {k:<7}"), key_style()),
+            Span::styled(what.to_string(), text()),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        " Any key closes this.",
+        Style::new().fg(faint()),
+    ));
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 #[cfg(test)]
