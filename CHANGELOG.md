@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.0 (19 December 2026)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before. Your History carries over, and 0.4.0 can still open it.
+
+- **A fuller home screen.** It fills the window: Recent shows as many of your
+  videos as fit, as columns (where it's from, the title, how many words and
+  when), with a blank line between them if you like. A video done more than
+  once has ×2, ×3 beside it. Overview at the bottom has the totals:
+  transcripts, words, the room they take and when the last one was made.
+  `?` shows every key.
+- **Pins.** Press `P` on a video in Recent (or `p` in History) to pin it to
+  the top, under a pin and a faint line, with a label of your own if you
+  like. Up to five, or as many as Options allows.
+- **History sorts.** In History, `↓` goes into the list, where `s` sorts:
+  newest or oldest, most or fewest words, longest or shortest, title,
+  YouTube then Facebook, by channel, most or fewest words a minute, and
+  fastest or slowest channels. The headings follow the sort, and it's
+  remembered.
+- **Copies.** `→` shows a video's copies under it, with where the words came
+  from. ⭐ marks the one that opens; `d` makes another the default, and `o`
+  deletes the rest.
+- **Deleting several.** `Space` picks videos, `a` picks them all, and `x`
+  deletes them, asking "y or n?" first and saying if any are pinned. For ten
+  seconds, or as long as Options says, `u` brings them back. In a search,
+  only the transcripts shown are deleted.
+- **Options** (`O` on the home screen, with nothing in the box) has a live
+  preview of what you're changing, and settings for the home screen (space
+  between videos, the pin label, how many can be pinned and shown, Overview),
+  the look (site icons, colours, accent colour, 12- or 24-hour clock), copied
+  text (copy as soon as it's ready or only with `c`, timestamps by paragraph
+  or by sentence, also save a text file to Downloads, Desktop or Documents,
+  captions first or always this Mac), and your data (keep History on or off,
+  the undo time, delete all History, tidy up transcripts older than 30 days,
+  3 months or a year, delete older copies, delete the speech model). Deleting
+  all History asks if you're sure, then for DELETE ALL typed in capitals;
+  tidying up asks before deleting any. These settings are for Transclip on
+  screen only: `--print`, and output to a pipe or a file, are as before.
+- **A quieter look.** The box has no fill, keys are drawn bold with a quiet
+  word beside them, and on a dark terminal the titles are light whatever the
+  terminal's own text colour.
+- **The transcript screen:** `x` deletes it, asking "y or n?" first and saying
+  if it's pinned. Backspace only goes back.
+
 ## 0.4.0 (18 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
