@@ -2,7 +2,7 @@
 name = "transclip"
 version = "0.5.0"
 edition = "2024"
-description = "YouTube and Facebook transcripts straight to your clipboard: the video's own captions, then the site's automatic transcript, then NVIDIA Parakeet on your Mac"
+description = "YouTube, Facebook and Apple Podcasts transcripts straight to your clipboard: the video's own captions, then the site's automatic transcript, then NVIDIA Parakeet on your Mac"
 license = "MIT"
 repository = "https://github.com/Cjpowis/transclip"
 publish = false

@@ -150,7 +150,12 @@ pub fn question(
         };
         add(open.into(), "instant", Choice::Open(copy.id));
     }
-    for place in [Place::Here, Place::Auto, Place::Captions] {
+    // An episode's words only ever come from listening to it.
+    let places: &[Place] = match site.gives_text() {
+        true => &[Place::Here, Place::Auto, Place::Captions],
+        false => &[Place::Here],
+    };
+    for &place in places {
         let right = match (place, &listening) {
             (Place::Here, Listening::Same) if !now.has_model => "650 MB first",
             (Place::Here, Listening::NotYet) => "650 MB first",
@@ -169,12 +174,17 @@ pub fn question(
     };
     // Where each comes from. Nothing here says one is better: that hasn't
     // been shown.
-    let from = format!(
-        "The video's own captions and {} are fetched from {}. \
-         Listening on {HERE} makes a new transcript from the video's sound, with NVIDIA's speech model.",
-        site.automatic_transcript(),
-        site.called()
+    let noun = site.noun();
+    let mut from = format!(
+        "Listening on {HERE} makes a new transcript from the {noun}'s sound, with NVIDIA's speech model."
     );
+    if site.gives_text() {
+        from = format!(
+            "The video's own captions and {} are fetched from {}. {from}",
+            site.automatic_transcript(),
+            site.called()
+        );
+    }
     let mut under = match listening {
         Listening::New => format!("{from} {keeps_both}"),
         Listening::Same => "Doing it again would give the same words.".into(),
@@ -186,7 +196,7 @@ pub fn question(
         }
     };
     let mut asks = if several {
-        under = format!("Opening one makes it the default for this video. {under}");
+        under = format!("Opening one makes it the default for this {noun}. {under}");
         vec![
             plain(format!("You already have {} of this one:", copies.len())),
             gap(),
@@ -287,10 +297,10 @@ mod tests {
     fn the_icons_beside_the_heading_carry_on_from_the_home_screen() {
         let (mut question, _) = ask(&[one(Place::Auto)], NOW);
         question.top_right = crate::icons::Icons::Badges.spans();
-        let heading = format!("│ {HEADING}{} ▶   f  │", " ".repeat(22));
+        let heading = format!("│ {HEADING}{} ▶   f   ♪  │", " ".repeat(10));
         assert_eq!(frame(&question, 59, 40)[1], heading);
         // With no room beside it, the heading alone.
-        assert!(!frame(&question, 34, 40)[1].contains(" f "));
+        assert!(!frame(&question, 50, 40)[1].contains(" f "));
     }
 
     #[cfg(target_os = "macos")]
@@ -298,7 +308,7 @@ mod tests {
     fn one_from_youtube_is_opened_and_can_be_done_again_here() {
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a video                              │",
+            "│ Get the words from video and audio                      │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://youtu.be/abc123XYZ_0                      ⏎ │ │",

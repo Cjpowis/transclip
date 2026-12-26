@@ -139,22 +139,24 @@ pub(crate) fn say(message: String) {
     let _ = out.write_all(message.as_bytes());
 }
 
-/// Get the transcript of a YouTube or Facebook video.
+/// Get the transcript of a YouTube or Facebook video, or an Apple Podcasts
+/// episode.
 ///
-/// Tries, in order: the video's own captions, the site's
-/// automatic transcript (if it's punctuated), then transcribing the audio
-/// on this computer with NVIDIA Parakeet. The transcript is copied to your
-/// clipboard (over SSH too, through your terminal app) and shown in a
-/// scrollable viewer. Finished transcripts are kept in a history on this
-/// computer once you say yes to that, which is asked the first time
-/// `transclip` is run on its own. Nothing else is kept on disk but the
-/// speech model, what's chosen in Options (O on the home screen), the last
-/// error message, and a note of when to try captions again if YouTube says
-/// they were asked for too often.
+/// Tries, in order: the video's own captions, the site's automatic
+/// transcript (if it's punctuated), then transcribing the audio on this
+/// computer with NVIDIA Parakeet, which is how every podcast episode is
+/// done. The transcript is copied to your clipboard (over SSH too, through
+/// your terminal app) and shown in a scrollable viewer. Finished
+/// transcripts are kept in a history on this computer once you say yes to
+/// that, which is asked the first time `transclip` is run on its own.
+/// Nothing else is kept on disk but the speech model, what's chosen in
+/// Options (O on the home screen), the last error message, and a note of
+/// when to try captions again if YouTube says they were asked for too
+/// often.
 #[derive(Parser, Debug)]
 #[command(name = "transclip", version, about, long_about)]
 struct Args {
-    /// Link to the video (leave it off and you'll be asked to paste it)
+    /// Link to the video or episode (leave it off and you'll be asked to paste it)
     url: Option<String>,
 
     /// Caption language to look for first, like fr or de (default: this
@@ -943,7 +945,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                     continue;
                 }
                 Ok(viewer::Worked::Stopped) => {
-                    home.note("Stopped. Nothing was kept from that video.");
+                    home.note(&stopped(&link));
                     continue;
                 }
                 Err(e) => break Err(e),
@@ -1017,7 +1019,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 home.clear();
             }
             Ok(Ended::Failed(e)) => failed_from_home(&e, &live, &mut after, &mut home),
-            Ok(Ended::Stopped) => home.note("Stopped. Nothing was kept from that video."),
+            Ok(Ended::Stopped) => home.note(&stopped(&link)),
             Err(e) => break Err(e),
         }
     };
@@ -1029,6 +1031,12 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     eprint!("{}", keep.trouble());
     ended?;
     problem.map_or(Ok(()), Err)
+}
+
+/// What the home screen says once the work on `link` is stopped.
+fn stopped(link: &str) -> String {
+    let noun = show::site_of(link).noun();
+    format!("Stopped. Nothing was kept from that {noun}.")
 }
 
 /// A video started from the home screen couldn't be done: it's said there,
@@ -1314,7 +1322,7 @@ struct Looked {
 /// nothing to do with those.
 fn look_up(link: &str, show: &Show) -> Result<Looked> {
     let accepted = links::given(link).map_err(plain)?;
-    show.busy("Looking up video");
+    show.busy(&format!("Looking up {}", show::site_of(link).noun()));
     let probed = ytdlp::probe(&accepted);
     show.clear();
     show.carry_on()?;
@@ -1365,9 +1373,11 @@ fn look_up(link: &str, show: &Show) -> Result<Looked> {
         .channel
         .as_deref()
         .or(info.uploader.as_deref())
+        .or(info.series.as_deref())
         .map(text::strip_controls);
     let site = Site::of_video(info.extractor_key.as_deref(), &url, link);
-    let title = info.title.as_deref().unwrap_or("Untitled video");
+    let untitled = format!("Untitled {}", site.noun());
+    let title = info.title.as_deref().unwrap_or(&untitled);
     let title = match site {
         Site::Known(Platform::Facebook) => {
             ytdlp::facebook_title(title, info.uploader.as_deref().or(info.channel.as_deref()))
@@ -1521,6 +1531,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     let youtube = site.is_youtube();
     let kind = ytdlp::Captions::for_site(site);
     let auto_name = site.automatic_transcript();
+    let noun = site.noun();
     // The Mac's speech model only understands English. Set when yt-dlp says
     // the video is in another language.
     let other_lang = info
@@ -1561,7 +1572,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             "YouTube recently said captions were asked for too often. Try again in {mins} min."
         )));
     }
-    let skip_captions = here || paused.is_some();
+    let skip_captions = here || paused.is_some() || !site.gives_text();
     let mut refused = false;
     // How each place the words can come from went, for the transcript screen.
     let mut trail = viewer::Trail {
@@ -1569,7 +1580,9 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         auto: Outcome::NotNeeded,
         mac: Outcome::NotNeeded,
     };
-    if here {
+    if !site.gives_text() {
+        // Nothing to skip, or to say: it's always listened to here.
+    } else if here {
         show.note(&format!(
             "Skipping {}'s captions and transcript, as asked",
             site.called()
@@ -1580,7 +1593,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         ));
     }
     if skip_captions {
-        let skipped = Outcome::Nothing(if here { "skipped" } else { "paused" });
+        let skipped = Outcome::Nothing(match () {
+            _ if !site.gives_text() => "none",
+            _ if here => "skipped",
+            _ => "paused",
+        });
         tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
         tell(&mut trail, show, Which::Auto, skipped, Said::Quiet);
     } else if only == Some(Place::Auto) {
@@ -1704,7 +1721,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             // transcript, so it often doesn't know when there's none.
             if info.language.is_none() {
                 show.warn_piped(&format!(
-                    "{} doesn't say what language this video is in. The speech model on {HERE} only understands English, so if the video isn't in English the transcript won't make sense",
+                    "{} doesn't say what language this {noun} is in. The speech model on {HERE} only understands English, so if the {noun} isn't in English the transcript won't make sense",
                     capitalised(site.called())
                 ));
             }
@@ -1742,7 +1759,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         .collect();
     let blocks = text::blocks(&items, &chapters);
     if !blocks.iter().any(|b| matches!(b, Block::Para { .. })) {
-        return Err(plain("No speech found in that video."));
+        return Err(plain(format!("No speech found in that {noun}.")));
     }
 
     let t = Transcript {
@@ -2029,9 +2046,9 @@ fn looks_like_link(s: &str) -> bool {
 /// links that contain ? or &.
 fn ask_for_link() -> Result<String> {
     if !std::io::stdin().is_terminal() {
-        return Err(plain("Give me a video link"));
+        return Err(plain("Give me a link to a video or podcast episode"));
     }
-    eprint!("Paste the video link: ");
+    eprint!("Paste the link: ");
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;

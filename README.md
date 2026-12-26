@@ -1,7 +1,8 @@
 # Transclip
 
-Get the full transcript of a YouTube or Facebook video onto your clipboard,
-ready to paste into ChatGPT, your notes, or anywhere else.
+Get the full transcript of a YouTube or Facebook video, or an Apple Podcasts
+episode, onto your clipboard, ready to paste into ChatGPT, your notes, or
+anywhere else.
 
 **Early preview, version 0.5.** For Macs with Apple Silicon (M1 or later) and
 macOS 13.4 or newer. Free and open source.
@@ -42,9 +43,13 @@ also run `transclip --delete-model` to free the 650 MB it downloaded.
 
 ## Use
 
-Type `transclip` and press Return, then paste a YouTube or Facebook link and
-press Return. Facebook videos, Reels and share links (`fb.watch/…`,
-`facebook.com/share/…`) all work. Other sites aren't supported.
+Type `transclip` and press Return, then paste a YouTube, Facebook or Apple
+Podcasts link and press Return. Facebook videos, Reels and share links
+(`fb.watch/…`, `facebook.com/share/…`) all work. Other sites aren't supported.
+
+For a podcast, open the episode in Apple Podcasts, share it and copy its link.
+A link to a whole show doesn't say which episode you want, so Transclip asks
+for the episode's own.
 
 You watch it work on one screen: it looks the video up, tries each place the
 words can come from, and shows which one it used. The transcript is copied to
@@ -70,6 +75,11 @@ Transclip takes the first of these that works:
    makes from what's said, so it's in the video's own language too.
 3. **Transcribing the audio on your Mac** with NVIDIA's speech model
    (English only). A 15-minute video takes about 30 seconds.
+
+A podcast episode always goes straight to step 3, as Transclip can only get
+its sound. So podcasts work in English only, and an hour-long episode takes
+about two minutes. Apple Podcasts doesn't say what language an episode is in,
+so Transclip gives the warning below each time.
 
 Want a fresh transcript made on your Mac? Use `transclip -t` to skip the
 site's captions and automatic transcript and go straight to step 3. English
@@ -121,7 +131,7 @@ arrow and then Return. No transcripts are kept until you say yes.
   found, not a word in the middle of one. `↓` goes into the list, where
   letters are keys (`/` goes back to the search, `?` lists them):
   - `s` sorts: newest or oldest, most or fewest words, longest or shortest,
-    title, YouTube then Facebook, by channel, most or fewest words a minute,
+    title, YouTube then Facebook then podcasts, by channel, most or fewest words a minute,
     and fastest or slowest channels. Words a minute is a video's words over
     its length; a channel's is all its videos' words over all their minutes.
   - `→` shows a video's copies, ⭐ the one that opens; `d` makes the copy
@@ -151,8 +161,9 @@ make it.
 - **Front screen:** a blank line between videos, a label beside the pin, how
   many can be pinned (0 turns pinning off), how many videos to show, the space
   above Overview, and Overview itself.
-- **Look:** the site icons (YouTube's and Facebook's logos, which need a font
-  with icons such as a Nerd Font; a red ▶ and a blue f, the default; or none),
+- **Look:** the site icons (YouTube's and Facebook's logos and a podcast one,
+  which need a font with icons such as a Nerd Font; a red ▶, a blue f and a
+  purple ♪, the default; or none),
   colours (ask the terminal, dark or light), the accent colour, and a 24- or
   12-hour clock.
 - **Transcripts:** copy as soon as it's ready or only with `c`, timestamps by
@@ -231,7 +242,7 @@ And five messages on standard error changed:
 
 ## Keep yt-dlp up to date
 
-YouTube and Facebook change often, and yt-dlp keeps up within days. If a video
+YouTube, Facebook and Apple Podcasts change often, and yt-dlp keeps up within days. If a video
 won't download, Transclip tells you when your yt-dlp is out of date and how to
 update it. For the most reliable results, switch to yt-dlp's latest code:
 
@@ -252,9 +263,11 @@ own yt-dlp settings (`~/.config/yt-dlp/config`) still apply.
 - Transclip doesn't sign in to Facebook, so it can only get Facebook videos
   anyone can watch without an account. For one that's deleted, private, for
   signed-in people only or age-restricted, it says so in one plain line.
+- Podcast episodes only for a show's subscribers can't be transcribed.
 - A Facebook video's title is shown without the view and reaction counts
   Facebook puts in front of it, and the link copied, saved and kept in your
-  History is without what Facebook adds to follow who shared it.
+  History is without what Facebook adds to follow who shared it. So is an Apple
+  Podcasts link.
 - What's saved on your Mac: your History (it keeps no transcripts until you
   say yes), the speech model, and in `~/Library/Caches/transclip` the last
   error message (for `--report`) and, if YouTube says captions were asked for

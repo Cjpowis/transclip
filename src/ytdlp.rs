@@ -25,6 +25,8 @@ pub struct VideoInfo {
     /// Text from YouTube, but other sites may give anything.
     pub channel_id: Option<serde_json::Value>,
     pub uploader: Option<String>,
+    /// A podcast episode's show.
+    pub series: Option<String>,
     pub duration: Option<f64>,
     pub language: Option<String>,
     pub webpage_url: Option<String>,
@@ -552,6 +554,11 @@ const FACEBOOK_SHOWED_NONE: &str = "no video found. check if this post is access
 /// The plain answer to that.
 const FACEBOOK_NO_VIDEO: &str = "Facebook didn't show a video at that link. It may have been deleted or made private, or need signing in, which Transclip doesn't do.";
 
+/// The plain answer when yt-dlp finds the episode but no sound for it. (Its
+/// "No video formats found!" asks for a bug report too.)
+const EPISODE_WITHOUT_SOUND: &str =
+    "Apple Podcasts didn't give the sound of that episode. It may be for subscribers only.";
+
 /// Not about the video: the site refusing us for now (asked too often, say),
 /// or yt-dlp not making sense of it. What's said might also fit one of the
 /// answers above.
@@ -612,12 +619,14 @@ fn plain_answer(stderr: &str) -> Option<String> {
     })
 }
 
-/// A plain answer to what yt-dlp said (`stderr`). Facebook showing no video
-/// is also what a yt-dlp too old for Facebook's pages gets, so with that
-/// answer goes the advice to update one more than a week old.
+/// A plain answer to what yt-dlp said (`stderr`). Facebook showing no video,
+/// or Apple Podcasts no sound, is also what a yt-dlp too old for the site's
+/// pages gets, so with those goes the advice to update one more than a week
+/// old.
 fn answered(answer: String, stderr: &str) -> anyhow::Error {
     // Only then: finding out how old yt-dlp is means running it again.
-    let hint = (answer == FACEBOOK_NO_VIDEO)
+    let hint = [FACEBOOK_NO_VIDEO, EPISODE_WITHOUT_SOUND]
+        .contains(&answer.as_str())
         .then(|| update_hint(stderr))
         .flatten();
     match hint {
@@ -639,12 +648,20 @@ fn site_answer(tag: &str, reason: &str) -> Option<String> {
     if platform == Some(Platform::Facebook) && lower.starts_with(FACEBOOK_SHOWED_NONE) {
         return Some(FACEBOOK_NO_VIDEO.to_string());
     }
+    let podcast = platform == Some(Platform::ApplePodcasts);
+    if podcast && lower.starts_with("no video formats found") {
+        return Some(EPISODE_WITHOUT_SOUND.to_string());
+    }
     if NOT_THE_VIDEO.iter().any(|sign| lower.contains(sign)) {
         return None;
     }
     let (_, answer) = SITE_ANSWERS
         .iter()
         .find(|(signs, _)| signs.iter().any(|sign| lower.contains(sign)))?;
+    let answer = match podcast {
+        true => answer.replace("video", "episode"),
+        false => answer.to_string(),
+    };
     let site = platform.map_or("That site", Platform::name);
     Some(answer.replace("{site}", site))
 }
@@ -1317,6 +1334,7 @@ mod tests {
             title: None,
             channel: None,
             uploader: None,
+            series: None,
             duration: None,
             language: video_lang.map(String::from),
             webpage_url: None,
@@ -1966,6 +1984,24 @@ mod tests {
             let answer = format!("Transclip doesn't get videos from {site}.");
             assert_eq!(said(line), Some(answer), "{line}");
         }
+    }
+
+    #[test]
+    fn what_apple_podcasts_says_is_about_an_episode() {
+        for (line, answer) in [
+            (
+                "ERROR: [apple:podcasts] 1000482637777: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
+                EPISODE_WITHOUT_SOUND,
+            ),
+            (
+                "ERROR: [apple:podcasts] 1000000000001: Unable to download JSON metadata: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)",
+                "That episode has been removed, or isn't there.",
+            ),
+        ] {
+            assert_eq!(said(line).as_deref(), Some(answer), "{line}");
+        }
+        let line = "ERROR: [apple:podcasts] 1000482637777: Unable to extract JS asset path";
+        assert_eq!(said(line), None);
     }
 
     /// Something going wrong, or a site refusing us for now, isn't said to be

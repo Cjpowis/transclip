@@ -19,10 +19,12 @@ use crate::settings::Settings;
 use crate::typing::{Run, right_behind, typed};
 use crate::{Plain, cleanup, text, viewer};
 
-pub const HEADING: &str = "Get the words from a video";
-pub const PLACEHOLDER: &str = "Paste video link…";
+pub const HEADING: &str = "Get the words from video and audio";
+/// The same, for a screen too narrow for that.
+const HEADING_SHORT: &str = "Words from video and audio";
+pub const PLACEHOLDER: &str = "Paste a link…";
 /// After that, fainter: the kind of link that goes in.
-const EXAMPLE: &str = "e.g. youtu.be or fb.watch";
+const EXAMPLE: &str = "YouTube, Facebook or podcasts";
 
 /// How many of the newest transcripts are read, at most: more than a
 /// screen holds.
@@ -547,7 +549,10 @@ impl Home {
 
     /// The heading, with the icons chosen in Options at the right if they fit.
     fn heading(&self, width: usize) -> Line<'static> {
-        let heading = Span::raw(HEADING).bold();
+        let heading = match Span::raw(HEADING) {
+            whole if whole.width() <= width => whole.bold(),
+            _ => Span::raw(HEADING_SHORT).bold(),
+        };
         let gap = width.saturating_sub(heading.width() + self.settings.icons.width());
         if self.settings.icons == Icons::Off || gap < 2 {
             return Line::from(heading);
@@ -1152,10 +1157,10 @@ mod tests {
     fn the_home_screen_at_phone_width() {
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a video                       ▶   f  │",
+            "│ Get the words from video and audio           ▶   f   ♪  │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │  🔗  Paste video link…  e.g. youtu.be or fb.watch  ⏎ │ │",
+            "│ │  🔗  Paste a link…  YouTube, Facebook or podcasts  ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
             "╰─ ⏎  Go   Esc  Quit ──────────────────────── O  Options ─╯",
         ];
@@ -1177,23 +1182,32 @@ mod tests {
     #[test]
     fn the_icons_chosen_in_options_end_where_the_box_does() {
         let row = |gap: usize, icons: &str| format!("│ {HEADING}{}{icons} │", " ".repeat(gap));
-        assert_eq!(heading_at_phone_width(Icons::Off), row(29, ""));
+        assert_eq!(heading_at_phone_width(Icons::Off), row(21, ""));
         assert_eq!(
             heading_at_phone_width(Icons::Small),
-            row(26, "\u{f05c3} \u{f020c}")
+            row(16, "\u{f05c3} \u{f020c} \u{f0994}")
         );
         assert_eq!(
             heading_at_phone_width(Icons::Spaced),
-            row(24, "\u{f05c3}  \u{f020c} ")
+            row(13, "\u{f05c3}  \u{f020c}  \u{f0994} ")
         );
-        assert_eq!(heading_at_phone_width(Icons::Badges), row(22, " ▶   f "));
+        assert_eq!(
+            heading_at_phone_width(Icons::Badges),
+            row(10, " ▶   f   ♪ ")
+        );
     }
 
     #[test]
     fn a_narrow_screen_leaves_the_icons_off_but_keeps_the_heading() {
-        for (w, shown) in [(45, true), (34, false), (30, false)] {
+        for (w, shown, heading) in [
+            (51, true, HEADING),
+            (50, false, HEADING),
+            (38, false, HEADING),
+            (37, false, HEADING_SHORT),
+            (30, false, HEADING_SHORT),
+        ] {
             let rows = frame(&mut Home::new(), w, 30);
-            assert!(rows[1].contains(HEADING), "{rows:#?}");
+            assert!(rows[1].contains(heading), "{rows:#?}");
             assert_eq!(rows[1].contains(" f "), shown, "{rows:#?}");
         }
     }
@@ -1253,7 +1267,7 @@ mod tests {
         for w in [100, 59, 45, 30] {
             let rows = frame(&mut Home::new(), w, 30);
             assert_eq!(rows.len(), 7, "{rows:#?}");
-            for want in ["TRANSCLIP", HEADING, "Paste video", "Go", "Quit"] {
+            for want in ["TRANSCLIP", HEADING, "Paste a link", "Go", "Quit"] {
                 assert!(
                     rows.iter().any(|r| r.contains(want)) || w < 45,
                     "missing {want:?} in:\n{rows:#?}"
@@ -1276,7 +1290,7 @@ mod tests {
         home.answer("That's a hashtag page, not a video.");
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a video                       ▶   f  │",
+            "│ Get the words from video and audio           ▶   f   ♪  │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://www.youtube.com/results?search_query=a    ⏎ │ │",
@@ -1595,10 +1609,10 @@ mod tests {
         home.show_recent(five());
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from a video                       ▶   f  │",
+            "│ Get the words from video and audio           ▶   f   ♪  │",
             "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
-            "│ │  🔗  Paste video link…  e.g. youtu.be or fb.watch  ⏎ │ │",
+            "│ │  🔗  Paste a link…  YouTube, Facebook or podcasts  ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
             "│                                                         │",
             "│   ─ Recent ───────────────────────────────────────────  │",
@@ -1977,7 +1991,7 @@ mod tests {
             for w in [30, 45, 59, 100] {
                 for h in 5..34 {
                     let all = rows(&mut home, w, h);
-                    assert!(all.iter().any(|r| r.contains("Paste video")), "{all:#?}");
+                    assert!(all.iter().any(|r| r.contains("Paste a link")), "{all:#?}");
                     let bottom = all.iter().rfind(|r| r.contains('╰')).unwrap();
                     assert!(bottom.starts_with('╰'), "{all:#?}");
                     // Whatever is shown can be chosen, and no more than that.
