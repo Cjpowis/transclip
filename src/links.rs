@@ -40,13 +40,17 @@ pub fn read(pasted: &str) -> Result<String, &'static str> {
             Parts::of(link).is_some_and(|p| facebook_video(&p))
         }
         Some(Site::Known(Platform::ApplePodcasts)) => {
-            Parts::of(link).is_some_and(|p| names_an_episode(&p))
+            Parts::of(link).is_some_and(|p| episode(&p).is_some())
         }
         _ => false,
     };
     let link = links
         .iter()
         .find(maybe_a_video)
+        .or_else(|| {
+            let usable = |link: &&String| supported_link(link) && plain_answer(link).is_none();
+            links.iter().find(usable)
+        })
         .or_else(|| links.iter().find(|link| supported_link(link)))
         .or_else(|| links.first())
         .ok_or(NO_LINK)?;
@@ -79,18 +83,25 @@ fn facebook_video(parts: &Parts) -> bool {
         || parts.query("story_fbid").is_some()
 }
 
-/// Whether an Apple Podcasts link says which episode it's to ("?i="). A
-/// show's own link is the same without that.
-fn names_an_episode(parts: &Parts) -> bool {
-    parts
+/// The episode an Apple Podcasts link is to, as the plain link to it, the one
+/// form yt-dlp reads: "podcasts.apple.com/us/podcast/its-name/id1?i=2". None
+/// without the "i", as a show's own link is.
+fn episode(parts: &Parts) -> Option<String> {
+    let id = parts
         .query("i")
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))?;
+    let path = parts.path();
+    let after = path.len() - path.iter().position(|p| *p == "podcast")? - 1;
+    (1..=2)
+        .contains(&after)
+        .then(|| format!("https://podcasts.apple.com/{}?i={id}", path.join("/")))
 }
 
 /// What `transclip <link>` hands yt-dlp: a link that starts "http://" or
 /// "https://", as it was given; one to a site Transclip names, written
 /// without that, with "https://" put in front; or a YouTube video's id, which
-/// yt-dlp takes for a link. Anything else (a search, a file) gets the plain
+/// yt-dlp takes for a link. An Apple Podcasts episode's is put in the form
+/// yt-dlp reads. Anything else (a search, a file) gets the plain
 /// answer, rather than being handed to yt-dlp to read as it likes, and so
 /// does a link to a site Transclip doesn't get videos from.
 pub fn given(arg: &str) -> Result<String, &'static str> {
@@ -105,7 +116,10 @@ pub fn given(arg: &str) -> Result<String, &'static str> {
     };
     match site_refusal(&link) {
         Some(answer) => Err(answer),
-        None => Ok(link),
+        None => Ok(Parts::of(&link)
+            .filter(|p| p.site == Some(Platform::ApplePodcasts))
+            .and_then(|p| episode(&p))
+            .unwrap_or(link)),
     }
 }
 
@@ -360,7 +374,7 @@ pub fn plain_answer(link: &str) -> Option<&'static str> {
     let parts = Parts::of(link)?;
     match parts.site {
         Some(Platform::YouTube) => {}
-        Some(Platform::ApplePodcasts) if names_an_episode(&parts) => return None,
+        Some(Platform::ApplePodcasts) if episode(&parts).is_some() => return None,
         Some(Platform::ApplePodcasts) if parts.path().contains(&"podcast") => {
             return Some(WHOLE_SHOW);
         }
@@ -1003,7 +1017,33 @@ mod tests {
         ] {
             assert_eq!(read(text).as_deref(), Ok(link), "{text}");
         }
-        assert_eq!(given(EPISODE).as_deref(), Ok(EPISODE));
+    }
+
+    /// yt-dlp only knows an episode's link by its plain form.
+    #[test]
+    fn yt_dlp_is_given_an_episodes_link_in_the_form_it_reads() {
+        let plain = "https://podcasts.apple.com/us/podcast/x/id1?i=1000482637777";
+        for link in [
+            plain,
+            "podcasts.apple.com/us/podcast/x/id1/?i=1000482637777",
+            "https://embed.podcasts.apple.com/us/podcast/x/id1?i=1000482637777&theme=dark",
+            "https://podcasts.apple.com/us/podcast/x/id1#i=1000482637777",
+            "https://podcasts.apple.com/us/podcast/x/id1?l=es;i=1000482637777",
+        ] {
+            assert_eq!(given(link).as_deref(), Ok(plain), "{link}");
+        }
+    }
+
+    /// What can't be used doesn't stop what can, pasted after it.
+    #[test]
+    fn a_show_pasted_before_something_usable_is_passed_over() {
+        let show = "https://podcasts.apple.com/us/podcast/x/id1";
+        for usable in [
+            "https://www.youtube.com/playlist?list=RDabc123XYZ_0",
+            "https://www.facebook.com/nasa",
+        ] {
+            assert_eq!(read(&format!("{show} {usable}")).as_deref(), Ok(usable));
+        }
     }
 
     #[test]
@@ -1019,6 +1059,7 @@ mod tests {
         for link in [
             "https://podcasts.apple.com/",
             "https://podcasts.apple.com/us/browse",
+            "https://podcasts.apple.com/us/browse?i=1000482637777",
             "https://podcasts.apple.com/us/channel/wondery/id6442460105",
         ] {
             assert_eq!(read(link), Err(NOT_AN_EPISODE), "{link}");

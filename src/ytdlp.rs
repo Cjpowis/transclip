@@ -562,8 +562,10 @@ const EPISODE_WITHOUT_SOUND: &str =
 /// Not about the video: the site refusing us for now (asked too often, say),
 /// or yt-dlp not making sense of it. What's said might also fit one of the
 /// answers above.
-const NOT_THE_VIDEO: [&str; 9] = [
+const NOT_THE_VIDEO: [&str; 10] = [
     "429",
+    // The site itself in trouble: "HTTP Error 503: Service Unavailable".
+    "http error 5",
     "too many requests",
     "try again later",
     "captcha",
@@ -2014,6 +2016,7 @@ mod tests {
             "ERROR: [TikTok] 7106594312292453675: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
             "ERROR: [facebook] 1234567890: Cannot parse data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues",
             "ERROR: [TikTok] 7106594312292453675: Unable to extract universal data for rehydration",
+            "ERROR: [apple:podcasts] 1000482637777: Unable to download webpage: HTTP Error 503: Service Unavailable (caused by <HTTPError 503: Service Unavailable>)",
             "ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found",
             "ERROR: [generic] 'my private video' is not a valid URL",
             "ERROR: [youtube:tab] PLx: The playlist does not exist.",
