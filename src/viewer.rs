@@ -808,7 +808,7 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
     // they arrive.
     let title = match &live.title {
         Some(title) => cut(title, width),
-        None => format!("{spin} Looking up the video…"),
+        None => format!("{spin} Looking up the {}…", live.site.noun()),
     };
     let mut out: Vec<Line<'static>> = vec![Line::from(title).bold()];
     if !compact {
@@ -848,13 +848,20 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         auto.as_str(),
         concat!("Listening on ", here!()),
     ];
-    for (i, (name, state)) in names.iter().zip(&live.sources).enumerate() {
-        let n = i as u8 + 1;
+    // An episode's words only ever come from listening to it.
+    let first = if live.site.gives_text() { 0 } else { 2 };
+    let places = names.iter().zip(&live.sources).enumerate();
+    for (i, (name, state)) in places.skip(first) {
+        let n = (i - first) as u8 + 1;
         out.extend(match state {
             SourceState::Done(outcome) => source_row(n, name, *outcome, width, RESULT_ROOM),
             SourceState::Waiting => spread(
                 format!("{n} ○ {name}"),
-                Span::raw(if i < 2 { "waiting" } else { "if needed" }),
+                Span::raw(if i < 2 || first > 0 {
+                    "waiting"
+                } else {
+                    "if needed"
+                }),
                 Style::new().fg(DIM),
                 width,
                 RESULT_ROOM,
@@ -897,6 +904,11 @@ fn indented(forms: &[&str], width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// What the box about it is headed: "VIDEO" or "EPISODE".
+fn box_name(site: &Site) -> String {
+    site.noun().to_uppercase()
+}
+
 /// The live screen: the VIDEO box filling in, with the keys just under it.
 /// The TRANSCRIPT box comes with the transcript.
 fn draw_working(f: &mut Frame, live: &Live, tick: usize, has_home: bool) {
@@ -913,7 +925,7 @@ fn draw_working(f: &mut Frame, live: &Live, tick: usize, has_home: bool) {
     ])
     .areas(area);
     f.render_widget(
-        Paragraph::new(video).block(boxed("VIDEO", None)),
+        Paragraph::new(video).block(boxed(&box_name(&live.site), None)),
         video_area,
     );
     let keys = if live.going == Going::Stopping {
@@ -1004,16 +1016,18 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         (2, auto.as_str(), trail.auto),
         (3, concat!("Listening on ", here!()), trail.mac),
     ];
-    for (n, name, outcome) in rows {
+    // An episode's words only ever come from listening to it.
+    let first = if site.gives_text() { 0 } else { 2 };
+    for (at, name, outcome) in rows.into_iter().skip(first) {
         // How the others went isn't kept in the history.
         if (compact || history.is_some()) && outcome != Outcome::Used {
             continue;
         }
         let name = match (outcome, lang) {
-            (Outcome::Used, Some(l)) if n < 3 => format!("{name} ({l})"),
+            (Outcome::Used, Some(l)) if at < 3 => format!("{name} ({l})"),
             _ => name.to_string(),
         };
-        out.extend(source_row(n, &name, outcome, width, 0));
+        out.extend(source_row(at - first as u8, &name, outcome, width, 0));
     }
     if trail.mac == Outcome::Used && !compact {
         match history.and_then(|h| h.model.as_deref()) {
@@ -1164,6 +1178,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         video = video_lines(app, width, fit);
     }
     let compact = fit != Fit::Full;
+    let site = crate::show::site_of(&app.t.url);
     let [video_area, _, body_area, keys_area] = Layout::vertical([
         Constraint::Length(video.len() as u16 + 2),
         Constraint::Length(if compact { 0 } else { 1 }),
@@ -1173,7 +1188,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     .areas(area);
 
     f.render_widget(
-        Paragraph::new(video).block(boxed("VIDEO", None)),
+        Paragraph::new(video).block(boxed(&box_name(&site), None)),
         video_area,
     );
 

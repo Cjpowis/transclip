@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+- **Apple Podcasts.** Paste an episode's link, shared from Apple Podcasts, as
+  you would a YouTube link. Transclip can only get an episode's sound, so it's
+  always transcribed on your Mac, in English only. The show's name is kept
+  with it, and pasting an episode you already have asks whether to open it. A
+  link to a whole show gets a plain answer asking for the episode's own.
+- **The heading** is now "Get the words from video and audio", with a purple ♪
+  for Apple Podcasts beside the other two icons, and History's sort by site
+  goes YouTube, Facebook, then podcasts.
+
 ## 0.5.0 (19 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as

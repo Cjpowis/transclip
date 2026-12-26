@@ -8,6 +8,7 @@
 pub enum Platform {
     YouTube,
     Facebook,
+    ApplePodcasts,
     Instagram,
     TikTok,
     X,
@@ -15,19 +16,23 @@ pub enum Platform {
 }
 
 impl Platform {
-    pub const ALL: [Platform; 6] = [
+    pub const ALL: [Platform; 7] = [
         Platform::YouTube,
         Platform::Facebook,
+        Platform::ApplePodcasts,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
         Platform::Reddit,
     ];
 
-    /// Platforms enabled for the Facebook-only release. Other names are
-    /// still recognised for existing History entries and error redaction.
+    /// The sites Transclip gets the words from. Other names are still
+    /// recognised for existing History entries and error redaction.
     pub fn supported(self) -> bool {
-        matches!(self, Platform::YouTube | Platform::Facebook)
+        matches!(
+            self,
+            Platform::YouTube | Platform::Facebook | Platform::ApplePodcasts
+        )
     }
 
     /// As people call it.
@@ -35,6 +40,7 @@ impl Platform {
         match self {
             Platform::YouTube => "YouTube",
             Platform::Facebook => "Facebook",
+            Platform::ApplePodcasts => "Apple Podcasts",
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
@@ -43,11 +49,13 @@ impl Platform {
     }
 
     /// What yt-dlp's names for the parts of it that read this site start
-    /// with, in lower case: "Youtube", "FacebookReel", "TikTokVM" and so on.
+    /// with, in lower case and without colons: "Youtube", "FacebookReel",
+    /// "apple:podcasts" and so on.
     fn extractors(self) -> &'static str {
         match self {
             Platform::YouTube => "youtube",
             Platform::Facebook => "facebook",
+            Platform::ApplePodcasts => "applepodcasts",
             Platform::Instagram => "instagram",
             Platform::TikTok => "tiktok",
             Platform::X => "twitter",
@@ -66,6 +74,7 @@ impl Platform {
                 "youtubekids.com",
             ],
             Platform::Facebook => &["facebook.com", "fb.watch", "fb.com"],
+            Platform::ApplePodcasts => &["podcasts.apple.com"],
             Platform::Instagram => &["instagram.com", "instagr.am"],
             Platform::TikTok => &["tiktok.com"],
             Platform::X => &["x.com", "twitter.com"],
@@ -77,7 +86,7 @@ impl Platform {
     /// "FacebookReel") or its name in messages ("youtube", "facebook:reel"),
     /// in any case.
     pub fn from_extractor(key: &str) -> Option<Platform> {
-        let key = key.to_ascii_lowercase();
+        let key = key.to_ascii_lowercase().replace(':', "");
         Platform::ALL
             .into_iter()
             .find(|p| key.starts_with(p.extractors()))
@@ -200,9 +209,28 @@ impl Site {
     /// for a site not named here.
     pub fn automatic_transcript(&self) -> String {
         match self {
+            // Its name ends in an s already.
+            Site::Known(p @ Platform::ApplePodcasts) => {
+                format!("{}' automatic transcript", p.name())
+            }
             Site::Known(p) => format!("{}'s automatic transcript", p.name()),
             Site::Other(_) => "the site's automatic transcript".into(),
         }
+    }
+
+    /// What one of the things on it is called: "episode" or "video".
+    pub fn noun(&self) -> &'static str {
+        match self {
+            Site::Known(Platform::ApplePodcasts) => "episode",
+            _ => "video",
+        }
+    }
+
+    /// Whether captions or an automatic transcript can be had from it. Not
+    /// from Apple Podcasts: yt-dlp gets only the sound of an episode, so
+    /// that's always listened to here.
+    pub fn gives_text(&self) -> bool {
+        *self != Site::Known(Platform::ApplePodcasts)
     }
 
     /// "TikTok", or "the site", in the middle of a sentence.
@@ -256,6 +284,7 @@ mod tests {
             ("www.facebook.com", Platform::Facebook),
             ("m.facebook.com", Platform::Facebook),
             ("fb.watch", Platform::Facebook),
+            ("podcasts.apple.com", Platform::ApplePodcasts),
             ("www.instagram.com", Platform::Instagram),
             ("instagr.am", Platform::Instagram),
             ("www.tiktok.com", Platform::TikTok),
@@ -344,6 +373,8 @@ mod tests {
             ("youtube:tab", Platform::YouTube),
             ("Facebook", Platform::Facebook),
             ("FacebookReel", Platform::Facebook),
+            ("ApplePodcasts", Platform::ApplePodcasts),
+            ("apple:podcasts", Platform::ApplePodcasts),
             ("Instagram", Platform::Instagram),
             ("TikTok", Platform::TikTok),
             ("TikTokVM", Platform::TikTok),

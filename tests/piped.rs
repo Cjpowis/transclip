@@ -278,7 +278,11 @@ fn the_other_ways_to_end_are_what_they_were() {
         let out = piped(&args).run();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert_eq!(text(&out.stdout), "", "{args:?}");
-        assert_eq!(said(&out), "✗ Give me a video link\n", "{args:?}");
+        assert_eq!(
+            said(&out),
+            "✗ Give me a link to a video or podcast episode\n",
+            "{args:?}"
+        );
     }
     // An option it doesn't know.
     let out = piped(&["--no-such-option"]).run();

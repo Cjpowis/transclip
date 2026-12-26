@@ -6,8 +6,14 @@ use std::collections::HashSet;
 use crate::platform::{self, Platform, Site};
 
 /// The plain answer when there's no link to use.
-pub const NO_LINK: &str = "There's no video link in that. Paste a link to one video.";
-pub const UNSUPPORTED_SITE: &str = "Transclip currently supports YouTube and Facebook videos only.";
+pub const NO_LINK: &str =
+    "There's no link to a video or podcast episode in that. Paste a link to one.";
+pub const UNSUPPORTED_SITE: &str =
+    "Transclip currently supports YouTube and Facebook videos and Apple Podcasts episodes only.";
+/// The plain answers to an Apple Podcasts link with no episode in it.
+pub const WHOLE_SHOW: &str = "That's a whole show, not an episode. Open an episode and share that.";
+pub const NOT_AN_EPISODE: &str =
+    "That's an Apple Podcasts page, not an episode. Open an episode and share that.";
 
 /// Check the actual link authority, not a substring or a nested URL.
 pub fn supported_link(link: &str) -> bool {
@@ -32,6 +38,9 @@ pub fn read(pasted: &str) -> Result<String, &'static str> {
         Some(Site::Known(Platform::YouTube)) => video_id(link).is_some(),
         Some(Site::Known(Platform::Facebook)) => {
             Parts::of(link).is_some_and(|p| facebook_video(&p))
+        }
+        Some(Site::Known(Platform::ApplePodcasts)) => {
+            Parts::of(link).is_some_and(|p| names_an_episode(&p))
         }
         _ => false,
     };
@@ -68,6 +77,14 @@ fn facebook_video(parts: &Parts) -> bool {
         || (first == "groups" && path.iter().any(|p| matches!(*p, "permalink" | "posts")))
         || parts.query("v").is_some()
         || parts.query("story_fbid").is_some()
+}
+
+/// Whether an Apple Podcasts link says which episode it's to ("?i="). A
+/// show's own link is the same without that.
+fn names_an_episode(parts: &Parts) -> bool {
+    parts
+        .query("i")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `transclip <link>` hands yt-dlp: a link that starts "http://" or
@@ -267,35 +284,44 @@ const FACEBOOK_SAYS_WHICH: [&str; 9] = [
     "event_time_id",
 ];
 
-/// A link to keep and show: one to Facebook without what Facebook adds to
-/// follow who shared it and where from (only what says which video it is
-/// stays, and nothing after a "#"). Any other link is as it was, as are
+/// The same for an Apple Podcasts link: the episode. Apple adds a time to
+/// start from, a language and where it was shared.
+const APPLE_SAYS_WHICH: [&str; 1] = ["i"];
+
+/// A link to keep and show: one to Facebook or Apple Podcasts without what
+/// they add to follow who shared it and where from (only what says which
+/// video or episode it is stays, and nothing after a "#"). Any other link is
+/// as it was, as are
 /// Facebook's oldest way of linking to a video from any page ("#!/...") and
 /// its ways out to another site ("l.facebook.com/l.php?u=...", "flx/warn"),
 /// which that site's link says.
 pub fn without_tracking(link: &str) -> String {
     let host = platform::host_of(link).unwrap_or_default();
-    let on_facebook = Platform::from_host(&host) == Some(Platform::Facebook);
+    let says_which: &[&str] = match Platform::from_host(&host) {
+        Some(Platform::Facebook) => &FACEBOOK_SAYS_WHICH,
+        Some(Platform::ApplePodcasts) => &APPLE_SAYS_WHICH,
+        _ => return link.to_string(),
+    };
     let way_out = matches!(host.as_str(), "l.facebook.com" | "lm.facebook.com")
         || Parts::of(link).is_some_and(|p| p.path().starts_with(&["flx", "warn"]));
-    if !on_facebook || way_out || link.contains("#!") {
+    if way_out || link.contains("#!") {
         return link.to_string();
     }
     let link = link.split('#').next().unwrap_or(link);
     let Some((place, query)) = link.split_once('?') else {
         return link.to_string();
     };
-    let says_which: Vec<&str> = query
+    let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
             let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
-            FACEBOOK_SAYS_WHICH.contains(&name)
+            says_which.contains(&name)
         })
         .collect();
-    if says_which.is_empty() {
+    if kept.is_empty() {
         place.to_string()
     } else {
-        format!("{place}?{}", says_which.join("&"))
+        format!("{place}?{}", kept.join("&"))
     }
 }
 
@@ -328,9 +354,19 @@ fn is_id(id: &str) -> bool {
 }
 
 /// The plain answer to a YouTube link that its address alone says isn't a
-/// video's. (Playlists and Mixes: see `ytdlp::read_link`.)
+/// video's, or an Apple Podcasts one that isn't an episode's. (Playlists and
+/// Mixes: see `ytdlp::read_link`.)
 pub fn plain_answer(link: &str) -> Option<&'static str> {
-    let parts = Parts::of(link).filter(|p| p.site == Some(Platform::YouTube))?;
+    let parts = Parts::of(link)?;
+    match parts.site {
+        Some(Platform::YouTube) => {}
+        Some(Platform::ApplePodcasts) if names_an_episode(&parts) => return None,
+        Some(Platform::ApplePodcasts) if parts.path().contains(&"podcast") => {
+            return Some(WHOLE_SHOW);
+        }
+        Some(Platform::ApplePodcasts) => return Some(NOT_AN_EPISODE),
+        _ => return None,
+    }
     // An old way of linking to a video, from any page: "/#/watch?v=…".
     if parts.rest.contains("#/") {
         return None;
@@ -947,5 +983,58 @@ mod tests {
         ] {
             assert_eq!(video_id(link), None, "{link}");
         }
+    }
+
+    const EPISODE: &str = "https://podcasts.apple.com/us/podcast/207-whitney-webb-returns/id1135137367?i=1000482637777";
+
+    #[test]
+    fn an_apple_podcasts_episode_is_read_however_its_shared() {
+        for (text, link) in [
+            (EPISODE, EPISODE),
+            (
+                "Listen to this: podcasts.apple.com/podcast/id1135137367?i=1000482637777.",
+                "https://podcasts.apple.com/podcast/id1135137367?i=1000482637777",
+            ),
+            // The episode, not the show pasted before it.
+            (
+                "https://podcasts.apple.com/us/podcast/x/id1135137367 https://podcasts.apple.com/us/podcast/x/id1135137367?l=es&i=1000482637777",
+                "https://podcasts.apple.com/us/podcast/x/id1135137367?l=es&i=1000482637777",
+            ),
+        ] {
+            assert_eq!(read(text).as_deref(), Ok(link), "{text}");
+        }
+        assert_eq!(given(EPISODE).as_deref(), Ok(EPISODE));
+    }
+
+    #[test]
+    fn an_apple_podcasts_link_with_no_episode_in_it_says_so() {
+        for link in [
+            "https://podcasts.apple.com/us/podcast/the-tim-dillon-show/id1135137367",
+            "https://podcasts.apple.com/podcast/id1135137367?i=",
+            "https://podcasts.apple.com/us/podcast/x/id1135137367?i=abc",
+        ] {
+            assert_eq!(read(link), Err(WHOLE_SHOW), "{link}");
+            assert_eq!(plain_answer(link), Some(WHOLE_SHOW), "{link}");
+        }
+        for link in [
+            "https://podcasts.apple.com/",
+            "https://podcasts.apple.com/us/browse",
+            "https://podcasts.apple.com/us/channel/wondery/id6442460105",
+        ] {
+            assert_eq!(read(link), Err(NOT_AN_EPISODE), "{link}");
+        }
+        // Apple's other sites aren't Apple Podcasts.
+        assert_eq!(
+            read("https://music.apple.com/us/album/x/1?i=2"),
+            Err(UNSUPPORTED_SITE)
+        );
+    }
+
+    #[test]
+    fn an_episodes_link_is_kept_with_only_which_episode_it_is() {
+        assert_eq!(
+            without_tracking(&format!("{EPISODE}&t=95&itsct=podcast_box&uo=4#x")),
+            EPISODE
+        );
     }
 }

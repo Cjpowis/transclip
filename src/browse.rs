@@ -53,7 +53,7 @@ pub const SORTS: [&str; 13] = [
     "Longest video",
     "Shortest video",
     "Title A to Z",
-    "YouTube, then Facebook",
+    "YouTube, Facebook, Podcasts",
     "By channel",
     "Most words a minute",
     "Fewest words a minute",
@@ -320,7 +320,8 @@ impl Browse {
                 let rank = match site.as_str() {
                     "YouTube" => 0,
                     "Facebook" => 1,
-                    _ => 2,
+                    "Apple Podcasts" => 2,
+                    _ => 3,
                 };
                 (rank, std::cmp::Reverse(time(main(*i))))
             }),
@@ -1800,6 +1801,18 @@ mod tests {
         channel: Option<&str>,
         secs: Option<f64>,
     ) -> i64 {
+        let id = VideoKey::youtube(&format!("video{n:06}")).unwrap();
+        put_as(history, id, title, words, channel, secs)
+    }
+
+    fn put_as(
+        history: &History,
+        id: VideoKey,
+        title: &str,
+        words: usize,
+        channel: Option<&str>,
+        secs: Option<f64>,
+    ) -> i64 {
         let t = Transcript {
             title: title.into(),
             channel: channel.map(str::to_string),
@@ -1812,7 +1825,7 @@ mod tests {
             }],
         };
         let video = Video {
-            id: VideoKey::youtube(&format!("video{n:06}")).unwrap(),
+            id,
             link: String::new(),
             channel_id: None,
             language: None,
@@ -1927,6 +1940,29 @@ mod tests {
                 group("Fast talk", &["Arches", "bridges"]),
                 group("Slow talk", &["Cables"]),
                 group("Channel not known", &["42 domes"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn by_site_is_youtube_facebook_then_apple_podcasts() {
+        let (dir, history) = new();
+        for (extractor, title) in [
+            ("ApplePodcasts", "An episode"),
+            ("TikTok", "A dance"),
+            ("Facebook", "A reel"),
+        ] {
+            let id = VideoKey::extracted(extractor, "1").unwrap();
+            put_as(&history, id, title, 10, None, None);
+        }
+        put(&history, 1, "Arches", 10, None, None);
+        assert_eq!(
+            sorted(&mut open(&history, &dir), 7),
+            [
+                group("YouTube", &["Arches"]),
+                group("Facebook", &["A reel"]),
+                group("Apple Podcasts", &["An episode"]),
+                group("TikTok", &["A dance"]),
             ]
         );
     }

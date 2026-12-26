@@ -1,4 +1,4 @@
-//! Facebook video support: caption formats, automatic transcripts, audio
+//! Facebook video and Apple Podcasts support: caption formats, automatic transcripts, audio
 //! fallback, refusals, history, cancellation and redaction. Offline tests
 //! using a stand-in yt-dlp; real-video checks are separate.
 #![cfg(unix)]
@@ -25,6 +25,9 @@ case " $* " in
 *" -J "*)
   case " $* " in
   *slowlookup*) echo "$$" > "$HOME/pids"; exec sleep 60 ;;
+  *podcasts.apple.com*i=1000482637777*) echo '{"id":"1000482637777","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777&t=95","title":"207 - Whitney Webb Returns","series":"The Tim Dillon Show","duration":5369,"formats":[{"format_id":"0","url":"https://audio.example/e.mp3","vcodec":"none"}]}' ;;
+  *podcasts.apple.com*i=1000000000002*) echo '{"id":"1000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000000000002&t=95","title":"A slow episode","series":"The Tim Dillon Show","duration":5369,"formats":[{"format_id":"0","url":"https://audio.example/e.mp3","vcodec":"none"}]}' ;;
+  *podcasts.apple.com*i=1000000000003*) echo "ERROR: [apple:podcasts] 1000000000003: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2; exit 1 ;;
   *facebook.com/reel/999999999999*)
     echo "ERROR: [facebook] 999999999999: Unable to extract video data from HTTPS://www.Facebook.com/reel/999999999999 (facebook.com/reel/999999999999); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
     exit 1 ;;
@@ -76,6 +79,10 @@ case "$out $(cat "$about")" in
   printf '1\n00:00:00,000 --> 00:00:03,000\nสวัสดีครับ วันนี้เราจะมาพูดถึงจรวด\n' > "$dir/auto.th_TH.srt" ;;
 */captions.*"Slow on Facebook"*)
   echo part > "$dir/captions.part"
+  echo "$$" > "$HOME/pids"
+  exec sleep 60 ;;
+*/audio.*"A slow episode"*)
+  echo part > "$dir/audio.part"
   echo "$$" > "$HOME/pids"
   exec sleep 60 ;;
 */audio.*"Silent on Facebook"*)
@@ -419,15 +426,15 @@ fn another_link_to_a_refused_sites_video_is_refused_too() {
         ),
         (
             "https://www.facebook.com/share/r/RedirectInstagram",
-            "Transclip currently supports YouTube and Facebook videos only.",
+            "Transclip currently supports YouTube and Facebook videos and Apple Podcasts episodes only.",
         ),
         (
             "https://www.facebook.com/share/r/RedirectGeneric",
-            "Transclip currently supports YouTube and Facebook videos only.",
+            "Transclip currently supports YouTube and Facebook videos and Apple Podcasts episodes only.",
         ),
         (
             "https://www.facebook.com/share/r/RedirectAddress",
-            "Transclip currently supports YouTube and Facebook videos only.",
+            "Transclip currently supports YouTube and Facebook videos and Apple Podcasts episodes only.",
         ),
     ] {
         let ran = run(&[link]);
@@ -504,7 +511,7 @@ fn only_links_are_handed_to_yt_dlp() {
         assert_eq!(ran.out.status.code(), Some(1), "{given}");
         assert_eq!(
             ran.said(),
-            "✗ There's no video link in that. Paste a link to one video.\n",
+            "✗ There's no link to a video or podcast episode in that. Paste a link to one.\n",
             "{given}"
         );
         assert_eq!(ran.asked(), "", "{given}");
@@ -798,7 +805,7 @@ fn esc_stops_another_sites_video_while_it_is_looked_up() {
     assert_eq!(run.ends().0, Some(0));
 }
 
-/// Only YouTube and Facebook are enabled on this release branch.
+/// Only YouTube, Facebook and Apple Podcasts are enabled.
 #[test]
 fn unsupported_sites_never_reach_the_downloader() {
     for link in [
@@ -819,4 +826,108 @@ fn unsupported_sites_never_reach_the_downloader() {
             ran.said()
         );
     }
+}
+
+const EPISODE: &str = "https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777";
+
+/// Apple Podcasts gives only the sound, so an episode is always listened to,
+/// with no word of captions there never are. That's so with -t as well.
+#[test]
+fn an_apple_podcasts_episode_is_listened_to() {
+    for args in [&[EPISODE][..], &["-t", EPISODE]] {
+        let ran = run(args);
+        assert_eq!(ran.out.status.code(), Some(1));
+        let said = ran.said();
+        assert!(
+            said.starts_with(
+                "✓ 207 - Whitney Webb Returns\n\
+                 ! Apple Podcasts doesn't say what language this episode is in. The speech model on this Mac only understands English, so if the episode isn't in English the transcript won't make sense\n"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("Couldn't download the audio"), "{said}");
+        let asked = ran.asked();
+        assert!(asked.contains("-f ba/b "), "{asked}");
+        assert!(!asked.contains("-subs"), "{asked}");
+    }
+}
+
+#[test]
+fn a_show_or_an_episode_with_no_sound_to_be_had_is_said_plainly() {
+    let show = "https://podcasts.apple.com/us/podcast/the-tim-dillon-show/id1135137367";
+    let ran = run(&[show]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    assert_eq!(
+        ran.said(),
+        "✗ That's a whole show, not an episode. Open an episode and share that.\n"
+    );
+    assert_eq!(ran.asked(), "");
+
+    let ran = run(&["https://podcasts.apple.com/us/podcast/x/id1?i=1000000000003"]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    assert_eq!(
+        ran.said(),
+        "✗ Apple Podcasts didn't give the sound of that episode. It may be for subscribers only.\n"
+    );
+}
+
+/// On screen it's an episode, from its show, with the one place its words can
+/// come from; and stopping it says so.
+#[test]
+fn an_episode_on_screen_is_called_one() {
+    let mut run = Run::new();
+    common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
+    run.begin(&[], &[]);
+    run.welcome("2");
+    run.go("https://podcasts.apple.com/us/podcast/x/id1?i=1000000000002");
+    let pids = run.pids();
+    run.shows("Apple Podcasts · The Tim Dillon Show · 1:29:29");
+    let now = common::screen(&run.written).join("\n");
+    assert!(now.contains(" EPISODE "), "{now}");
+    assert!(
+        now.contains("1 ") && now.contains(" Listening on "),
+        "{now}"
+    );
+    assert!(!now.contains("captions"), "{now}");
+    assert!(!now.contains("automatic transcript"), "{now}");
+    run.send(ESC);
+    run.shows("Stopped. Nothing was kept from that episode.");
+    run.nothing_left(&pids);
+    run.send(ESC);
+    assert_eq!(run.ends().0, Some(0));
+}
+
+/// One you have is known whichever country's link it's shared with, and the
+/// only way to do it again is to listen again.
+#[test]
+fn an_episode_you_have_is_known_from_any_link_to_it() {
+    let mut run = Run::new();
+    common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.send(ESC);
+    run.ends();
+    let db = Connection::open(history(&run)).unwrap();
+    db.execute(
+        "INSERT INTO transcripts (video_id, link, title, transcribed_at, source, model,
+                                  words, transclip_version, body)
+         VALUES ('applepodcasts 1000482637777', ?1, '207 - Whitney Webb Returns',
+                 '2026-11-30T12:00:00Z', 'this_computer', 'parakeet-unified-en-0.6b-int8',
+                 2, '0.5.0', ?2)",
+        [EPISODE, r#"[{"para":{"start":0.0,"text":"Old words."}}]"#],
+    )
+    .unwrap();
+    run.begin(&[], &[]);
+    run.shows("♪ 207 - Whitney Webb Returns");
+    run.go("https://podcasts.apple.com/gb/podcast/id1135137367?i=1000482637777&t=9");
+    run.shows("You already have this one:");
+    run.shows("2  Again, listening on this Mac");
+    let now = common::screen(&run.written).join("\n");
+    assert!(!now.contains("captions"), "{now}");
+    run.send("1");
+    run.shows("Old words.");
+    let now = common::screen(&run.written).join("\n");
+    assert!(now.contains(" EPISODE "), "{now}");
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
 }
