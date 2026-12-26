@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.6.0 (unreleased)
+## 0.6.0 (26 December 2026)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before. Your History carries over.
 
 - **Apple Podcasts.** Paste an episode's link, shared from Apple Podcasts, as
   you would a YouTube link. Transclip can only get an episode's sound, so it's
@@ -10,6 +13,8 @@
 - **The heading** is now "Get the words from video and audio", with a purple ♪
   for Apple Podcasts beside the other two icons, and History's sort by site
   goes YouTube, Facebook, then podcasts.
+- **When a site is in trouble** and answers with an error of its own,
+  Transclip no longer says the video has been removed.
 
 ## 0.5.0 (19 December 2026)
 
