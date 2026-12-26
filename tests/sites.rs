@@ -25,8 +25,8 @@ case " $* " in
 *" -J "*)
   case " $* " in
   *slowlookup*) echo "$$" > "$HOME/pids"; exec sleep 60 ;;
-  *podcasts.apple.com*i=1000482637777*) echo '{"id":"1000482637777","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777&t=95","title":"207 - Whitney Webb Returns","series":"The Tim Dillon Show","duration":5369,"formats":[{"format_id":"0","url":"https://audio.example/e.mp3","vcodec":"none"}]}' ;;
-  *podcasts.apple.com*i=1000000000002*) echo '{"id":"1000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000000000002&t=95","title":"A slow episode","series":"The Tim Dillon Show","duration":5369,"formats":[{"format_id":"0","url":"https://audio.example/e.mp3","vcodec":"none"}]}' ;;
+  *podcasts.apple.com*i=1000482637777*) echo '{"id":"1000482637777","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777&t=95","title":"207 - Whitney Webb Returns","series":"The Tim Dillon Show","duration":5369,"url":"https://audio.example/e.mp3","format_id":"0","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=1000000000002*) echo '{"id":"1000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000000000002&t=95","title":"A slow episode","series":"The Tim Dillon Show","duration":5369,"url":"https://audio.example/e.mp3","format_id":"0","vcodec":"none"}' ;;
   *podcasts.apple.com*i=1000000000003*) echo "ERROR: [apple:podcasts] 1000000000003: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2; exit 1 ;;
   *facebook.com/reel/999999999999*)
     echo "ERROR: [facebook] 999999999999: Unable to extract video data from HTTPS://www.Facebook.com/reel/999999999999 (facebook.com/reel/999999999999); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
