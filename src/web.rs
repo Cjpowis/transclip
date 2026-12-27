@@ -326,12 +326,13 @@ pub struct Ask<'a> {
 pub enum Trouble {
     /// It's an address, or leads to one, that isn't contacted.
     Refused,
-    /// There's a proxy, or no telling whether there is.
+    /// There's a proxy.
     Proxy,
     /// It isn't there, or not for us.
     Gone,
     TooBig,
-    /// It didn't come, the second time either.
+    /// It didn't come, the second time either; or there's no telling whether
+    /// it's safe to ask.
     Failed,
     /// Told to give up.
     Stopped,
@@ -357,15 +358,20 @@ pub fn get(address: &str, most: usize, ask: &Ask) -> Result<Vec<u8>, Trouble> {
     get_with(&means, address, most, ask)
 }
 
-/// `proxy_set`, here and now.
+/// `proxy_set`, here and now. An error if it can't be told.
 fn proxy_here(ask: &Ask) -> Result<bool, Trouble> {
     let env = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
     let system = if cfg!(target_os = "macos") {
-        let mut scutil = crate::program::command("scutil").map_err(|_| Trouble::Proxy)?;
+        // A scheduled job's PATH leaves out the folder it's in.
+        let scutil = match crate::program::on_path("scutil") {
+            true => "scutil",
+            false => "/usr/sbin/scutil",
+        };
+        let mut scutil = crate::program::command(scutil).map_err(|_| Trouble::Failed)?;
         scutil.arg("--proxy");
         let said = run(&mut scutil, "", 64 * 1024, ONE_NAME, ask)?;
         if !said.status.success() {
-            return Err(Trouble::Proxy);
+            return Err(Trouble::Failed);
         }
         Some(String::from_utf8_lossy(&said.out).into_owned())
     } else {
