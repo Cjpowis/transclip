@@ -832,6 +832,7 @@ fn checked(
         start: offset,
         end: offset + secs,
         text: words.join(" "),
+        turn: false,
     }]
 }
 
@@ -854,6 +855,7 @@ fn put_together<'a>(tokens: impl IntoIterator<Item = &'a TimedToken>, offset: f3
                 start: start + offset,
                 end: end + offset,
                 text: words.join(" "),
+                turn: false,
             });
         }
         cur.clear();
