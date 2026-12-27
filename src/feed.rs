@@ -3,8 +3,16 @@
 
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, ResolveResult};
-use quick_xml::reader::NsReader;
+use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
+use quick_xml::reader::Reader;
+
+/// The most of each that's taken from a feed, which anyone can write. Of 46
+/// real ones (27 December 2026), the longest tag had 501 bytes, the longest
+/// title 196, and the most episodes were 2,805, with 3 transcripts for one.
+const LONGEST_TAG: usize = 16 * 1024;
+const LONGEST: usize = 1024;
+const MOST_EPISODES: usize = 20_000;
+const MOST_LISTED: usize = 50;
 
 /// What a feed says, of what's needed here.
 #[derive(Debug, Default)]
@@ -60,7 +68,10 @@ impl Space {
                 "https://podcastindex.org/namespace/1.0"
                 | "https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/1.0.md",
             )) => Space::Podcast,
-            ResolveResult::Bound(Namespace("http://www.itunes.com/dtds/podcast-1.0.dtd")) => {
+            // Written with capitals here and there.
+            ResolveResult::Bound(Namespace(name))
+                if name.eq_ignore_ascii_case("http://www.itunes.com/dtds/podcast-1.0.dtd") =>
+            {
                 Space::Itunes
             }
             _ => Space::Other,
@@ -69,10 +80,12 @@ impl Space {
 }
 
 /// Read a feed. Broken if it stops before its end, so that an episode or a
-/// transcript further on isn't said not to be there.
-pub fn read(xml: &[u8]) -> Result<Feed, Broken> {
+/// transcript further on isn't said not to be there, or if `stop` says to
+/// give up.
+pub fn read(xml: &[u8], stop: &dyn Fn() -> bool) -> Result<Feed, Broken> {
     let xml = String::from_utf8_lossy(xml);
-    let mut reader = NsReader::from_str(xml.trim_start_matches('\u{feff}'));
+    let mut reader = Reader::from_str(xml.trim_start_matches('\u{feff}'));
+    let mut names = NamespaceResolver::default();
     // "Rock & roll", which isn't right but is meant.
     reader.config_mut().allow_dangling_amp = true;
     let mut feed = Feed::default();
@@ -81,12 +94,24 @@ pub fn read(xml: &[u8]) -> Result<Feed, Broken> {
     let mut words = String::new();
     let mut episode: Option<Episode> = None;
     let mut whole = false;
-    loop {
-        let (name, event) = reader.read_resolved_event().map_err(|_| Broken)?;
-        let space = Space::of(&name);
+    for n in 0u32.. {
+        if n.is_multiple_of(100) && stop() {
+            return Err(Broken);
+        }
+        let event = reader.read_event().map_err(|_| Broken)?;
         let has_end = matches!(event, Event::Start(_));
         match event {
             Event::Start(tag) | Event::Empty(tag) => {
+                // Looking for names in a long one takes the square of its
+                // length.
+                if tag.len() > LONGEST_TAG {
+                    return Err(Broken);
+                }
+                names.push(&tag).map_err(|_| Broken)?;
+                let space = Space::of(&names.resolve_element(tag.name()).0);
+                if !has_end {
+                    names.pop();
+                }
                 let name = tag.local_name().as_ref().to_string();
                 if (space, name.as_str()) == (Space::Rss, "item") {
                     episode = Some(Episode::default());
@@ -106,12 +131,16 @@ pub fn read(xml: &[u8]) -> Result<Feed, Broken> {
                 _ => words.push_str(&written_as(&name)),
             },
             Event::End(_) => {
+                names.pop();
                 let (space, name) = inside.pop().ok_or(Broken)?;
                 let parent = match inside.last() {
                     Some((Space::Rss, parent)) => parent.as_str(),
                     _ => "",
                 };
-                let said = words.trim();
+                let said = match words.len() {
+                    0..=LONGEST => words.trim(),
+                    _ => "",
+                };
                 match (parent, space, name.as_str(), &mut episode) {
                     ("channel", Space::Rss, "language", None) if !said.is_empty() => {
                         feed.language = Some(said.to_string());
@@ -119,7 +148,12 @@ pub fn read(xml: &[u8]) -> Result<Feed, Broken> {
                     ("item", Space::Rss, "title", Some(e)) => e.title = said.to_string(),
                     ("item", Space::Rss, "pubDate", Some(e)) => e.released = released(said),
                     ("item", Space::Itunes, "duration", Some(e)) => e.length = length(said),
-                    (_, Space::Rss, "item", _) => feed.episodes.extend(episode.take()),
+                    (_, Space::Rss, "item", _) => {
+                        feed.episodes.extend(episode.take());
+                        if feed.episodes.len() > MOST_EPISODES {
+                            return Err(Broken);
+                        }
+                    }
                     ("", Space::Rss, "rss", _) => whole = true,
                     _ => {}
                 }
@@ -144,7 +178,9 @@ fn start(
         let mut all = tag.attributes();
         let mut all = all.with_checks(false).flatten();
         let found = all.find(|a| a.key.as_ref() == of)?;
-        let value = found.normalized_value(XmlVersion::Implicit1_0).ok()?;
+        // One with a plain "&" can't be read as it should be.
+        let value = found.normalized_value(XmlVersion::Implicit1_0);
+        let value = value.unwrap_or_else(|_| plain_ampersands(&found.value).into());
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_string())
     };
@@ -154,18 +190,33 @@ fn start(
         (Space::Rss, "enclosure") if within(Space::Rss, "item") && episode.sound.is_none() => {
             episode.sound = said("url");
         }
-        (Space::Podcast, "transcript") if within(Space::Rss, "item") => {
+        (Space::Podcast, "transcript")
+            if within(Space::Rss, "item") && episode.transcripts.len() < MOST_LISTED =>
+        {
             episode.transcripts.extend(said("url").map(|url| Listed {
                 url,
                 kind: said("type").unwrap_or_default().to_ascii_lowercase(),
                 language: said("language"),
             }));
         }
-        (Space::Podcast, "source") if within(Space::Podcast, "alternateEnclosure") => {
+        (Space::Podcast, "source")
+            if within(Space::Podcast, "alternateEnclosure")
+                && episode.videos.len() < MOST_LISTED =>
+        {
             episode.videos.extend(said("uri"));
         }
         _ => {}
     }
+}
+
+/// An address with a "&" that should have been written "&amp;", and maybe
+/// others that were.
+fn plain_ampersands(value: &str) -> String {
+    let mut plain = value.to_string();
+    for name in ["lt", "gt", "quot", "apos", "amp"] {
+        plain = plain.replace(&format!("&{name};"), &written_as(name));
+    }
+    plain
 }
 
 /// What "&name;" stands for, of the five names XML has. Any other is left as
@@ -259,8 +310,9 @@ pub struct Wanted {
 pub enum Match {
     /// Which of the episodes it is.
     One(usize),
+    /// None of them is anything like it.
     NotThere,
-    /// More than one could be it.
+    /// More than one could be it, or one might be but it isn't certain.
     Unsure,
 }
 
@@ -271,6 +323,12 @@ pub enum Match {
 /// Tried on 5,003 real episodes and in 459 feeds (27 December 2026): no other
 /// episode was ever found for one, there or not.
 pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
+    let ends_like = |e: &Episode| ends_with(e.sound.as_deref(), wanted.sound.as_deref());
+    // Not one of a video podcast's streams, which no feed has.
+    let own_file = wanted.sound.as_deref().is_some_and(|s| {
+        let path = s.split(['?', '#']).next().unwrap_or_default();
+        !path.to_ascii_lowercase().ends_with(".m3u8")
+    });
     /// Release times this near are the same.
     const NEAR: i64 = 120;
     const HOUR: i64 = 3600;
@@ -281,7 +339,7 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
     let mut ending = episodes
         .iter()
         .enumerate()
-        .filter(|(_, e)| ends_with(e.sound.as_deref(), wanted.sound.as_deref()))
+        .filter(|(_, e)| ends_like(e))
         .map(|(i, _)| i);
     let by_address = match (ending.next(), ending.next()) {
         (Some(only), None) => Some(only),
@@ -295,8 +353,10 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
             .zip(wanted.released)
             .map(|(a, b)| (a - b).abs());
         let time = apart.is_some_and(|apart| apart <= NEAR);
-        // A time zone written wrongly.
+        // A time zone written wrongly. News on the hour would look like that,
+        // but its sound would be another file.
         let hours_out = !time
+            && !own_file
             && apart.is_some_and(|apart| {
                 let over = apart % HOUR;
                 apart <= 14 * HOUR + NEAR && over.min(HOUR - over) <= NEAR
@@ -307,11 +367,13 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
         }
         let numbers = numbers_agree(&wanted.title, &episode.title);
         let title = numbers && same_title(&wanted.title, &episode.title);
+        let whole_title = || words(&wanted.title) == words(&episode.title);
         let lengths = episode.length.zip(wanted.length);
         let length = lengths.map(|(a, b)| (a - b).abs() <= SAME_LENGTH);
         let same_length = length == Some(true);
         if (time && address && numbers)
-            || (time && title && length != Some(false))
+            // With no length to go by, "Part A" is nearly "Part B".
+            || (time && title && (same_length || length.is_none() && whole_title()))
             || (hours_out && title && same_length)
             || (address && title && same_length)
         {
@@ -319,7 +381,19 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
         }
     }
     match fit.as_slice() {
-        [] => Match::NotThere,
+        [] => {
+            // It isn't said not to be there if anything about it is.
+            let like = |e: &Episode| {
+                let time = e.released.zip(wanted.released);
+                time.is_some_and(|(a, b)| (a - b).abs() <= NEAR)
+                    || ends_like(e)
+                    || same_title(&wanted.title, &e.title)
+            };
+            match episodes.iter().any(like) {
+                true => Match::Unsure,
+                false => Match::NotThere,
+            }
+        }
         [(i, _)] => Match::One(*i),
         several => {
             let mut all = several.iter().filter(|(_, all)| *all);
@@ -436,6 +510,61 @@ mod tests {
 {items}
 </channel></rss>"#
         )
+    }
+
+    fn read(xml: &[u8]) -> Result<Feed, Broken> {
+        super::read(xml, &|| false)
+    }
+
+    /// Feeds made to take for ever, or all the memory there is. (The first
+    /// took quick-xml ten seconds for each two megabytes, squared.)
+    #[test]
+    fn a_feed_made_to_be_slow_is_given_up_on() {
+        let names: String = (0..60_000).map(|i| format!(" a{i}=''")).collect();
+        let again = " z=''".repeat(100_000);
+        let tag = format!("<rss xmlns:a='b'{names}{again}></rss>");
+        let start = std::time::Instant::now();
+        assert_eq!(read(tag.as_bytes()).unwrap_err(), Broken);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // More episodes than anyone has made.
+        let many = feed(NEW, &"<item></item>".repeat(MOST_EPISODES + 1));
+        assert_eq!(read(many.as_bytes()).unwrap_err(), Broken);
+        // What's far too long to be what it says it is isn't kept.
+        let long = "1 ".repeat(LONGEST);
+        let item = format!(
+            "<item><title>{long}</title><itunes:duration>{}</itunes:duration></item>",
+            "1:".repeat(LONGEST)
+        );
+        let one = read_one(NEW, &item);
+        assert_eq!((one.title.as_str(), one.length), ("", None));
+        let listed = r#"<podcast:transcript url="https://a.com/x" type="text/vtt"/>"#;
+        let one = read_one(NEW, &format!("<item>{}</item>", listed.repeat(1000)));
+        assert_eq!(one.transcripts.len(), MOST_LISTED);
+    }
+
+    #[test]
+    fn reading_stops_when_it_is_told_to() {
+        let whole = feed(NEW, &"<item><title>x</title></item>".repeat(5000));
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        assert_eq!(super::read(whole.as_bytes(), &stop).unwrap_err(), Broken);
+        assert_eq!(asked.get(), 4);
+    }
+
+    /// Text allows for a plain "&" (see below), and so do addresses.
+    #[test]
+    fn an_address_with_a_plain_ampersand_is_read() {
+        let item = r#"<item><enclosure url="https://a.com/x.mp3?a=1&b=2&amp;c=3"/>
+            <podcast:transcript url='https://a.com/x.vtt?a=1&b=2' type="text/vtt"/></item>"#;
+        let one = read_one(NEW, item);
+        assert_eq!(
+            one.sound.as_deref(),
+            Some("https://a.com/x.mp3?a=1&b=2&c=3")
+        );
+        assert_eq!(one.transcripts[0].url, "https://a.com/x.vtt?a=1&b=2");
     }
 
     fn read_one(more: &str, item: &str) -> Episode {
@@ -634,15 +763,15 @@ mod tests {
             ),
             (
                 "time and title",
-                episode("NoirNet 2: The Harbour Job", NOW - 90, B, 0.0),
+                episode("184 NoirNet 2 - The Harbour Job", NOW - 90, B, 0.0),
             ),
             (
                 "time, title and length",
                 episode("184 - noirnet 2 (the harbour job)!", NOW, B, 2100.0),
             ),
             (
-                "hours out, title, length",
-                episode("NoirNet 2: The Harbour Job", NOW + 4 * HOUR, B, 2101.0),
+                "address, title and length, hours out",
+                episode("NoirNet 2: The Harbour Job", NOW + 4 * HOUR, A, 2101.0),
             ),
             (
                 "address, title and length",
@@ -664,7 +793,7 @@ mod tests {
         let short = [episode("NoirNet 2", NOW, B, 2101.0)];
         assert_eq!(
             find(&short, &wanted("184: NoirNet 2", NOW, A, 2101.0)),
-            Match::NotThere
+            Match::Unsure
         );
     }
 
@@ -690,9 +819,12 @@ mod tests {
                 episode("NoirNet 2", NOW, B, 1000.0),
             ),
         ] {
-            assert_eq!(find(&[there], &want), Match::NotThere, "{why}");
+            assert_eq!(find(&[there], &want), Match::Unsure, "{why}");
         }
+        // Only when nothing agrees is it said not to be there.
         assert_eq!(find(&[], &want), Match::NotThere);
+        let other = episode("Something else", long_ago, B, 2101.0);
+        assert_eq!(find(&[other], &want), Match::NotThere);
     }
 
     #[test]
@@ -721,14 +853,14 @@ mod tests {
             let other = episode(two, NOW, "https://a.com/13.mp3", 2101.0);
             assert_eq!(
                 find(std::slice::from_ref(&other), &want),
-                Match::NotThere,
+                Match::Unsure,
                 "{two}"
             );
             let both = [other, episode(one, NOW, "https://a.com/12.mp3", 2101.0)];
             assert_eq!(find(&both, &want), Match::One(1), "{one}");
             // Nor by the address, if that's been used again.
             let again = [episode(two, NOW, B, 2101.0)];
-            assert_eq!(find(&again, &want), Match::NotThere, "{two}");
+            assert_eq!(find(&again, &want), Match::Unsure, "{two}");
         }
     }
 
@@ -751,31 +883,59 @@ mod tests {
             episode("Old", NOW, A, 0.0),
             episode("Older", NOW - 24 * HOUR, A, 0.0),
         ];
-        assert_eq!(find(&shared, &want), Match::NotThere);
+        assert_eq!(find(&shared, &want), Match::Unsure);
     }
 
     #[test]
     fn a_date_out_by_whole_hours_needs_title_and_length() {
-        let want = wanted("Harbour news", NOW, A, 2101.0);
+        let stream = "https://play.a.com/2/master.m3u8?x=1";
+        let want = wanted("Harbour news", NOW, stream, 2101.0);
         for (out, length, found) in [
             (4 * HOUR, 2101.0, Match::One(0)),
             (-14 * HOUR, 2101.0, Match::One(0)),
             (4 * HOUR + 60, 2101.0, Match::One(0)),
             (4 * HOUR - 60, 2101.0, Match::One(0)),
-            (4 * HOUR + 600, 2101.0, Match::NotThere),
-            (15 * HOUR, 2101.0, Match::NotThere),
-            (4 * HOUR, 0.0, Match::NotThere),
-            (4 * HOUR, 2000.0, Match::NotThere),
+            (4 * HOUR + 600, 2101.0, Match::Unsure),
+            (15 * HOUR, 2101.0, Match::Unsure),
+            (4 * HOUR, 0.0, Match::Unsure),
+            (4 * HOUR, 2000.0, Match::Unsure),
         ] {
             let there = [episode("Harbour news", NOW + out, B, length)];
             assert_eq!(find(&there, &want), found, "{out} {length}");
+        }
+        // News on the hour, all of one name and length, with only the latest
+        // in the feed. Its sound is another file.
+        let want = wanted("Harbour news", NOW, A, 300.0);
+        let latest = [episode("Harbour news", NOW + 3 * HOUR, B, 300.0)];
+        assert_eq!(find(&latest, &want), Match::Unsure);
+    }
+
+    /// Several released together, as whole books are.
+    #[test]
+    fn with_no_length_to_go_by_the_titles_must_be_the_same() {
+        for (one, two) in [
+            (
+                "The Sea Wall: Chapter Eleven",
+                "The Sea Wall: Chapter Twelve",
+            ),
+            ("The Sea Wall, Part A", "The Sea Wall, Part B"),
+            (
+                "Harbour news this fine morning",
+                "Harbour news this fine evening",
+            ),
+        ] {
+            let want = wanted(one, NOW, A, 300.0);
+            let other = [episode(two, NOW, B, 0.0)];
+            assert_eq!(find(&other, &want), Match::Unsure, "{two}");
+            let same = [episode(&one.to_uppercase(), NOW, B, 0.0)];
+            assert_eq!(find(&same, &want), Match::One(0), "{one}");
         }
     }
 
     /// Each with a title that's been rewritten, so that the address decides.
     #[test]
     fn addresses_are_compared_whole() {
-        let (one, two) = (Match::One(0), Match::NotThere);
+        let (one, two) = (Match::One(0), Match::Unsure);
         for (why, there, given, found) in [
             (
                 "a site's name inside the path",

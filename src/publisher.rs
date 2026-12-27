@@ -7,11 +7,15 @@ use crate::captions;
 use crate::feed::{self, Feed, Listed, Match, Wanted};
 use crate::text::{self, Timed};
 use crate::web::{self, Ask, Trouble};
+use crate::ytdlp::base_lang;
 
 /// The most each may be, in bytes, once unpacked.
 const LOOKUP: usize = 1024 * 1024;
 const FEED: usize = 64 * 1024 * 1024;
 const TRANSCRIPT: usize = 10 * 1024 * 1024;
+
+/// The most transcripts of one episode that are fetched to find a good one.
+const TRIED: usize = 4;
 
 /// Why a podcast's own transcript wasn't used.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +28,10 @@ pub enum Why {
     Incomplete {
         at: f32,
         of: f64,
+    },
+    /// Its first caption is at `at` seconds.
+    StartsLate {
+        at: f32,
     },
     WrongTimes,
     Summary,
@@ -45,7 +53,7 @@ impl Why {
             Why::OtherFormat => "other format",
             Why::Empty => "empty",
             Why::Unreadable => "unreadable",
-            Why::Incomplete { .. } => "incomplete",
+            Why::Incomplete { .. } | Why::StartsLate { .. } => "incomplete",
             Why::WrongTimes => "wrong times",
             Why::Summary => "a summary",
             Why::NotInFeed => "not in feed",
@@ -65,6 +73,10 @@ impl Why {
             Why::Incomplete { at, of } => {
                 let (at, of) = (text::clock(f64::from(*at)), text::clock(*of));
                 return format!("It stops at {at} of {of}, so it wasn't used.");
+            }
+            Why::StartsLate { at } => {
+                let at = text::clock(f64::from(*at));
+                return format!("It only starts at {at}, so it wasn't used.");
             }
             Why::WrongTimes => "Its times don't fit the episode, so it wasn't used.",
             Why::Summary => "It's too short to be the whole episode, so it wasn't used.",
@@ -100,6 +112,9 @@ pub struct Answer {
 /// Something that fetches an address, up to so many bytes.
 type Get<'a> = &'a dyn Fn(&str, usize) -> Result<Vec<u8>, Trouble>;
 
+/// Whether it's time to give up.
+type Over<'a> = &'a dyn Fn() -> bool;
+
 /// Where Apple says a show's feed is, by its number, in a country's Apple
 /// Podcasts ("gb").
 pub fn apples_feed(show: u64, country: &str, ask: &Ask) -> Result<String, Why> {
@@ -117,11 +132,12 @@ fn apples_feed_with(get: Get, show: u64, country: &str) -> Result<String, Why> {
 /// The transcript the feed at `feed` lists for an episode, if it's a good
 /// one: in the language asked for (`lang`) if there is one, or the podcast's.
 pub fn look(feed: &str, wanted: &Wanted, lang: Option<&str>, ask: &Ask) -> Answer {
-    look_with(&|at, most| web::get(at, most, ask), feed, wanted, lang)
+    let get = |at: &str, most| web::get(at, most, ask);
+    look_with(&get, &|| ask.over(), feed, wanted, lang)
 }
 
-fn look_with(get: Get, feed: &str, wanted: &Wanted, lang: Option<&str>) -> Answer {
-    let feed = match read_feed(get, feed) {
+fn look_with(get: Get, over: Over, feed: &str, wanted: &Wanted, lang: Option<&str>) -> Answer {
+    let feed = match read_feed(get, over, feed) {
         Ok(feed) => feed,
         Err(why) => {
             return Answer {
@@ -134,7 +150,7 @@ fn look_with(get: Get, feed: &str, wanted: &Wanted, lang: Option<&str>) -> Answe
     let words = match feed::find(&feed.episodes, wanted) {
         Match::One(i) => {
             let listed = &feed.episodes[i].transcripts;
-            best(get, listed, wanted.length, lang, own.as_deref())
+            best((get, over), listed, wanted.length, lang, own.as_deref())
         }
         Match::NotThere => Err(Why::NotInFeed),
         Match::Unsure => Err(Why::Unsure),
@@ -147,10 +163,10 @@ fn look_with(get: Get, feed: &str, wanted: &Wanted, lang: Option<&str>) -> Answe
 
 /// Fetch the feed and read it. If it comes cut short, or something else comes,
 /// it's asked for once more.
-fn read_feed(get: Get, feed: &str) -> Result<Feed, Why> {
+fn read_feed(get: Get, over: Over, feed: &str) -> Result<Feed, Why> {
     for _ in 0..2 {
         let xml = get(feed, FEED).map_err(feed_trouble)?;
-        if let Ok(feed) = feed::read(&xml) {
+        if let Ok(feed) = feed::read(&xml, over) {
             return Ok(feed);
         }
     }
@@ -168,7 +184,7 @@ fn feed_trouble(trouble: Trouble) -> Why {
 /// The first of the `listed` transcripts that passes, best first; or why the
 /// best of them didn't.
 fn best(
-    get: Get,
+    (get, over): (Get, Over),
     listed: &[Listed],
     length: Option<f64>,
     lang: Option<&str>,
@@ -190,8 +206,13 @@ fn best(
             _ => Why::OtherFormat,
         });
     };
-    let there = |want: &&str| usable.iter().any(|(_, _, l)| base(l) == base(want));
-    let want = [lang, own]
+    let lang = language(lang);
+    let there = |want: &&str| {
+        usable
+            .iter()
+            .any(|(_, _, l)| base_lang(l) == base_lang(want))
+    };
+    let want = [lang.as_deref(), own]
         .into_iter()
         .flatten()
         .find(there)
@@ -199,12 +220,18 @@ fn best(
         .to_string();
     let mut fit: Vec<_> = usable
         .iter()
-        .filter(|(_, _, l)| base(l) == base(&want))
+        .filter(|(_, _, l)| base_lang(l) == base_lang(&want))
         .collect();
-    // The same region first, then by format. Those alike stay as listed.
-    fit.sort_by_key(|(_, format, l)| (!l.eq_ignore_ascii_case(&want), *format));
+    // Another region's last, and otherwise by format. Those alike stay as
+    // listed.
+    let region = |l: &str| l.split_once('-').map(|(_, r)| r.to_ascii_lowercase());
+    let another = |l: &str| region(l).zip(region(&want)).is_some_and(|(a, b)| a != b);
+    fit.sort_by_key(|(_, format, l)| (another(l), *format, !l.eq_ignore_ascii_case(&want)));
     let mut why = None;
-    for (listed, _, language) in fit {
+    for (listed, _, language) in fit.into_iter().take(TRIED) {
+        if over() {
+            break;
+        }
         let passed = get(&listed.url, TRANSCRIPT)
             .map_err(|_| Why::NotFetched)
             .and_then(|file| check(&file, length));
@@ -219,7 +246,7 @@ fn best(
             Err(e) => why = why.or(Some(e)),
         }
     }
-    Err(why.unwrap_or(Why::NotListed))
+    Err(why.unwrap_or(Why::NotFetched))
 }
 
 /// How good a listed transcript's format is, the lowest best; None for one
@@ -243,17 +270,16 @@ fn format(listed: &Listed) -> Option<u8> {
 fn language(said: Option<&str>) -> Option<String> {
     let code = said?.trim().replace('_', "-");
     let part = |p: &str| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric());
-    let fits =
-        code.len() <= 35 && code.split('-').all(part) && (2..=3).contains(&base(&code).len());
-    let base = base(&code);
-    // The rest is as it's written: "en-GB".
-    fits.then(|| base.clone() + &code[base.len()..])
-}
-
-/// "en" of "en-GB".
-fn base(language: &str) -> String {
-    let base = language.split('-').next().unwrap_or_default();
-    base.to_ascii_lowercase()
+    let (name, rest) = code.split_at(code.find('-').unwrap_or(code.len()));
+    if code.len() > 35 || !code.split('-').all(part) || !(2..=3).contains(&name.len()) {
+        return None;
+    }
+    let name = match name.len() {
+        // "eng" is "en", as it's known everywhere else here.
+        3 => base_lang(name),
+        _ => name.to_ascii_lowercase(),
+    };
+    Some(name + rest)
 }
 
 /// Check a transcript against its episode, `length` seconds long if that's
@@ -303,12 +329,16 @@ fn check(file: &[u8], length: Option<f64>) -> Result<(Vec<Timed>, f32), Why> {
     // Music at the end isn't something missing: a minute of it, or a tenth of
     // the episode. In a long one a tenth could be a lot, so five minutes is
     // always too much.
-    let early = length - last;
-    if (early > 60.0 && early > length * 0.1) || early > 300.0 {
+    let too_much = |gone: f64| (gone > 60.0 && gone > length * 0.1) || gone > 300.0;
+    if too_much(length - last) {
         return Err(Why::Incomplete {
             at: runs_to,
             of: length,
         });
+    }
+    let first = items[0].start;
+    if too_much(first.into()) {
+        return Err(Why::StartsLate { at: first });
     }
     if countable && a_minute(length) < TOO_FEW {
         return Err(Why::Summary);
@@ -367,6 +397,11 @@ mod tests {
                 },
                 "incomplete",
                 "It stops at 8:54 of 57:32, so it wasn't used.",
+            ),
+            (
+                Why::StartsLate { at: 1500.0 },
+                "incomplete",
+                "It only starts at 25:00, so it wasn't used.",
             ),
             (
                 Why::WrongTimes,
@@ -519,6 +554,31 @@ mod tests {
         assert_eq!(checked(&odd(20), HOUR), Err(Why::Unreadable));
     }
 
+    /// As much missing from the front as is too much at the end.
+    #[test]
+    fn one_that_starts_partway_is_not_used() {
+        // An hour's worth, but for the captions before `from`.
+        let from = |from: f64, of: f64| {
+            let whole = captions((of * 2.5) as usize, of);
+            let cues = whole.split("\n\n").filter(|cue| {
+                let clock = |c: &str| {
+                    c.split(':')
+                        .fold(0.0, |t, p| t * 60.0 + p.parse().unwrap_or(0.0))
+                };
+                cue.split_once(" --> ")
+                    .is_none_or(|(start, _)| clock(start) >= from)
+            });
+            checked(&cues.collect::<Vec<_>>().join("\n\n"), of)
+        };
+        let late = |at| Err(Why::StartsLate { at });
+        assert_eq!(from(36.0, 3600.0), Ok(3600.0));
+        assert_eq!(from(288.0, 3600.0), Ok(3600.0));
+        assert_eq!(from(324.0, 3600.0), late(324.0));
+        assert_eq!(from(1500.0, 3600.0), late(1512.0));
+        assert_eq!(from(57.0, 300.0), Ok(300.0));
+        assert_eq!(from(63.0, 300.0), late(63.0));
+    }
+
     #[test]
     fn what_cannot_be_judged_is_not() {
         // No length to go by: only whether its own times can be right.
@@ -567,8 +627,12 @@ mod tests {
             }
         }
 
+        fn look_until(&self, over: Over, lang: Option<&str>) -> Answer {
+            look_with(&|a, m| self.get(a, m), over, FEED, &wanted(), lang)
+        }
+
         fn look(&self, lang: Option<&str>) -> Answer {
-            look_with(&|a, m| self.get(a, m), FEED, &wanted(), lang)
+            self.look_until(&|| false, lang)
         }
     }
 
@@ -655,6 +719,12 @@ mod tests {
         let other = feed("")
             .replace("12: The", "13: The")
             .replace("12.mp3", "13.mp3");
+        // Another, but out at the same moment.
+        let net = Net::of(&[(FEED, Ok(&other))]);
+        assert_eq!(net.look(None).words.unwrap_err(), Why::Unsure);
+        let other = other
+            .replace("The Lighthouse Keeper", "A Storm")
+            .replace("15 Dec", "22 Dec");
         let net = Net::of(&[(FEED, Ok(&other))]);
         let answer = net.look(None);
         assert_eq!(answer.words.unwrap_err(), Why::NotInFeed);
@@ -722,6 +792,27 @@ mod tests {
                 "en",
             ),
             (
+                "the same region",
+                tag(VTT, v, "en-US") + &tag(SRT, s, "en-GB"),
+                Some("en-GB"),
+                SRT,
+                "en-GB",
+            ),
+            (
+                "VTT when it could be any region",
+                tag(SRT, s, "") + &tag(VTT, v, "en"),
+                Some("en-GB"),
+                VTT,
+                "en",
+            ),
+            (
+                "the same language written another way",
+                tag(german, v, "de") + &tag(SRT, s, "eng"),
+                Some("EN_us"),
+                SRT,
+                "en",
+            ),
+            (
                 "a region of it",
                 tag(german, v, "de") + &tag(SRT, s, "en-GB"),
                 None,
@@ -784,6 +875,33 @@ mod tests {
         assert!(net.look(None).words.is_err());
     }
 
+    /// A feed can list any number, at anyone's address.
+    #[test]
+    fn only_a_few_are_tried_and_none_once_it_is_over() {
+        let many: Vec<String> = (0..40)
+            .map(|i| format!("https://site.com/{i}.vtt"))
+            .collect();
+        let listed = feed(
+            &many
+                .iter()
+                .map(|at| tag(at, "text/vtt", ""))
+                .collect::<String>(),
+        );
+        let net = Net::of(&[(FEED, Ok(&listed))]);
+        assert_eq!(net.look(None).words.unwrap_err(), Why::NotFetched);
+        assert_eq!(net.asked.borrow().len(), 1 + TRIED);
+        // Over once the feed has come, or once the first has.
+        for so_far in [1, 2] {
+            let net = Net::of(&[(FEED, Ok(&listed))]);
+            let answer = net.look_until(&|| net.asked.borrow().len() > so_far, None);
+            assert_eq!(answer.words.unwrap_err(), Why::NotFetched);
+            assert_eq!(net.asked.borrow().len(), so_far + 1);
+        }
+        let net = Net::of(&[(FEED, Ok(&listed))]);
+        let answer = net.look_until(&|| !net.asked.borrow().is_empty(), None);
+        assert_eq!(answer.words.unwrap_err(), Why::FeedUnread);
+    }
+
     #[test]
     fn mislabelled_captions_are_used_and_plain_text_is_not() {
         let at = "https://site.com/12";
@@ -817,6 +935,9 @@ mod tests {
             ("en-US", Some("en-US")),
             (" pt_BR ", Some("pt-BR")),
             ("EN-us", Some("en-us")),
+            ("eng", Some("en")),
+            ("eng-GB", Some("en-GB")),
+            ("yue", Some("yue")),
             ("zh-Hant-TW", Some("zh-Hant-TW")),
             ("", None),
             ("English (United States)", None),

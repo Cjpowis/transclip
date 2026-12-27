@@ -178,7 +178,12 @@ struct Net {
 }
 
 impl Net {
+    ///
+    /// With IPv6 a home can be given up to a /48, to split into networks of
+    /// its own, and a system can say it's on one all by itself: no podcast is
+    /// likely to be that near by.
     fn holds(&self, ip: IpAddr) -> bool {
+        const HOME: u8 = 48;
         // As many leading bits the same.
         fn same(a: &[u8], b: &[u8], bits: u8) -> bool {
             let alike = a.iter().zip(b).map(|(a, b)| (a ^ b).leading_zeros());
@@ -193,7 +198,7 @@ impl Net {
         }
         match (self.ip.to_canonical(), ip.to_canonical()) {
             (IpAddr::V4(a), IpAddr::V4(b)) => same(&a.octets(), &b.octets(), self.bits),
-            (IpAddr::V6(a), IpAddr::V6(b)) => same(&a.octets(), &b.octets(), self.bits),
+            (IpAddr::V6(a), IpAddr::V6(b)) => same(&a.octets(), &b.octets(), self.bits.min(HOME)),
             _ => false,
         }
     }
@@ -321,6 +326,13 @@ pub struct Ask<'a> {
     pub stop: &'a (dyn Fn() -> bool + Sync),
 }
 
+impl Ask<'_> {
+    /// Whether there's no more to be done.
+    pub fn over(&self) -> bool {
+        (self.stop)() || Instant::now() >= self.until
+    }
+}
+
 /// Why there's nothing to be had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
@@ -349,6 +361,12 @@ struct Means<'a> {
 
 /// What's at `address`, if there's no more of it than `most` bytes.
 pub fn get(address: &str, most: usize, ask: &Ask) -> Result<Vec<u8>, Trouble> {
+    if (ask.stop)() {
+        return Err(Trouble::Stopped);
+    }
+    if ask.over() {
+        return Err(Trouble::Failed);
+    }
     let means = Means {
         curl: &|| crate::program::command("curl"),
         names: &|site| look_up(site, ask),
@@ -473,7 +491,9 @@ fn request(
     let time = left.min(ONE_REQUEST);
     let said = run(&mut curl, &told(at, ips, time), most, time, ask).map_err(|t| (t, false))?;
     let meta = String::from_utf8_lossy(&said.err);
-    let (status, next) = meta.trim().split_once(' ').unwrap_or((meta.trim(), ""));
+    // After anything curl had to say of its own.
+    let meta = meta.lines().last().unwrap_or_default().trim();
+    let (status, next) = meta.split_once(' ').unwrap_or((meta, ""));
     match (said.status.code(), status.parse::<u16>().unwrap_or(0)) {
         (Some(0), 200..=299) => Ok(Came::All(said.out)),
         (Some(0), 301 | 302 | 303 | 307 | 308) => Ok(Came::Moved(next.to_string())),
@@ -498,21 +518,22 @@ fn told(at: &Address, ips: &[IpAddr], time: Duration) -> String {
         })
         .collect();
     format!(
-        "url = \"{}\"\n\
+        "silent\n\
+         url = \"{}\"\n\
          resolve = \"{}:443:{}\"\n\
          noproxy = \"*\"\n\
          proto = \"=https\"\n\
          connect-timeout = 5\n\
-         max-time = {:.1}\n\
+         max-time = {}\n\
          globoff\n\
          compressed\n\
-         silent\n\
          user-agent = \"Transclip/{} (+https://github.com/Cjpowis/transclip)\"\n\
          write-out = \"%{{stderr}}%{{http_code}} %{{redirect_url}}\"\n",
         at.url(),
         at.site,
         ips.join(","),
-        time.as_secs_f32(),
+        // Whole seconds: an older curl reads "2.5" as the language does.
+        time.as_secs() + 1,
         env!("CARGO_PKG_VERSION"),
     )
 }
@@ -737,14 +758,17 @@ mod tests {
         Net { ip: ip(of), bits }
     }
 
-    /// The sizes are the system's: guessing /24 or /64 would be wrong both
-    /// ways.
+    /// The sizes are the system's: guessing /24 would be wrong both ways. But
+    /// with IPv6 a home is given up to a /48, in networks of its own (one for
+    /// guests, say), and a system can say it's on one with nobody else.
     #[test]
     fn a_network_is_as_big_as_the_system_says() {
         for (n, other, held) in [
             (net("2a00:1:2:3::5", 48), "2a00:1:2:ffff::9", true),
-            (net("2a00:1:2:3::5", 64), "2a00:1:2:4::9", false),
-            (net("2a00:1:2:3::5", 128), "2a00:1:2:3::6", false),
+            (net("2a00:1:2:3::5", 64), "2a00:1:2:4::9", true),
+            (net("2a00:1:2:3::5", 128), "2a00:1:2:3::6", true),
+            (net("2a00:1:2:3::5", 64), "2a00:1:3:3::5", false),
+            (net("2a00:1:2:3::5", 32), "2a00:1:3:3::5", true),
             (net("81.2.69.17", 28), "81.2.69.30", true),
             (net("81.2.69.17", 28), "81.2.69.33", false),
             (net("81.2.69.17", 22), "81.2.71.1", true),
@@ -849,6 +873,7 @@ case $url in
 */missing) printf '404 ' >&2 ;;
 */dropped) printf 'hel'; printf '200 ' >&2; exit 18 ;;
 */too-slow) printf '000 ' >&2; exit 28 ;;
+*/grumbles) echo 'Warning: <stdin>:6: something about a number' >&2; printf hello; printf '200 ' >&2 ;;
 *) printf hello; printf '200 ' >&2 ;;
 esac
 "#;
@@ -1020,11 +1045,30 @@ esac
             ("dropped", Err(Trouble::Failed), 2),
             ("too-slow", Err(Trouble::Failed), 1),
             ("missing", Err(Trouble::Gone), 1),
+            ("grumbles", Ok(b"hello".to_vec()), 1),
         ] {
             let curl = Curl::new();
             let address = format!("https://www.site.com/{path}");
             assert_eq!(curl.get(&address), got, "{path}");
             assert_eq!(curl.asked().len(), times, "{path}");
+        }
+    }
+
+    /// Not even to find out where it is.
+    #[test]
+    fn nothing_is_started_once_it_is_over() {
+        let address = "https://www.site.com/";
+        let later = Instant::now() + Duration::from_secs(20);
+        for (until, stopped, trouble) in [
+            (later, true, Trouble::Stopped),
+            (Instant::now(), false, Trouble::Failed),
+        ] {
+            let stop = || stopped;
+            let ask = Ask { until, stop: &stop };
+            assert!(ask.over());
+            let start = Instant::now();
+            assert_eq!(get(address, 1000, &ask), Err(trouble));
+            assert!(start.elapsed() < Duration::from_millis(5));
         }
     }
 
