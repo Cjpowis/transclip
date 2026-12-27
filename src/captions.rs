@@ -159,8 +159,9 @@ fn in_order(raw: &str) -> Result<Vec<(f32, f32, Vec<String>)>> {
 
 /// Read a podcast's published WebVTT or SRT, as `cues` does, but keeping who
 /// speaks: a name the file gives in a tag ("<v Sam>") goes in front of the
-/// first words of each turn. Names written in the words already are left as
-/// they are. Nobody is ever named who isn't in the file.
+/// first words of each turn. So does one written on every caption. Names
+/// written only where the speaker changes are left as they are. Nobody is ever
+/// named who isn't in the file.
 #[cfg_attr(not(test), expect(dead_code, reason = "used once podcasts ask for it"))]
 pub fn published(raw: &str) -> Result<Vec<Timed>> {
     let mut out = Read::default();
@@ -174,24 +175,35 @@ pub fn published(raw: &str) -> Result<Vec<Timed>> {
         }
     }
     let mut said = out.said;
-    let voices: HashSet<&String> = by.iter().flatten().collect();
-    match voices.len() {
-        0 => mark_labels(&mut said),
-        1 if by.iter().flatten().any(|who| is_nobody(who)) => {}
-        _ => {
-            let mut last = None;
-            for (it, who) in said.iter_mut().zip(&by) {
-                let Some(who) = who else { continue };
-                if last == Some(who) {
-                    continue;
-                }
-                last = Some(who);
-                it.turn = true;
-                // Some say it in the words too.
-                if label(&it.text) != Some(who) {
-                    it.text = format!("{who}: {}", it.text);
-                }
+    if by.iter().all(Option::is_none) {
+        let labels = labels(&said);
+        if !on_every_caption(&said, &labels) {
+            mark_labels(&mut said, &labels);
+            return Ok(said);
+        }
+        // The same as a tag, then: it's said once a turn, not each time.
+        for (it, who) in said.iter_mut().zip(&mut by) {
+            if let Some(name) = label(&it.text).filter(|name| labels.contains(*name)) {
+                *who = Some(name.to_string());
+                it.text = it.text[name.len() + 1..].trim_start().to_string();
             }
+        }
+    }
+    let voices: HashSet<&String> = by.iter().flatten().collect();
+    if voices.len() == 1 && voices.iter().any(|who| is_nobody(who)) {
+        return Ok(said);
+    }
+    let mut last = None;
+    for (it, who) in said.iter_mut().zip(&by) {
+        let Some(who) = who else { continue };
+        if last == Some(who) {
+            continue;
+        }
+        last = Some(who);
+        it.turn = true;
+        // Some say it in the words too.
+        if label(&it.text) != Some(who) {
+            it.text = format!("{who}: {}", it.text);
         }
     }
     Ok(said)
@@ -267,20 +279,37 @@ fn label(said: &str) -> Option<&str> {
     fits.then_some(name)
 }
 
-/// Mark where the speaker changes in captions that name them in the words. A
-/// name has to come up three times to be taken for one: "Remember: ..." isn't.
-fn mark_labels(said: &mut [Timed]) {
-    let mut times: HashMap<String, usize> = HashMap::new();
+/// The names captions give in their words. One has to come up three times to be
+/// taken for a name: "Remember: ..." isn't.
+fn labels(said: &[Timed]) -> HashSet<String> {
+    let mut times: HashMap<&str, usize> = HashMap::new();
     for name in said.iter().filter_map(|it| label(&it.text)) {
-        *times.entry(name.to_string()).or_default() += 1;
+        *times.entry(name).or_default() += 1;
     }
-    let mut last: Option<String> = None;
+    let often = times.into_iter().filter(|(_, times)| *times >= 3);
+    often.map(|(name, _)| name.to_string()).collect()
+}
+
+/// Whether most of them come again while the same person is still speaking, not
+/// just where the speaker changes.
+fn on_every_caption(said: &[Timed], labels: &HashSet<String>) -> bool {
+    let named: Vec<&str> = said
+        .iter()
+        .filter_map(|it| label(&it.text))
+        .filter(|name| labels.contains(*name))
+        .collect();
+    let again = named.windows(2).filter(|two| two[0] == two[1]).count();
+    again * 2 > named.len()
+}
+
+/// Mark where the speaker changes, by the names in the words, which stay as
+/// they're written.
+fn mark_labels(said: &mut [Timed], labels: &HashSet<String>) {
+    let mut last: Option<&String> = None;
     for it in said {
-        let name = label(&it.text).filter(|name| times[*name] >= 3);
-        if let Some(name) = name
-            && last.as_deref() != Some(name)
-        {
-            last = Some(name.to_string());
+        let name = label(&it.text).and_then(|name| labels.get(name));
+        if name.is_some() && name != last {
+            last = name;
             it.turn = true;
         }
     }
@@ -1049,6 +1078,31 @@ mod tests {
             assert_eq!(label(not), None, "{not}");
         }
         assert_eq!(label("Jim O'Brien: x"), Some("Jim O'Brien"));
+    }
+
+    /// Over half the podcasts that write names in the words put one on every
+    /// caption (27 December 2026), which nobody could read.
+    #[test]
+    fn a_name_on_every_caption_is_said_once_a_turn() {
+        assert_eq!(
+            spoken(&[
+                "Speaker 1: And we look at",
+                "Speaker 1: the lamp.",
+                "Speaker 1: Every night.",
+                "Speaker 2: Oh.",
+                "Speaker 2: Remember: every night.",
+                "Speaker 2: Yes.",
+                "Speaker 1: Good.",
+            ]),
+            [
+                "Speaker 1: And we look at the lamp. Every night.",
+                "Speaker 2: Oh. Remember: every night. Yes.",
+                "Speaker 1: Good."
+            ]
+        );
+        // With nobody to tell from them, as with tags.
+        let alone = ["Speaker 1: One.", "Speaker 1: Two.", "Speaker 1: Three."];
+        assert_eq!(spoken(&alone), ["One. Two. Three."]);
     }
 
     /// Some publishers' captions are a word at a time.
