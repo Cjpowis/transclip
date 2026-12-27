@@ -89,6 +89,7 @@ mod options;
 mod platform;
 mod program;
 mod progress;
+mod publisher;
 mod question;
 mod report;
 mod save;

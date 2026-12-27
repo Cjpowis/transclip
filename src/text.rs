@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A piece of text with its position in the video, in seconds.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Timed {
     pub start: f32,
     pub end: f32,

@@ -97,6 +97,21 @@ fn episode(parts: &Parts) -> Option<String> {
         .then(|| format!("https://podcasts.apple.com/{}?i={id}", path.join("/")))
 }
 
+/// The number Apple Podcasts knows a show by, and the country whose Apple
+/// Podcasts it's in ("us" if it doesn't say), from a link to one of its
+/// episodes.
+#[cfg_attr(not(test), expect(dead_code, reason = "used with the feed"))]
+pub fn show_of(link: &str) -> Option<(u64, String)> {
+    let parts = Parts::of(link).filter(|p| p.site == Some(Platform::ApplePodcasts))?;
+    let path = parts.path();
+    let id = path.last()?.strip_prefix("id")?.parse().ok()?;
+    let country = path
+        .first()
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map_or("us".to_string(), |c| c.to_ascii_lowercase());
+    Some((id, country))
+}
+
 /// What `transclip <link>` hands yt-dlp: a link that starts "http://" or
 /// "https://", as it was given; one to a site Transclip names, written
 /// without that, with "https://" put in front; or a YouTube video's id, which
@@ -1112,6 +1127,36 @@ mod tests {
             without_tracking(&format!("{EPISODE}&t=95&itsct=podcast_box&uo=4#x")),
             EPISODE
         );
+    }
+
+    #[test]
+    fn a_shows_number_and_country_come_from_its_link() {
+        for (link, show) in [
+            (EPISODE, Some((1135137367, "us"))),
+            (
+                "https://podcasts.apple.com/gb/podcast/x/id1296350485?i=1",
+                Some((1296350485, "gb")),
+            ),
+            (
+                "https://podcasts.apple.com/GB/podcast/id1296350485?i=1&t=9",
+                Some((1296350485, "gb")),
+            ),
+            (
+                "https://podcasts.apple.com/podcast/id12?i=2",
+                Some((12, "us")),
+            ),
+            (
+                "https://podcasts.apple.com/podcast/x/id12?i=2",
+                Some((12, "us")),
+            ),
+            ("https://podcasts.apple.com/us/podcast/x/12?i=2", None),
+            ("https://podcasts.apple.com/us/podcast/x/id?i=2", None),
+            ("https://www.youtube.com/watch?v=abc123XYZ_0", None),
+        ] {
+            let found = show_of(link);
+            let found = found.as_ref().map(|(id, country)| (*id, country.as_str()));
+            assert_eq!(found, show, "{link}");
+        }
     }
 
     /// An address in a program's error can hold a code that lets anyone in.
