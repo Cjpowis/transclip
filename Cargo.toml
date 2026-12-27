@@ -28,6 +28,7 @@ sys-locale = "0.3.2"
 # Whether the terminal is dark, for the colours that only read on one.
 terminal-colorsaurus = "1.0.3"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+quick-xml = "0.43"
 
 # Windows only: the clipboard, keeping yt-dlp, ffmpeg and curl in a job so a
 # run cut short (or its window closed) stops them, and knowing when Transclip

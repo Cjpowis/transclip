@@ -76,6 +76,7 @@ mod cleanup;
 mod clipboard;
 mod cooldown;
 mod dates;
+mod feed;
 mod field;
 mod history;
 mod home;

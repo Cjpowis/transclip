@@ -222,7 +222,7 @@ fn release_date(version: &str) -> Option<(i64, i64, i64)> {
 }
 
 /// Days since 1970-01-01 for a calendar date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -449,6 +449,16 @@ pub fn episode_sound(answer: &[u8]) -> EpisodeSound {
         Some(_) if streams.iter().any(from_apple) => EpisodeSound::ForSubscribers,
         Some(address) => EpisodeSound::Stream(address.to_string()),
     }
+}
+
+/// When an episode came out, in seconds since 1970, and the address of its
+/// sound, by yt-dlp's `answer` when it was looked up. Read apart from
+/// `VideoInfo`, as `episode_sound` is.
+#[cfg_attr(not(test), expect(dead_code, reason = "used with the feed"))]
+pub fn released_and_address(answer: &[u8]) -> (Option<i64>, Option<String>) {
+    let said: serde_json::Value = serde_json::from_slice(answer).unwrap_or_default();
+    let released = said["timestamp"].as_f64().map(|at| at as i64);
+    (released, said["url"].as_str().map(str::to_string))
 }
 
 /// Whether an address is a stream's: one web address and nothing more, that
@@ -2501,6 +2511,29 @@ mod tests {
             ("not JSON", EpisodeSound::File),
         ] {
             assert_eq!(episode_sound(answer.as_bytes()), sound, "{answer}");
+        }
+    }
+
+    #[test]
+    fn when_an_episode_came_out_and_where_its_sound_is_are_read_loosely() {
+        let address = Some("https://a.example/e.mp3".to_string());
+        for (answer, read) in [
+            (
+                r#"{"timestamp":1797321600,"url":"https://a.example/e.mp3"}"#,
+                (Some(1797321600), address.clone()),
+            ),
+            (
+                r#"{"timestamp":1797321600.0,"url":3}"#,
+                (Some(1797321600), None),
+            ),
+            (
+                r#"{"timestamp":"soon","url":"https://a.example/e.mp3"}"#,
+                (None, address),
+            ),
+            ("{}", (None, None)),
+            ("not JSON", (None, None)),
+        ] {
+            assert_eq!(released_and_address(answer.as_bytes()), read, "{answer}");
         }
     }
 
