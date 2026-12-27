@@ -402,7 +402,11 @@ impl Origin<'_> {
             Origin::Lookup(json) => cmd.arg("--load-info-json").arg(json),
             // Left to itself, yt-dlp skips a piece that can't be had, and
             // the words in it would be missing without a sign.
+            // The others are so that yt-dlp always counts the pieces (see
+            // `all_came`), whatever its owner's own settings say.
             Origin::Stream(address) => cmd
+                .args(["--progress", "--progress-delta", "0"])
+                .args(["--downloader", "m3u8:native"])
                 .args(["--abort-on-unavailable-fragments", "--batch-file"])
                 .arg(address),
         };
@@ -787,11 +791,13 @@ pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
         if let Some(answer) = plain_answer(&stderr) {
             return Err(answered(answer, &stderr));
         }
+        let mut said = last_lines(&out.stderr);
+        let host = platform::host_of(url).unwrap_or_default();
+        if Platform::from_host(&host) == Some(Platform::ApplePodcasts) {
+            said = without_the_address(&said);
+        }
         return Err(failed(
-            format!(
-                "yt-dlp couldn't read that link: {}",
-                last_lines(&out.stderr)
-            ),
+            format!("yt-dlp couldn't read that link: {said}"),
             &stderr,
         ));
     }
@@ -1120,14 +1126,15 @@ pub fn audio_choice(site: &Site) -> (&'static str, &'static str) {
     }
 }
 
-/// The same for an episode's stream: its version of only sound, or one that
-/// doesn't say it has pictures, but never one that does. One in English, or
-/// that doesn't say, comes before any other, as that's all the speech model
-/// knows and yt-dlp can take a dub for the original. Then the smallest at 48
-/// kbps or more, as for Facebook. (Six hosts looked at on 27 December 2026
-/// each had one of only sound, at 96-194 kbps.)
+/// The same for an episode's stream: its version of only sound, or all there
+/// is when it's one list of pieces (which has no bitrate given, as each of
+/// several versions does), but never one that may have pictures. One in
+/// English, or that doesn't say, comes before any other, as that's all the
+/// speech model knows and yt-dlp can take a dub for the original. Then the
+/// smallest at 48 kbps or more, as for Facebook. (Six hosts looked at on 27
+/// December 2026 each had one of only sound, at 96-194 kbps.)
 const STREAM_CHOICE: (&str, &str) = (
-    "ba[language^=?en]/ba/b[vcodec=?none][height<=?0]",
+    "ba[language^=?en]/ba/b[vcodec=?none][height<=?0][tbr<=?0]",
     "lang,acodec:opus,+abr:48,+res,+size",
 );
 
@@ -1136,7 +1143,7 @@ const STREAM_CHOICE: (&str, &str) = (
 fn stream_answer(stderr: &str) -> Option<String> {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("requested format is not available") {
-        return Some("That podcast only gives the episode's sound together with its video, which Transclip doesn't download.".into());
+        return Some("That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.".into());
     }
     if !lower.contains("giving up after") && !lower.contains("unable to continue") {
         return None;
@@ -1342,12 +1349,14 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
     stopped_or_on(status, err.as_bytes());
     if !status.success() {
         show.clear();
-        // Before the site's: a piece that's "not found" isn't the episode.
-        if stream && let Some(answer) = stream_answer(&err) {
-            return Err(crate::plain(answer));
-        }
         // The site can say so here too, when the video is looked up afresh.
-        if let Some(answer) = plain_answer(&err) {
+        // But of a stream, "not found" isn't the episode, nor "unsupported"
+        // the link that was given.
+        if stream {
+            if let Some(answer) = stream_answer(&err) {
+                return Err(crate::plain(answer));
+            }
+        } else if let Some(answer) = plain_answer(&err) {
             return Err(answered(answer, &err));
         }
         let mut said = last_lines(err.as_bytes());
@@ -2529,7 +2538,7 @@ mod tests {
             ),
             (
                 "ERROR: [generic] master: Requested format is not available. Use --list-formats for a list of available formats\n",
-                Some("That podcast only gives the episode's sound together with its video, which Transclip doesn't download.".into()),
+                Some("That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.".into()),
             ),
             (
                 "ERROR: [generic] master: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)\n",

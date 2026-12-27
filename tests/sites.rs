@@ -36,6 +36,8 @@ case " $* " in
   *podcasts.apple.com*i=2000000000006*) echo '{"id":"2000000000006","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000006","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/lists/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
   *podcasts.apple.com*i=2000000000007*) echo '{"id":"2000000000007","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000007","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/slow/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
   *podcasts.apple.com*i=2000000000008*) echo '{"id":"2000000000008","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000008","title":"For subscribers","series":"A show with video","duration":60,"url":"https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/playlist.m3u8?a=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=3000000000001*) echo "ERROR: [apple:podcasts] 3000000000001: Unable to download m3u8 information: Max retries exceeded with url: /leaky/master.m3u8?token=SECRETCODE (caused by 'https://stream.example/leaky/master.m3u8?token=SECRETCODE')" >&2; exit 1 ;;
+  *podcasts.apple.com*i=3000000000002*) echo '{"id":"3000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000002","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/page/master.m3u8?token=SECRETCODE","format_id":"0","vcodec":"none"}' ;;
   *podcasts.apple.com*i=2000000000000*) echo '{"id":"2000000000000","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000000","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/uncounted/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
   *podcasts.apple.com*i=2000000000009*)
     at=whole; [ "$(grep -c i=2000000000009 "$HOME/asked")" = 1 ] && at=expired
@@ -97,6 +99,7 @@ if [ -n "$stream" ]; then
   *leaky*)
     echo "ERROR: [generic] SECRETCODE: Something else first" >&2
     echo "ERROR: [generic] SECRETCODE: Unable to download webpage: HTTPSConnectionPool(host='stream.example', port=443): Max retries exceeded with url: /leaky/master.m3u8?token=SECRETCODE (caused by 'https://me:SECRETCODE@stream.example/leaky/master.m3u8?token=SECRETCODE')" >&2; exit 1 ;;
+  */page/*) echo "ERROR: Unsupported URL: https://stream.example/page/master.m3u8?token=SECRETCODE" >&2; exit 1 ;;
   *pictures*) echo "ERROR: [generic] master: Requested format is not available. Use --list-formats for a list of available formats" >&2; exit 1 ;;
   *lists*) echo "YTT|5|5|NA|NA|7|7"; printf '#EXTM3U\n#EXTINF:4,\nhttps://stream.example/0.mp4?token=SECRETCODE\n' > "$dir/audio.mp4" ;;
   *slow*)
@@ -1030,10 +1033,16 @@ fn an_episode_with_video_is_listened_to_from_its_stream() {
             audio.contains("--abort-on-unavailable-fragments"),
             "{audio}"
         );
+        // Whatever the owner's own yt-dlp settings are, its count of the
+        // pieces has to be there to read.
+        assert!(
+            audio.contains("--progress --progress-delta 0 --downloader m3u8:native "),
+            "{audio}"
+        );
         // Only sound, whatever there is with pictures, and in English if it's
         // dubbed: the speech model knows nothing else.
         assert!(
-            audio.contains("-f ba[language^=?en]/ba/b[vcodec=?none][height<=?0] "),
+            audio.contains("-f ba[language^=?en]/ba/b[vcodec=?none][height<=?0][tbr<=?0] "),
             "{audio}"
         );
         assert_no_code(&ran);
@@ -1140,6 +1149,31 @@ fn a_streams_address_is_not_repeated() {
     assert_no_code(&ran);
 }
 
+/// So can what's said when the episode is looked up.
+#[test]
+fn a_streams_address_is_not_repeated_from_a_lookup() {
+    let ran = run(&["https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000001"]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(said.contains("yt-dlp couldn't read that link"), "{said}");
+    assert!(said.contains("'https://stream.example/…'"), "{said}");
+    assert_no_code(&ran);
+}
+
+/// A web page where the stream should be isn't a link that has no video: the
+/// link was fine.
+#[test]
+fn a_page_in_a_streams_place_does_not_blame_the_link() {
+    let ran = run(&["https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000002"]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.contains("✗ Couldn't download the audio: Unsupported URL: https://stream.example/…\n"),
+        "{said}"
+    );
+    assert_no_code(&ran);
+}
+
 /// Transclip doesn't download the pictures to get at the sound.
 #[test]
 fn a_stream_with_no_sound_of_its_own_is_said_so() {
@@ -1148,7 +1182,7 @@ fn a_stream_with_no_sound_of_its_own_is_said_so() {
     let said = ran.said();
     assert!(
         said.ends_with(
-            "✗ That podcast only gives the episode's sound together with its video, which Transclip doesn't download.\n"
+            "✗ That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.\n"
         ),
         "{said}"
     );
