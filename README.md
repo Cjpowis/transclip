@@ -4,7 +4,7 @@ Get the full transcript of a YouTube or Facebook video, or an Apple Podcasts
 episode, onto your clipboard, ready to paste into ChatGPT, your notes, or
 anywhere else.
 
-**Early preview, version 0.5.** For Macs with Apple Silicon (M1 or later) and
+**Early preview, version 0.6.** For Macs with Apple Silicon (M1 or later) and
 macOS 13.4 or newer. Free and open source.
 
 ## What it runs on
@@ -38,7 +38,7 @@ macOS 13.4 or newer. Free and open source.
    NVIDIA's speech model (about 650 MB), so it's ready for the first video
    that needs it.
 
-Already have Transclip? `brew upgrade transclip` gets 0.5. Coming from 0.2,
+Already have Transclip? `brew upgrade transclip` gets 0.6. Coming from 0.2,
 also run `transclip --delete-model` to free the 650 MB it downloaded.
 
 ## Use
