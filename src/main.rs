@@ -1376,6 +1376,10 @@ fn look_up(link: &str, show: &Show) -> Result<Looked> {
         .or(info.series.as_deref())
         .map(text::strip_controls);
     let site = Site::of_video(info.extractor_key.as_deref(), &url, link);
+    let podcast = site == Site::Known(Platform::ApplePodcasts);
+    if podcast && ytdlp::episode_sound(&answer) == ytdlp::EpisodeSound::ForSubscribers {
+        return Err(plain(ytdlp::EPISODE_WITHOUT_SOUND));
+    }
     let untitled = format!("Untitled {}", site.noun());
     let title = info.title.as_deref().unwrap_or(&untitled);
     let title = match site {
@@ -1549,6 +1553,15 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     let origin = match std::fs::write(&lookup_file, lookup) {
         Ok(()) => ytdlp::Origin::Lookup(&lookup_file),
         Err(_) => ytdlp::Origin::Link(url),
+    };
+    let stream_file = tmp.path().join("stream");
+    let origin = if *site == Site::Known(Platform::ApplePodcasts)
+        && let ytdlp::EpisodeSound::Stream(address) = ytdlp::episode_sound(lookup)
+    {
+        std::fs::write(&stream_file, address).context("couldn't save where the episode is")?;
+        ytdlp::Origin::Stream(&stream_file)
+    } else {
+        origin
     };
 
     // The language to look for first: as asked, or this computer's own.
@@ -2108,7 +2121,13 @@ fn transcribe_audio(
             ));
             show.progress(Stage::Audio, None, "refused, trying again");
             show.wait(Duration::from_secs(3))?;
-            ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show, site)?
+            // A stream's list is read afresh as it is, and the links that
+            // expire are in that.
+            let again = match origin {
+                ytdlp::Origin::Stream(_) => origin,
+                _ => ytdlp::Origin::Link(url),
+            };
+            ytdlp::download_audio(again, dir, show, site)?
         }
         other => other?,
     };

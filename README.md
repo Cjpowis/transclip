@@ -88,7 +88,8 @@ only.
 For step 3 Transclip downloads as little as it can without losing words: on
 YouTube a small track of only sound, and on Facebook the same when there is
 one, or else the smaller of Facebook's two video files when its sound is just
-as good (often a tenth of the size), and the larger only when it isn't.
+as good (often a tenth of the size), and the larger only when it isn't. For a
+podcast that also has video, it downloads just the sound.
 
 If the captions or the automatic transcript fail to download, Transclip tries
 once more a few seconds later. If that fails too, it says why and goes on to
