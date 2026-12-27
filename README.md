@@ -76,14 +76,29 @@ Transclip takes the first of these that works:
 3. **Transcribing the audio on your Mac** with NVIDIA's speech model
    (English only). A 15-minute video takes about 30 seconds.
 
-A podcast episode always goes straight to step 3, as Transclip can only get
-its sound. So podcasts work in English only, and an hour-long episode takes
-about two minutes. Apple Podcasts doesn't say what language an episode is in,
-so Transclip gives the warning below each time.
+For a podcast episode there are two places:
 
-Want a fresh transcript made on your Mac? Use `transclip -t` to skip the
-site's captions and automatic transcript and go straight to step 3. English
-only.
+1. **The publisher's transcript**, if the podcast has published one with the
+   episode. Nothing is downloaded but the words, so it takes a second or two,
+   in any language. If it says who's speaking, so does your transcript.
+2. **Transcribing the audio on your Mac**, as above. An hour-long episode takes
+   about two minutes.
+
+To find the publisher's transcript, Transclip asks Apple's public podcast
+directory where the podcast's feed is, and then reads the feed from the
+podcast's own server. It checks what it gets before using it. If the transcript
+is empty, stops partway through the episode, has times that can't be right, is
+only a summary, or is in a format Transclip can't use, it says so in a line and
+transcribes the episode on your Mac instead. Most podcasts don't publish one.
+It never uses the transcripts Apple makes itself.
+
+The transcript is the podcast's language if there's a choice, or the one you
+ask for with `--lang`.
+
+Want a fresh transcript made on your Mac? Use `transclip -t` to skip
+everything else and go straight to transcribing the audio. English only. For a
+podcast, neither Apple's directory nor the podcast's feed is asked for anything
+then.
 
 For step 3 Transclip downloads as little as it can without losing words: on
 YouTube a small track of only sound, and on Facebook the same when there is
@@ -101,13 +116,15 @@ languages still try captions, since step 3 is English only.)
 
 The speech model only understands English. For a video YouTube says is in
 another language, Transclip uses YouTube's own transcript, or says there isn't
-one. YouTube often doesn't say, and Facebook never does, and then Transclip
-warns you that a video that isn't in English comes out as nonsense. So does a
-part in another language, such as an interview in an English video, and that
-has no warning. The warning is on the transcript screen, under the speech
-model's name, and there again when you open the transcript from your History.
-On a short screen it's on the top edge of the transcript's box instead, unless
-the screen is too narrow for that as well.
+one. If a podcast says it's in another language and has no transcript of its
+own, Transclip warns you and transcribes it anyway, as podcasts sometimes get
+that wrong. YouTube often doesn't say, Facebook never does, nor do some
+podcasts, and then Transclip warns you that anything not in English comes out
+as nonsense. So does a part in another language, such as an interview in an
+English video, and that has no warning. The warning is on the transcript
+screen, under the speech model's name, and there again when you open the
+transcript from your History. On a short screen it's on the top edge of the
+transcript's box instead, unless the screen is too narrow for that as well.
 
 A Facebook video's own automatic transcript is made from what's said, so
 Transclip uses it whatever its language, before transcribing on your Mac.
@@ -241,6 +258,10 @@ And five messages on standard error changed:
 - A line warns, before transcribing, when YouTube doesn't say what language the
   video is in.
 
+Since 0.7, a podcast episode's text is the publisher's transcript if there's a
+good one, and a line says why if it isn't used. Add `-t` to always have the
+episode transcribed on your Mac.
+
 ## Keep yt-dlp up to date
 
 YouTube, Facebook and Apple Podcasts change often, and yt-dlp keeps up within days. If a video
@@ -265,6 +286,10 @@ own yt-dlp settings (`~/.config/yt-dlp/config`) still apply.
   anyone can watch without an account. For one that's deleted, private, for
   signed-in people only or age-restricted, it says so in one plain line.
 - Podcast episodes only for a show's subscribers can't be transcribed.
+- A podcast's feed can be on any server, so Transclip only opens secure
+  addresses on the public internet, never one on your own network. If your Mac
+  uses a proxy it can't check that, so it leaves the feed alone and transcribes
+  the episode on your Mac.
 - A Facebook video's title is shown without the view and reaction counts
   Facebook puts in front of it, and the link copied, saved and kept in your
   History is without what Facebook adds to follow who shared it. So is an Apple

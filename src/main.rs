@@ -147,15 +147,15 @@ pub(crate) fn say(message: String) {
 ///
 /// Tries, in order: the video's own captions, the site's automatic
 /// transcript (if it's punctuated), then transcribing the audio on this
-/// computer with NVIDIA Parakeet, which is how every podcast episode is
-/// done. The transcript is copied to your clipboard (over SSH too, through
-/// your terminal app) and shown in a scrollable viewer. Finished
-/// transcripts are kept in a history on this computer once you say yes to
-/// that, which is asked the first time `transclip` is run on its own.
-/// Nothing else is kept on disk but the speech model, what's chosen in
-/// Options (O on the home screen), the last error message, and a note of
-/// when to try captions again if YouTube says they were asked for too
-/// often.
+/// computer with NVIDIA Parakeet. For a podcast episode, the transcript its
+/// publisher lists in the podcast's feed, then the same. The transcript is
+/// copied to your clipboard (over SSH too, through your terminal app) and
+/// shown in a scrollable viewer. Finished transcripts are kept in a history
+/// on this computer once you say yes to that, which is asked the first time
+/// `transclip` is run on its own. Nothing else is kept on disk but the
+/// speech model, what's chosen in Options (O on the home screen), the last
+/// error message, and a note of when to try captions again if YouTube says
+/// they were asked for too often.
 #[derive(Parser, Debug)]
 #[command(name = "transclip", version, about, long_about)]
 struct Args {
@@ -163,12 +163,12 @@ struct Args {
     url: Option<String>,
 
     /// Caption language to look for first, like fr or de (default: this
-    /// computer's language)
+    /// computer's language, or the podcast's own)
     #[arg(long, value_name = "CODE")]
     lang: Option<String>,
 
-    /// Skip the site's captions and transcript and always transcribe on
-    /// this computer (English only)
+    /// Skip the site's captions and transcript, or a podcast's own, and
+    /// always transcribe on this computer (English only)
     #[arg(short, long)]
     transcribe: bool,
 
@@ -1545,9 +1545,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     let kind = ytdlp::Captions::for_site(site);
     let auto_name = site.automatic_transcript();
     let noun = site.noun();
+    let podcast = site.is_podcasts();
     // The Mac's speech model only understands English. Set when yt-dlp says
-    // the video is in another language.
-    let other_lang = info.language.clone().filter(|l| !is_english(l));
+    // the video is in another language. Podcasts are often wrong about theirs,
+    // so that's only warned about.
+    let other_lang = info.language.clone().filter(|l| !podcast && !is_english(l));
 
     // Everything downloaded goes in here and is deleted when we finish, or
     // by the cleanup handler if the run is interrupted.
@@ -1584,7 +1586,6 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             "YouTube recently said captions were asked for too often. Try again in {mins} min."
         )));
     }
-    let podcast = site.is_podcasts();
     let skip_captions = here || paused.is_some() || podcast;
     let mut refused = false;
     // How each place the words can come from went, for the transcript screen.
@@ -1601,21 +1602,17 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         found = published.words;
         under = Some(published.under);
         language = language.or(published.language);
-    } else if podcast {
-        // Nobody is asked, and there's nothing to say about it.
-    } else if here {
-        show.note(&format!(
-            "Skipping {}'s captions and transcript, as asked",
-            site.called()
-        ));
-    } else if let Some(mins) = paused {
-        show.note(&format!(
-            "YouTube recently said captions were asked for too often, so transcribing on {HERE} (captions again in {mins} min)"
-        ));
-    }
-    if podcast && !here {
-        // Done already.
     } else if skip_captions {
+        if let Some(mins) = paused {
+            show.note(&format!(
+                "YouTube recently said captions were asked for too often, so transcribing on {HERE} (captions again in {mins} min)"
+            ));
+        } else if !podcast {
+            show.note(&format!(
+                "Skipping {}'s captions and transcript, as asked",
+                site.called()
+            ));
+        }
         let skipped = Outcome::Nothing(if here { "skipped" } else { "paused" });
         tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
         tell(&mut trail, show, Which::Auto, skipped, Said::Quiet);
