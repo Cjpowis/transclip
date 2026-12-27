@@ -149,8 +149,15 @@ fn look_with(get: Get, over: Over, feed: &str, wanted: &Wanted, lang: Option<&st
     let own = language(feed.language.as_deref());
     let words = match feed::find(&feed.episodes, wanted) {
         Match::One(i) => {
-            let listed = &feed.episodes[i].transcripts;
-            best((get, over), listed, wanted.length, lang, own.as_deref())
+            let episode = &feed.episodes[i];
+            let length = wanted.length.or(episode.length);
+            best(
+                (get, over),
+                &episode.transcripts,
+                length,
+                lang,
+                own.as_deref(),
+            )
         }
         Match::NotThere => Err(Why::NotInFeed),
         Match::Unsure => Err(Why::Unsure),
@@ -873,6 +880,28 @@ mod tests {
         let other = feed(&(tag(VTT, "text/vtt", "en") + &tag(SRT, "application/srt", "de")));
         let net = Net::of(&[(FEED, Ok(&other)), (VTT, Ok(&cut)), (SRT, Ok(&good))]);
         assert!(net.look(None).words.is_err());
+    }
+
+    /// yt-dlp doesn't always know it, and the feed usually does.
+    #[test]
+    fn the_feeds_length_is_gone_by_when_there_is_no_other() {
+        let listed = tag(VTT, "text/vtt", "");
+        let cut = captions(3000, 1200.0);
+        let stops = |feed: &str, length: Option<f64>| {
+            let net = Net::of(&[(FEED, Ok(feed)), (VTT, Ok(&cut))]);
+            let wanted = Wanted { length, ..wanted() };
+            look_with(&|a, m| net.get(a, m), &|| false, FEED, &wanted, None).words
+        };
+        let itunes = r#"<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd""#;
+        let timed = feed(&(listed.clone() + "<itunes:duration>1:00:00</itunes:duration>"));
+        let timed = timed.replace("<rss", itunes);
+        let why = Why::Incomplete {
+            at: 1200.0,
+            of: 3600.0,
+        };
+        assert_eq!(stops(&timed, None).unwrap_err(), why);
+        // Nobody knows.
+        assert!(stops(&feed(&listed), None).is_ok());
     }
 
     /// A feed can list any number, at anyone's address.
