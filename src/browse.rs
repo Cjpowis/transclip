@@ -1364,6 +1364,12 @@ impl Browse {
             Some(model) => format!(" · {model}"),
             None => String::new(),
         };
+        // As long as that leaves enough of the name to know it by.
+        const NAME: usize = 10;
+        let by = match Span::raw(by.as_str()).width() + NAME {
+            wide if wide > room => String::new(),
+            _ => by,
+        };
         let by_w = Span::raw(by.as_str()).width();
         let mut title = crate::home::shown_title(l);
         if by_w > 0 && Span::raw(title.as_str()).width() + by_w > room {
@@ -2019,6 +2025,17 @@ mod tests {
             }
             let arches = screen.iter().find(|r| r.contains("Arches")).unwrap();
             assert!(!arches.contains("Parakeet"), "{arches}");
+        }
+        // Where there's no room for it, its name and the time come first.
+        press(&mut browse, &history, KeyCode::Left);
+        for width in [40, 46] {
+            let screen = rows(&mut browse, &history, width, 30);
+            for name in ["12: Noir", "1066: Wh"] {
+                let row = screen.iter().find(|r| r.contains(name));
+                let row = row.unwrap_or_else(|| panic!("{name} at {width}: {screen:#?}"));
+                let time = row.trim_end_matches([' ', '│']).rsplit(' ').next().unwrap();
+                assert!(time.len() == 5 && time.contains(':'), "{width}: {row}");
+            }
         }
     }
 

@@ -166,9 +166,28 @@ pub fn published(raw: &str) -> Result<Vec<Timed>> {
     let mut out = Read::default();
     // Who says each of `out.said`.
     let mut by: Vec<Option<String>> = Vec::new();
+    let mut last = None;
     for (start, end, lines) in in_order(raw)? {
         for (who, lines) in by_voice(&lines) {
-            out.add((start, end, plain(lines.into_iter())));
+            // Another person's words aren't these drawn again.
+            if who != last {
+                out.last_lines.clear();
+                last.clone_from(&who);
+            }
+            let new = out.add((start, end, plain(lines.into_iter())));
+            // Two people's lines in one caption, by the names in the words.
+            if who.is_none() && new > 1 {
+                let parts = at_names(&out.last_lines[out.last_lines.len() - new..]);
+                if parts.len() > 1 {
+                    out.said.pop();
+                    out.said.extend(parts.into_iter().map(|text| Timed {
+                        start,
+                        end,
+                        text,
+                        turn: false,
+                    }));
+                }
+            }
             // Unless it was only drawn again.
             by.resize(out.said.len(), who);
         }
@@ -180,9 +199,10 @@ pub fn published(raw: &str) -> Result<Vec<Timed>> {
             mark_labels(&mut said, &labels);
             return Ok(said);
         }
-        // The same as a tag, then: it's said once a turn, not each time.
+        // The same as a tag, then: it's said once a turn, not each time. Even
+        // someone heard only once.
         for (it, who) in said.iter_mut().zip(&mut by) {
-            if let Some(name) = label(&it.text).filter(|name| labels.contains(*name)) {
+            if let Some(name) = label(&it.text) {
                 *who = Some(name.to_string());
                 it.text = it.text[name.len() + 1..].trim_start().to_string();
             }
@@ -194,7 +214,11 @@ pub fn published(raw: &str) -> Result<Vec<Timed>> {
     }
     let mut last = None;
     for (it, who) in said.iter_mut().zip(&by) {
-        let Some(who) = who else { continue };
+        let Some(who) = who else {
+            // Nobody knows who, so whoever's next is named again.
+            last = None;
+            continue;
+        };
         if last == Some(who) {
             continue;
         }
@@ -289,8 +313,23 @@ fn labels(said: &[Timed]) -> HashSet<String> {
     often.map(|(name, _)| name.to_string()).collect()
 }
 
-/// Whether most of them come again while the same person is still speaking, not
-/// just where the speaker changes.
+/// The new lines of a caption, taken apart where one starts with a name.
+fn at_names(lines: &[String]) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in lines {
+        match parts.last_mut() {
+            Some(part) if label(line).is_none() => {
+                part.push(' ');
+                part.push_str(line);
+            }
+            _ => parts.push(line.clone()),
+        }
+    }
+    parts
+}
+
+/// Whether most captions have one, and most of those come again while the same
+/// person is still speaking, not just where the speaker changes.
 fn on_every_caption(said: &[Timed], labels: &HashSet<String>) -> bool {
     let named: Vec<&str> = said
         .iter()
@@ -298,7 +337,7 @@ fn on_every_caption(said: &[Timed], labels: &HashSet<String>) -> bool {
         .filter(|name| labels.contains(*name))
         .collect();
     let again = named.windows(2).filter(|two| two[0] == two[1]).count();
-    again * 2 > named.len()
+    again * 2 > named.len() && named.len() * 2 > said.len()
 }
 
 /// Mark where the speaker changes, by the names in the words, which stay as
@@ -327,10 +366,11 @@ struct Read {
 }
 
 impl Read {
-    /// The next cue: when it starts and ends, and the lines it shows.
-    fn add(&mut self, (start, end, shown): (f32, f32, Vec<String>)) {
+    /// The next cue: when it starts and ends, and the lines it shows. Returns
+    /// how many of them, at the end, are new.
+    fn add(&mut self, (start, end, shown): (f32, f32, Vec<String>)) -> usize {
         if shown.is_empty() {
-            return;
+            return 0;
         }
         // Drawn again, over the top of the last: the same lines, whatever of
         // them was new then.
@@ -339,7 +379,7 @@ impl Read {
             && start < last.end
         {
             last.end = last.end.max(end);
-            return;
+            return 0;
         }
         // Captions that roll up: the line or two still showing from the last
         // cue, and under them the new one. Only what's new is said.
@@ -363,6 +403,7 @@ impl Read {
             text,
             turn: false,
         });
+        self.last_lines.len() - again
     }
 }
 
@@ -1077,6 +1118,108 @@ mod tests {
             assert_eq!(label(not), None, "{not}");
         }
         assert_eq!(label("Jim O'Brien: x"), Some("Jim O'Brien"));
+    }
+
+    /// Where names are on every caption, someone heard once or twice is a
+    /// speaker too, and whoever speaks after them is named again.
+    #[test]
+    fn nobody_is_given_another_persons_words() {
+        assert_eq!(
+            spoken(&[
+                "Ann: One.",
+                "Ann: Two.",
+                "Ann: Three.",
+                "Bob: No.",
+                "Ann: Yes."
+            ]),
+            ["Ann: One. Two. Three.", "Bob: No.", "Ann: Yes."]
+        );
+        let nobody = [
+            "Speaker 1: One.",
+            "Speaker 1: Two.",
+            "Speaker 1: Three.",
+            "Speaker 2: No.",
+            "Speaker 1: Yes.",
+        ];
+        assert_eq!(
+            spoken(&nobody),
+            [
+                "Speaker 1: One. Two. Three.",
+                "Speaker 2: No.",
+                "Speaker 1: Yes."
+            ]
+        );
+        // Two in one caption.
+        assert_eq!(
+            spoken(&[
+                "ANN: One.",
+                "ANN: Two.",
+                "ANN: Three.",
+                "ANN: Four.\nBOB: No.",
+                "ANN: Yes."
+            ]),
+            ["ANN: One. Two. Three. Four.", "BOB: No.", "ANN: Yes."]
+        );
+        // One nobody's named on, so the next is named again.
+        assert_eq!(
+            spoken(&[
+                "Ann: One.",
+                "Ann: Two.",
+                "Ann: Three.",
+                "What?",
+                "Ann: Yes."
+            ]),
+            ["Ann: One. Two. Three. What?", "Ann: Yes."]
+        );
+    }
+
+    /// "Question:" three times in a long talk isn't a name on every caption.
+    #[test]
+    fn a_word_that_only_looks_like_a_name_stays_where_it_is() {
+        let mut lines: Vec<String> = (0..30).map(|i| format!("words {i}")).collect();
+        for i in [3, 12, 21] {
+            lines[i] = format!("Question: when? {i}");
+        }
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let all = spoken(&lines).join(" ");
+        assert_eq!(all.matches("Question: when?").count(), 3, "{all}");
+        // Only the questions of an interview are marked.
+        let interview = [
+            "Q: One?",
+            "First.",
+            "Q: Two?",
+            "Second.",
+            "Q: Three?",
+            "Third.",
+        ];
+        let all = spoken(&interview).join(" ");
+        assert_eq!(all, "Q: One? First. Q: Two? Second. Q: Three? Third.");
+    }
+
+    /// Two people can say the same. Only the same person's words can have been
+    /// drawn again, or rolled up.
+    #[test]
+    fn the_same_words_from_someone_else_are_kept() {
+        let said = |cues: &str| paragraphs(&format!("WEBVTT\n\n{cues}"));
+        assert_eq!(
+            said("00:01.000 --> 00:03.000\n<v Ann>Yes.</v>\n<v Bob>Yes.</v>\n"),
+            ["Ann: Yes.", "Bob: Yes."]
+        );
+        assert_eq!(
+            said("00:01.000 --> 00:03.000\n<v Ann>Yes.\n\n00:02.000 --> 00:04.000\n<v Bob>Yes.\n"),
+            ["Ann: Yes.", "Bob: Yes."]
+        );
+        assert_eq!(
+            said(
+                "00:01.000 --> 00:03.000\n<v Ann>Sure.\n\n00:03.000 --> 00:04.000\n<v Bob>Sure.\nOkay.\n"
+            ),
+            ["Ann: Sure.", "Bob: Sure. Okay."]
+        );
+        // The same person's are still said once.
+        assert_eq!(
+            said("00:01.000 --> 00:03.000\n<v Ann>Yes.\n\n00:02.000 --> 00:04.000\n<v Ann>Yes.\n"),
+            ["Yes."].map(|w| format!("Ann: {w}"))
+        );
     }
 
     /// Over half the podcasts that write names in the words put one on every

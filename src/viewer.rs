@@ -1628,6 +1628,21 @@ mod tests {
         assert!(s.contains(long), "{s}");
         let s = screen_with(&t, trail, None, Some("de"), 59);
         assert!(s.contains("! It's in 'de'; English-only model"), "{s}");
+        // On the edge of the transcript's box, on a short screen.
+        let opts = Options {
+            text_only: false,
+            timestamps: false,
+            trail,
+            transcribed_in: None,
+            save_dir: None,
+            saved: None,
+            unknown_language: false,
+            other_language: Some("de".into()),
+            under: None,
+        };
+        let s = screen_of(&t, opts, 80, 12, false);
+        assert!(s.contains("! not in English"), "{s}");
+        assert!(!s.contains("The podcast says"), "{s}");
     }
 
     #[test]

@@ -9,14 +9,15 @@
   stops partway, is only a summary, or has times that don't fit the episode.
   Transclip then says why and transcribes the episode on your Mac, as before.
   - To find it, Transclip asks Apple's public podcast directory and the
-    podcast's own server. `transclip -t`, or "This computer" in Options, still
-    asks neither.
-  - `--print` uses it too, so a script that wants every episode transcribed on
-    your Mac needs `-t`.
+    podcast's own server. `transclip -t` still asks neither, nor does "This
+    computer" in Options.
+  - `--print` uses it too, and doesn't go by Options, so a script that wants
+    every episode transcribed on your Mac needs `-t`.
   - History says which copies are the publisher's and which are Parakeet's, and
     pasting an episode you have offers both.
 - **Podcasts in other languages.** If a podcast says it isn't in English and has
-  no transcript of its own, Transclip warns you before transcribing it.
+  no transcript of its own, Transclip still transcribes it, and warns you that
+  the speech model only understands English.
 - **Clearer words for transcripts made on your Mac.** Every screen now says
   "Transcribed locally by Parakeet", not "Listening on this Mac".
 

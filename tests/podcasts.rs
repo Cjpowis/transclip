@@ -26,7 +26,9 @@ const YT_DLP: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/asked"
 case " $* " in
 *" --version "*) date +%Y.%m.%d; exit ;;
-*" -J "*) echo '{"id":"9000000000012","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/gb/podcast/x/id77?i=9000000000012","title":"12: The Lighthouse Keeper","series":"Harbour Lights Radio","duration":600,"timestamp":1797321600,"url":"https://audio.site.com/12.mp3","format_id":"0","vcodec":"none"}'; exit ;;
+*" -J "*) if [ -e "$HOME/instead" ]; then exec 3>&1; exec > "$HOME/answer"; fi; echo '{"id":"9000000000012","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/gb/podcast/x/id77?i=9000000000012","title":"12: The Lighthouse Keeper","series":"Harbour Lights Radio","duration":600,"timestamp":1797321600,"url":"https://audio.site.com/12.mp3","format_id":"0","vcodec":"none"}'
+  if [ -e "$HOME/instead" ]; then sed -f "$HOME/instead" "$HOME/answer" >&3; fi
+  exit ;;
 esac
 echo asked >> "$HOME/audio"
 echo "ERROR: unable to download video data: HTTP Error 500: Internal Server Error" >&2
@@ -213,7 +215,7 @@ fn each_reason_is_said_and_then_it_is_transcribed_locally() {
             web.put(VTT, &file);
         })
     };
-    let cases: [(&str, SetUp); 12] = [
+    let cases: [(&str, SetUp); 14] = [
         (
             "• Publisher's transcript: none. This podcast doesn't list one for this episode.",
             Box::new(|web| publish(web, ENGLISH, "")),
@@ -252,8 +254,27 @@ fn each_reason_is_said_and_then_it_is_transcribed_locally() {
             "! Publisher's transcript: not in feed. This episode isn't in the podcast's public feed.",
             Box::new(|web| {
                 publish(web, ENGLISH, "");
-                web.put(FEED, &feed(ENGLISH, "").replace("12", "11"));
+                let whole = feed(ENGLISH, "");
+                let (before, _) = whole.split_once("<item><title>12:").unwrap();
+                web.put(FEED, &format!("{before}</channel></rss>"));
             }),
+        ),
+        (
+            "! Publisher's transcript: no clear match. Transclip couldn't be sure which episode in the feed this is.",
+            Box::new(|web| {
+                publish(web, ENGLISH, "");
+                let renamed = feed(ENGLISH, "").replace("12: The Lighthouse Keeper", "A Light");
+                web.put(FEED, &renamed.replace("12.mp3", "a-light.mp3"));
+            }),
+        ),
+        (
+            "! Publisher's transcript: incomplete. It only starts at 2:00, so it wasn't used.",
+            with(
+                captions(10)
+                    .split_once("\n\n02:00.000")
+                    .map(|(_, end)| format!("WEBVTT\n\n02:00.000{end}"))
+                    .unwrap(),
+            ),
         ),
         (
             "! Publisher's transcript: couldn't check. The podcast's feed couldn't be read, so there may still be one.",
@@ -334,6 +355,26 @@ fn forced_local_transcription_asks_nobody_new() {
         home: run.home.path(),
     };
     assert!(web.asked().is_empty(), "{:?}", web.asked());
+}
+
+/// A link needn't say which show it's from. Then nobody can be asked, and that
+/// isn't Apple not knowing.
+#[test]
+fn a_link_without_its_show_and_a_length_of_nothing_are_no_trouble() {
+    let without = |web: &Web, from: &str, to: &str| {
+        publish_a_good_one(web);
+        std::fs::write(web.home.join("instead"), format!("s|{from}|{to}|g")).unwrap();
+    };
+    let ran = run(&[], |web| without(web, "/id77", ""));
+    let line = "! Publisher's transcript: couldn't check. The podcast's feed couldn't be read, so there may still be one.\n";
+    assert!(ran.said.contains(line), "{}", ran.said);
+    assert!(ran.web().asked().is_empty());
+    // Some say it's 0 long when they don't know.
+    let mut run = on_screen(|web| without(web, "\"duration\":600", "\"duration\":0"));
+    run.begin(&[], &[LINK]);
+    run.shows("Published by the podcast. Runs to 10:00. ");
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
 }
 
 /// The feed says what language it's in, which Apple Podcasts doesn't.
@@ -459,6 +500,50 @@ fn how_it_went_is_shown_on_the_screen() {
     run.send("q");
     run.ends();
     run.nothing_left(&pids);
+
+    // With -t nobody has looked, so it isn't said that there's none.
+    let mut run = on_screen(publish_a_good_one);
+    common::stand_in(run.bin.path(), "yt-dlp", &slow);
+    run.begin(&[], &["-t", LINK]);
+    let pids = run.pids();
+    run.shows("Downloading audio");
+    let s = now(&run);
+    let row = s
+        .lines()
+        .find(|l| l.contains("1 ✗ The publisher's transcript"))
+        .unwrap();
+    assert!(row.contains("skipped"), "{s}");
+    assert!(!s.contains("It stops at"), "{s}");
+    run.send("q");
+    run.ends();
+    run.nothing_left(&pids);
+}
+
+/// One transcribed here, of a podcast that says it's in German.
+#[test]
+fn one_opened_from_history_says_it_is_not_in_english() {
+    let mut run = on_screen(|_| {});
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.send(ESC);
+    run.ends();
+    let db = Connection::open(run.home.path().join(APP).join("transclip.db")).unwrap();
+    db.execute(
+        "INSERT INTO transcripts (video_id, link, title, transcribed_at, source, model,
+                                  words, transclip_version, body, video_language)
+         VALUES ('applepodcasts 9000000000012', ?1, '12: The Lighthouse Keeper',
+                 '2026-12-20T12:00:00Z', 'this_computer', 'parakeet-unified-en-0.6b-int8',
+                 2, '0.7.0', ?2, 'de')",
+        [LINK, r#"[{"para":{"start":0.0,"text":"Old words."}}]"#],
+    )
+    .unwrap();
+    run.begin(&[], &[]);
+    run.go(LINK);
+    run.shows("You already have this one:");
+    run.send("1");
+    run.shows("The podcast says it's in 'de'; the model only understands English");
+    run.send("q");
+    run.ends();
 }
 
 /// Kept as captions are, which every Transclip with a History can read.

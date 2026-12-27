@@ -175,6 +175,10 @@ pub fn question(
         let right = match (place, &listening) {
             (Place::Here, Listening::Same) if !now.has_model => "650 MB first",
             (Place::Here, Listening::NotYet) => "650 MB first",
+            // A podcast is transcribed whatever language it says it's in.
+            (Place::Here, Listening::Cannot) if site.is_podcasts() && !now.has_model => {
+                "650 MB first"
+            }
             _ if place == copy.place && !several => "last time",
             (Place::Here, Listening::Cannot) => "English only",
             _ if looked && copy.had_nothing.contains(&place) => "none before",
@@ -435,9 +439,13 @@ mod tests {
     }
 
     fn ask_of_an_episode(copies: &[Copy]) -> (Question, Vec<Choice>) {
+        ask_of_an_episode_now(copies, NOW)
+    }
+
+    fn ask_of_an_episode_now(copies: &[Copy], now: Now) -> (Question, Vec<Choice>) {
         let podcasts = Site::Known(crate::platform::Platform::ApplePodcasts);
         let link = "https://podcasts.apple.com/gb/podcast/x/id77?i=12";
-        question(copies, link, &podcasts, NOW, true).unwrap()
+        question(copies, link, &podcasts, now, true).unwrap()
     }
 
     #[test]
@@ -468,6 +476,16 @@ mod tests {
         );
         for not in ["captions", "automatic", "The video's"] {
             assert!(!all.contains(not), "{not}: {all}");
+        }
+        // One in another language is still transcribed, after the download.
+        let german = Copy {
+            language: Some("de".into()),
+            ..one(Place::Captions)
+        };
+        for (has_model, right) in [(true, "English only"), (false, "650 MB first")] {
+            let now = Now { has_model, ..NOW };
+            let (question, _) = ask_of_an_episode_now(std::slice::from_ref(&german), now);
+            assert_eq!(question.answers[1].1, right);
         }
         // With several, each says which it is.
         let copies = [

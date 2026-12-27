@@ -1859,7 +1859,8 @@ fn publishers(
         stop: &stop,
     };
     let (released, sound) = ytdlp::released_and_address(&looked.answer);
-    let length = looked.info.duration;
+    // Some say 0 for one they don't know.
+    let length = looked.info.duration.filter(|l| *l > 0.0);
     let wanted = feed::Wanted {
         title: looked.title.clone(),
         released,
@@ -1867,7 +1868,7 @@ fn publishers(
         length,
     };
     let answer = links::show_of(&looked.url)
-        .ok_or(publisher::Why::NoFeed)
+        .ok_or(publisher::Why::FeedUnread)
         .and_then(|(id, country)| publisher::apples_feed(id, &country, &ask))
         .map_or_else(
             |why| publisher::Answer {

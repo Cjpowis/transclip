@@ -216,7 +216,7 @@ so.
 | --- | --- |
 | `-t`, `--transcribe` | Skip the site's text and always transcribe on your Mac |
 | `-p`, `--print` | Print the transcript instead of showing it on screen |
-| `--lang CODE` | Caption language to look for first, like `fr` (default: your Mac's language) |
+| `--lang CODE` | Caption language to look for first, like `fr` (default: your Mac's language, or the podcast's own) |
 | `--no-copy` | Don't copy to the clipboard |
 | `--text-only` | Leave the title and link off the copied text |
 | `--timestamps` | Put the time each paragraph starts, like `[12:40]`, in front of it |
