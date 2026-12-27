@@ -177,7 +177,7 @@ fn pasting_a_video_you_have_asks_first() {
     run.go("https://youtu.be/quickvideo_?si=x");
     run.shows(HAVE_IT);
     run.shows("Last time: the video's own captions, ");
-    run.shows("2  Again, listening on this");
+    run.shows("2  Again, locally with Parakeet");
     run.shows("4  Again, the video's own captions");
     run.send(ESC);
     run.shows("NAME OF VIDEO");

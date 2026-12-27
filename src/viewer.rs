@@ -28,7 +28,8 @@ use crate::look::{
 use crate::platform::{Site, capitalised};
 use crate::progress::{CROSS, SPINNER, TICK};
 
-use crate::show::{Going, Live, SourceState, Stage, StageState};
+use crate::show::{Going, Live, SourceState, Stage, StageState, Which};
+use crate::transcribe::Tense;
 use crate::{Source, Transcript, cleanup, clipboard, save, text, transcribe, typing};
 
 /// The speech model on this Mac, as the VIDEO box names it.
@@ -798,9 +799,9 @@ fn stage_row(stage: Stage, state: &StageState, width: usize) -> Line<'static> {
 }
 
 /// The VIDEO box while the work goes on. One spinner at a time: on the title
-/// while the video is looked up, then on the place being tried. On "Listening
-/// on this Mac" it stays put while its stages tick by, the one being worked
-/// on marked ▸. `compact` leaves out the extras on a short screen.
+/// while the video is looked up, then on the place being tried. On
+/// "Transcribing locally" it stays put while its stages tick by, the one being
+/// worked on marked ▸. `compact` leaves out the extras on a short screen.
 fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<Line<'static>> {
     let spin = SPINNER[tick % SPINNER.len()];
     // The title and the channel get a line each, cut short if need be (the
@@ -843,11 +844,12 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         .position(|(_, s)| !matches!(s, StageState::Done(_)))
         .map_or(total, |i| i + 1);
     let auto = capitalised(&live.site.automatic_transcript());
-    let names = [
-        "The video's own captions",
-        auto.as_str(),
-        concat!("Listening on ", here!()),
-    ];
+    let here = transcribe::locally(match &live.sources[Which::Mac as usize] {
+        SourceState::Checking => Tense::Now,
+        SourceState::Done(Outcome::Used) => Tense::Done,
+        _ => Tense::Ahead,
+    });
+    let names = ["The video's own captions", auto.as_str(), here];
     // An episode's words only ever come from listening to it.
     let first = if live.site.gives_text() { 0 } else { 2 };
     let places = names.iter().zip(&live.sources).enumerate();
@@ -1011,10 +1013,14 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
         Source::Parakeet => None,
     };
     let auto = capitalised(&site.automatic_transcript());
+    let here = match trail.mac {
+        Outcome::Used => transcribe::made_locally(history.and_then(|h| h.model.as_deref())),
+        _ => transcribe::locally(Tense::Ahead).to_string(),
+    };
     let rows = [
         (1, "The video's own captions", trail.captions),
         (2, auto.as_str(), trail.auto),
-        (3, concat!("Listening on ", here!()), trail.mac),
+        (3, here.as_str(), trail.mac),
     ];
     // An episode's words only ever come from listening to it.
     let first = if site.gives_text() { 0 } else { 2 };
@@ -1428,7 +1434,7 @@ mod tests {
             "CREATING THE TRANSCRIPT",
             "1 ○ The video's own captions",
             "waiting",
-            concat!("3 ○ Listening on ", here!()),
+            "3 ○ Transcribe locally with Parakeet",
             "if needed",
             "q  Stop and quit",
         ] {
@@ -1543,7 +1549,7 @@ mod tests {
     fn listening_on_this_mac_shows_every_stage_and_one_spinner() {
         let s = working_screen(&listening(), 59, 40);
         for want in [
-            concat!("3 ", spin0!(), " Listening on ", here!()),
+            concat!("3 ", spin0!(), " Transcribing locally with Parakeet"),
             "step 3 of 5",
             "Model: NVIDIA Parakeet 0.6B, English",
             concat!(tick!(), " Downloaded audio"),
@@ -1574,7 +1580,7 @@ mod tests {
         // Only the sources whose result moved underneath add rows.
         let narrow = video_box_rows(&s);
         assert!(narrow <= wide + 3, "{s}");
-        let row = s.lines().find(|r| r.contains("Transcribing")).unwrap();
+        let row = s.lines().find(|r| r.contains("▸ Transcribing")).unwrap();
         assert!(row.contains("40%"), "{row:?}");
     }
 
@@ -1631,7 +1637,7 @@ mod tests {
             concat!("1 ", cross!(), " The video's own captions"),
             concat!("2 ", tick!(), " YouTube's automatic transcript (en)"),
             "USED",
-            concat!("3 – Listening on ", here!()),
+            "3 – Transcribe locally with Parakeet",
             "not needed",
             concat!(tick!(), " Copied to your clipboard"),
             "TRANSCRIPT",
@@ -1657,7 +1663,7 @@ mod tests {
         for want in [
             "CREATED USING",
             "no punctuation",
-            concat!("3 ", tick!(), " Listening on ", here!()),
+            concat!("3 ", tick!(), " Transcribed locally by Parakeet"),
             "Model: NVIDIA Parakeet 0.6B, English",
             "Transcribed 15:00 of audio in 0:30",
         ] {
@@ -1896,7 +1902,7 @@ mod tests {
             ] {
                 assert!(s.contains(want), "missing {want:?} in:\n{s}");
             }
-            for not in ["own captions", "Listening on", "Next match", "matches"] {
+            for not in ["own captions", "locally", "Next match", "matches"] {
                 assert!(!s.contains(not), "{not:?} in:\n{s}");
             }
         });
@@ -1931,7 +1937,10 @@ mod tests {
                 ] {
                     let (s, amber, _) = drawn(app, w, h);
                     let rows: Vec<&str> = s.lines().collect();
-                    let model = rows.iter().position(|r| r.contains("Parakeet")).unwrap();
+                    let model = rows
+                        .iter()
+                        .position(|r| r.contains("Parakeet 0.6B"))
+                        .unwrap();
                     assert!(rows[model + 1].contains(want), "{saved} {w}x{h}:\n{s}");
                     assert_eq!(s.matches('!').count(), 1, "{saved} {w}x{h}:\n{s}");
                     assert_eq!(
@@ -1986,7 +1995,7 @@ mod tests {
                     UNKNOWN_SHORT.replace(' ', ""),
                     "{saved} {h}:\n{s}"
                 );
-                assert!(!s.contains("Parakeet"), "{saved} {h}:\n{s}");
+                assert!(!s.contains("Parakeet 0.6B"), "{saved} {h}:\n{s}");
                 // Nothing else moved.
                 let rest = |s: &str| -> Vec<String> {
                     s.lines()
@@ -2034,7 +2043,7 @@ mod tests {
                 let top = s.lines().find(|r| r.contains("TRANSCRIPT")).unwrap();
                 assert_eq!(top.contains("of 4 matches"), matches, "{w}:\n{s}");
                 assert_eq!(top.contains(UNKNOWN_SHORT), warned, "{w}:\n{s}");
-                assert!(!s.contains("Parakeet"), "{w}:\n{s}");
+                assert!(!s.contains("Parakeet 0.6B"), "{w}:\n{s}");
                 if !warned {
                     assert!(!s.contains('!'), "{w}:\n{s}");
                     assert!(top.contains("1 of 4"), "{w}:\n{s}");
@@ -2067,13 +2076,18 @@ mod tests {
         one.with(|app| {
             app.opts.trail.auto = Outcome::NotNeeded;
             app.opts.trail.mac = Outcome::Used;
-            for (model, want) in [
-                (transcribe::MODEL, MODEL[0]),
-                ("an-older-model", "Model: an-older-model"),
+            for (model, want, by) in [
+                (transcribe::MODEL, MODEL[0], "locally by Parakeet"),
+                (
+                    "an-older-model",
+                    "Model: an-older-model",
+                    "locally by an-older-model",
+                ),
             ] {
                 app.from_history.as_mut().unwrap().model = Some(model.into());
                 let (s, _, _) = drawn(app, 59, 40);
                 assert!(s.contains(want), "{s}");
+                assert!(s.contains(by), "{s}");
                 assert!(s.contains("CREATED USING"), "{s}");
             }
         });

@@ -21,6 +21,43 @@ use crate::text::{Timed, ends_sentence};
 const MODEL_MB: f64 = 663.0;
 
 pub const MODEL: &str = "parakeet-unified-en-0.6b-int8";
+/// When transcribing here is spoken of: before it, during it or after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tense {
+    Ahead,
+    Now,
+    Done,
+}
+
+/// What transcribing on this computer is called, on every screen.
+pub fn locally(tense: Tense) -> &'static str {
+    match tense {
+        Tense::Ahead => "Transcribe locally with Parakeet",
+        Tense::Now => "Transcribing locally with Parakeet",
+        Tense::Done => "Transcribed locally by Parakeet",
+    }
+}
+
+/// The same, for a transcript in the history, by the speech model that made
+/// it: any but Parakeet by the name it was saved under.
+pub fn made_locally(model: Option<&str>) -> String {
+    match model {
+        Some(other) if !other.starts_with("parakeet") => {
+            format!("{BY}{}", crate::text::strip_controls(other))
+        }
+        _ => locally(Tense::Done).to_string(),
+    }
+}
+
+/// How `made_locally` starts, before the model.
+const BY: &str = "Transcribed locally by ";
+
+/// Just the model, of what `made_locally` says, for where there's little room.
+/// Anything else is as it was.
+pub fn just_the_model(made: &str) -> &str {
+    made.strip_prefix(BY).unwrap_or(made)
+}
+
 /// The model's repo at a fixed commit, so the files can't change under us.
 const BASE_URL: &str = "https://huggingface.co/bobNight/parakeet-unified-en-0.6b-onnx/resolve/09e9060322d99c5f070010724786e6ee090fd51d";
 /// (file in the repo, name parakeet-rs looks for, SHA-256 at that commit).
@@ -942,6 +979,37 @@ fn quiet_split(s: &[f32], target: usize, window: usize, frame: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcribing_here_is_named_by_when_it_happens() {
+        for (tense, words) in [
+            (Tense::Ahead, "Transcribe locally with Parakeet"),
+            (Tense::Now, "Transcribing locally with Parakeet"),
+            (Tense::Done, "Transcribed locally by Parakeet"),
+        ] {
+            assert_eq!(locally(tense), words);
+        }
+    }
+
+    /// A copy in the history can have been made by another model.
+    #[test]
+    fn another_model_is_named_as_it_was_saved() {
+        for (model, words) in [
+            (Some(MODEL), "Transcribed locally by Parakeet"),
+            (
+                Some("parakeet-something-newer"),
+                "Transcribed locally by Parakeet",
+            ),
+            (None, "Transcribed locally by Parakeet"),
+            (
+                Some("whisper-small"),
+                "Transcribed locally by whisper-small",
+            ),
+            (Some("whi\x1b[2Jsper"), "Transcribed locally by whi[2Jsper"),
+        ] {
+            assert_eq!(made_locally(model), words, "{model:?}");
+        }
+    }
 
     /// The real speech model, loaded and heard, twice in one run as the home
     /// screen does for one video after another, on six seconds of

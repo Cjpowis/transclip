@@ -23,6 +23,7 @@ use crate::look::{self, AMBER, ENTER, MUTED, RED, capped, cut, green, keys_on_ed
 use crate::progress::CROSS;
 use crate::settings::Settings;
 use crate::text;
+use crate::transcribe::just_the_model;
 use crate::typing::{Run, right_behind, typed};
 use crate::{cleanup, viewer};
 
@@ -1415,12 +1416,8 @@ impl Browse {
         span: usize,
     ) -> Line<'static> {
         let l = &kept.copies[c];
-        let what = format!(
-            "{}, {} {}",
-            kept.from.get(c).copied().unwrap_or("Captions"),
-            l.when.day.short(self.today),
-            l.when.clock()
-        );
+        let from = kept.from.get(c).map_or("Captions", String::as_str);
+        let when = format!("{} {}", l.when.day.short(self.today), l.when.clock());
         let words = format!("{} words", text::thousands(l.words));
         let tag = if oldest && !default { "oldest" } else { "" };
         let style = if chosen {
@@ -1437,7 +1434,11 @@ impl Browse {
         };
         // As wide as a video's row: the words, then the tag, at its end.
         let room = (span + 2).saturating_sub(18 + cols.lead + words.len());
-        let what = cut(&what, room);
+        let whole = format!("{from}, {when}");
+        let what = match Span::raw(whole.as_str()).width() <= room {
+            true => whole,
+            false => cut(&format!("{}, {when}", just_the_model(from)), room),
+        };
         let pad = room.saturating_sub(Span::raw(what.as_str()).width());
         let spans = vec![
             marker(chosen),
@@ -2168,9 +2169,18 @@ mod tests {
         let screen = rows(&mut browse, &history, 80, 24).join("\n");
         // The star is two wide, but Windows has only a narrow one.
         let star = if cfg!(windows) { "★" } else { "⭐" };
-        let default = format!("└ {star}  This computer, today");
+        let default = format!("└ {star}  Transcribed locally by Parakeet, today");
         assert!(screen.contains(&default), "{screen}");
         assert!(screen.contains("oldest"), "{screen}");
+        // On a phone it says less, and still when it was made.
+        let phone = rows(&mut browse, &history, 59, 24).join("\n");
+        let row = phone.lines().find(|l| l.contains(star)).unwrap();
+        assert!(
+            row.contains(&format!("└ {star}  Parakeet, today ")),
+            "{row}"
+        );
+        let clock = row.split("today ").nth(1).unwrap().split(' ').next();
+        assert_eq!(clock.unwrap().len(), 5, "{row}");
 
         // d on a video's own row says where to do it.
         typed_in(&mut browse, &history, "d");

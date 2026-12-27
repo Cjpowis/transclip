@@ -2026,18 +2026,20 @@ fn summary(got: &Got, notes: &[String]) -> String {
             show::site_of(&t.url).automatic_transcript(),
             l.trim_end_matches("-orig")
         ),
-        Source::Parakeet => match (got.transcribed_in, t.duration) {
-            (Some(took), Some(d)) => format!(
-                "Created on {HERE}: {} of audio in {}",
-                text::clock(d),
-                text::clock(took)
-            ),
-            (Some(took), None) => format!("Created on {HERE} in {}", text::clock(took)),
-            _ => format!("Created on {HERE}"),
-        },
+        Source::Parakeet => made_here(got.transcribed_in, t.duration),
     };
     lines.push_str(&format!("{GREEN}{TICK}{RESET} {from}\n"));
     lines
+}
+
+/// That it was transcribed here, and how long that took.
+fn made_here(took: Option<f64>, length: Option<f64>) -> String {
+    let made = transcribe::locally(transcribe::Tense::Done);
+    match (took.map(text::clock), length.map(text::clock)) {
+        (Some(took), Some(length)) => format!("{made}: {length} of audio in {took}"),
+        (Some(took), None) => format!("{made} in {took}"),
+        (None, _) => made.to_string(),
+    }
 }
 
 /// Whether `--save`'s value is really the video link.
@@ -2252,6 +2254,21 @@ fn unknown_language(t: &Transcript, video_language: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn one_made_here_says_so_in_the_terminal() {
+        for (took, length, line) in [
+            (
+                Some(128.0),
+                Some(3452.0),
+                "Transcribed locally by Parakeet: 57:32 of audio in 2:08",
+            ),
+            (Some(128.0), None, "Transcribed locally by Parakeet in 2:08"),
+            (None, Some(3452.0), "Transcribed locally by Parakeet"),
+        ] {
+            assert_eq!(made_here(took, length), line);
+        }
+    }
 
     #[test]
     fn only_one_made_here_of_a_video_in_an_unknown_language_is_warned_about() {

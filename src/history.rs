@@ -246,7 +246,7 @@ pub struct Kept {
     pub length: Option<f64>,
     pub channel: Option<String>,
     /// Where each copy's words came from, in the same order.
-    pub from: Vec<&'static str>,
+    pub from: Vec<String>,
 }
 
 /// One in a list.
@@ -738,7 +738,7 @@ impl History {
         let open = self.lock();
         let mut query = open.db.prepare(
             "SELECT id, title, words, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'),
-               video_id, link, chosen, length_seconds, channel, source
+               video_id, link, chosen, length_seconds, channel, source, model
              FROM transcripts ORDER BY transcribed_at DESC, id DESC",
         )?;
         let rows = query.query_map([], |r| {
@@ -757,9 +757,11 @@ impl History {
             let length: Option<f64> = r.get(7)?;
             let channel: Option<String> = r.get(8)?;
             let from = match r.get::<_, String>(9)?.as_str() {
-                "this_computer" => "This computer",
-                "youtube_auto" => "Automatic captions",
-                _ => "Captions",
+                "this_computer" => {
+                    transcribe::made_locally(r.get::<_, Option<String>>(10)?.as_deref())
+                }
+                "youtube_auto" => "Automatic captions".into(),
+                _ => "Captions".into(),
             };
             Ok(Some((key, listed, chosen != 0, length, channel, from)))
         })?;
@@ -1997,7 +1999,13 @@ mod tests {
         assert_eq!(bridges.main, 0);
         assert_eq!(bridges.length, Some(900.0));
         assert_eq!(bridges.channel.as_deref(), Some("Channel name"));
-        assert_eq!(bridges.from, ["This computer", "This computer"]);
+        assert_eq!(
+            bridges.from,
+            [
+                "Transcribed locally by Parakeet",
+                "Transcribed locally by Parakeet"
+            ]
+        );
 
         // The one chosen is the one to use; the others are the ones to tidy.
         assert_eq!(history.other_copies().unwrap(), [first]);

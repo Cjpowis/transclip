@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+- **Clearer words for transcripts made on your Mac.** Every screen now says
+  "Transcribed locally by Parakeet", not "Listening on this Mac".
+
 ## 0.6.1 (28 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
