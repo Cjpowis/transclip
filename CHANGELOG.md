@@ -6,8 +6,8 @@
   Modern Wisdom, ended in a wall of errors from ffmpeg. Transclip now gets just
   their sound, never the video. If any part of it can't be downloaded, it says
   so and doesn't make a transcript with a gap in it.
-- **Errors about podcasts** name the site something went wrong with, not its
-  whole address, which can have a private code in it.
+- **Errors about podcasts** give only the site of an address, not the rest of
+  it, which can have a private code in it.
 
 ## 0.6.0 (27 December 2026)
 

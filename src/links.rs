@@ -339,8 +339,9 @@ pub fn without_tracking(link: &str) -> String {
     }
 }
 
-/// What another program said, with each web address in it cut to its site's
-/// name: the rest can hold a code that lets anyone in.
+/// What another program said, with each web address in it cut to its site
+/// ("https://example.com/…"): the rest can hold a code that lets anyone in.
+/// It's still an address, for `--report` to leave out.
 pub fn only_sites(said: &str) -> String {
     let mut out = String::with_capacity(said.len());
     let mut last = "";
@@ -354,7 +355,10 @@ pub fn only_sites(said: &str) -> String {
                 .len();
             out.push_str(&address[..scheme]);
             match platform::host_of(&address[scheme..]) {
-                Some(host) => out.push_str(&host),
+                Some(host) => {
+                    let scheme = address[scheme..at].to_ascii_lowercase();
+                    out.push_str(&format!("{scheme}://{host}/…"));
+                }
                 None => out.push_str("(address)"),
             }
             out.push_str(after);
@@ -1117,11 +1121,11 @@ mod tests {
             ("HTTP Error 404: Not Found", "HTTP Error 404: Not Found"),
             (
                 "Error when loading first segment 'https://hls.example/a/0.mp4?br=9&p=CODE'\nError opening input",
-                "Error when loading first segment 'hls.example'\nError opening input",
+                "Error when loading first segment 'https://hls.example/…'\nError opening input",
             ),
             (
                 "caused by HTTPS://me:CODE@Audio.Example:8443/x?k=CODE).",
-                "caused by audio.example).",
+                "caused by https://audio.example/…).",
             ),
             (
                 "Max retries exceeded with url: /a/CODE/x.m3u8?k=CODE (Caused by",
@@ -1129,13 +1133,16 @@ mod tests {
             ),
             (
                 "https://a.example/CODE,https://b.example/CODE went",
-                "a.example went",
+                "https://a.example/… went",
             ),
             (
                 "can't open crypto+https://a.example/CODE",
                 "can't open (address)",
             ),
-            ("concat:https://a.example/CODE|x", "concat:a.example"),
+            (
+                "concat:http://a.example/CODE|x",
+                "concat:http://a.example/…",
+            ),
             (
                 "/var/folders/x/audio.mp4: no",
                 "/var/folders/x/audio.mp4: no",

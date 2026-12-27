@@ -429,22 +429,21 @@ pub enum EpisodeSound {
 pub fn episode_sound(answer: &[u8]) -> EpisodeSound {
     let said: serde_json::Value = serde_json::from_slice(answer).unwrap_or_default();
     let formats = said["formats"].as_array().map_or(&[][..], Vec::as_slice);
-    let for_subscribers = std::iter::once(&said)
+    // Where the list was, from a yt-dlp that has read it itself, comes first.
+    let streams: Vec<&str> = std::iter::once(&said)
         .chain(formats)
-        .flat_map(|of| [&of["url"], &of["manifest_url"]])
+        .map(|of| &of["manifest_url"])
+        .chain([&said["url"]])
+        .chain(formats.iter().map(|of| &of["url"]))
         .filter_map(serde_json::Value::as_str)
         .filter(|address| is_stream(address))
-        .filter_map(platform::host_of)
-        .any(|host| platform::is_apples(&host));
-    if for_subscribers {
-        return EpisodeSound::ForSubscribers;
-    }
-    match said["url"].as_str() {
-        // With more than one version listed, yt-dlp has read the list itself.
-        Some(address) if formats.len() < 2 && is_stream(address) => {
-            EpisodeSound::Stream(address.to_string())
-        }
-        _ => EpisodeSound::File,
+        .collect();
+    let from_apple =
+        |address: &&str| platform::host_of(address).is_some_and(|host| platform::is_apples(&host));
+    match streams.first() {
+        None => EpisodeSound::File,
+        Some(_) if streams.iter().any(from_apple) => EpisodeSound::ForSubscribers,
+        Some(address) => EpisodeSound::Stream(address.to_string()),
     }
 }
 
@@ -1122,11 +1121,13 @@ pub fn audio_choice(site: &Site) -> (&'static str, &'static str) {
 }
 
 /// The same for an episode's stream: its version of only sound, or one that
-/// doesn't say it has pictures, but never one that does. Of several, the
-/// smallest at 48 kbps or more, as for Facebook. (Six hosts looked at on 27
-/// December 2026 each had one of only sound, at 96-194 kbps.)
+/// doesn't say it has pictures, but never one that does. One in English, or
+/// that doesn't say, comes before any other, as that's all the speech model
+/// knows and yt-dlp can take a dub for the original. Then the smallest at 48
+/// kbps or more, as for Facebook. (Six hosts looked at on 27 December 2026
+/// each had one of only sound, at 96-194 kbps.)
 const STREAM_CHOICE: (&str, &str) = (
-    "ba/b[vcodec=?none][height<=?0]",
+    "ba[language^=?en]/ba/b[vcodec=?none][height<=?0]",
     "lang,acodec:opus,+abr:48,+res,+size",
 );
 
@@ -1282,6 +1283,10 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
     {
         format = "sd";
     }
+    let template = match stream {
+        true => format!("{TEMPLATE}|%(progress.fragment_index)s|%(progress.fragment_count)s"),
+        false => TEMPLATE.to_string(),
+    };
     let mut cmd = yt_dlp()?;
     cmd.args([
         "-f",
@@ -1290,7 +1295,7 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         sort,
         "--newline",
         "--progress-template",
-        TEMPLATE,
+        &template,
         "-o",
     ])
     .arg(dir.join("audio.%(ext)s"));
@@ -1311,12 +1316,14 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
 
     show.start(Stage::Audio, "Downloading ");
     let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut pieces = None;
     for line in stdout.lines().map_while(Result::ok) {
         let Some(rest) = line.strip_prefix("YTT|") else {
             continue;
         };
         let f: Vec<&str> = rest.split('|').collect();
         let num = |i: usize| f.get(i).and_then(|v| v.trim().parse::<f64>().ok());
+        pieces = num(4).zip(num(5)).or(pieces);
         let Some(got) = num(0) else { continue };
         let total = num(1).or(num(2)).filter(|t| *t > 0.0);
         let share = total.map(|t| (got / t).min(1.0));
@@ -1360,6 +1367,10 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         show.clear();
         bail!("Couldn't download the audio: a list of its pieces came, not the sound");
     }
+    if stream && !all_came(pieces) {
+        show.clear();
+        bail!("Couldn't download the audio: yt-dlp didn't say that every piece of it came");
+    }
     let mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
     show.finish(
         Stage::Audio,
@@ -1367,6 +1378,13 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         &format!("{mb:.1} MB"),
     );
     Ok(path)
+}
+
+/// Whether every piece of a stream came: how many yt-dlp last said it had, and
+/// of how many. It says neither when it leaves a stream to ffmpeg, as it does
+/// some that are encrypted, and ffmpeg goes past any piece it can't open.
+fn all_came(pieces: Option<(f64, f64)>) -> bool {
+    pieces.is_some_and(|(came, of)| came >= of)
 }
 
 /// What yt-dlp says of a podcast (its `last_lines`), without the address of
@@ -2449,11 +2467,10 @@ mod tests {
                 r#"{"url":"https://notapple.com/p.m3u8"}"#,
                 stream("https://notapple.com/p.m3u8"),
             ),
-            // A yt-dlp that reads the list itself needs no help, but what's
-            // for subscribers still is.
+            // A yt-dlp that has read the list itself says where that was.
             (
-                r#"{"url":"https://hls.example/7.m3u8","formats":[{"url":"https://hls.example/7.m3u8"},{"url":"https://hls.example/1.m3u8"}]}"#,
-                EpisodeSound::File,
+                r#"{"url":"https://hls.example/7.m3u8","formats":[{"url":"https://hls.example/7.m3u8","manifest_url":"https://hls.example/master.m3u8"},{"url":"https://hls.example/1.m3u8","manifest_url":"https://hls.example/master.m3u8"}]}"#,
+                stream("https://hls.example/master.m3u8"),
             ),
             (
                 r#"{"formats":[{"url":"https://cdn.example/7.mp4","manifest_url":"https://play.itunes.apple.com/p.m3u8"},{"url":3}]}"#,
@@ -2476,6 +2493,16 @@ mod tests {
         ] {
             assert_eq!(episode_sound(answer.as_bytes()), sound, "{answer}");
         }
+    }
+
+    /// yt-dlp counts a stream's pieces as they come, unless it left them to
+    /// ffmpeg, which goes past any it can't open.
+    #[test]
+    fn every_piece_of_a_stream_has_to_come() {
+        assert!(all_came(Some((7.0, 7.0))));
+        assert!(all_came(Some((8.0, 7.0))));
+        assert!(!all_came(Some((6.0, 7.0))));
+        assert!(!all_came(None));
     }
 
     /// What yt-dlp 2026.12.12 said on the owner's Mac (27 December 2026) of
