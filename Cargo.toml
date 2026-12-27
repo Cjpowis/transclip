@@ -1,6 +1,6 @@
 [package]
 name = "transclip"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "YouTube, Facebook and Apple Podcasts transcripts straight to your clipboard: the video's own captions, then the site's automatic transcript, then NVIDIA Parakeet on your Mac"
 license = "MIT"

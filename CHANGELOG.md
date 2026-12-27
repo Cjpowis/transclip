@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.6.1 (unreleased)
+## 0.6.1 (28 December 2026)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before. Your History carries over.
 
 - **Podcasts with video work.** Episodes of shows that also have video, such as
   Modern Wisdom, ended in a wall of errors from ffmpeg. Transclip now gets just
