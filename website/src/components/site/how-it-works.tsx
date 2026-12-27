@@ -20,7 +20,7 @@ const CASES: { id: SourceId; label: string; short: string }[] = [
   { id: "captions", label: "has captions", short: "Has captions" },
   {
     id: "auto",
-    label: "only has YouTube's auto transcript",
+    label: "only has an auto transcript",
     short: "Only an auto transcript",
   },
   { id: "mac", label: "has no text at all", short: "No text at all" },
@@ -102,7 +102,8 @@ export function HowItWorks() {
   return (
     <section id="how" className="bg-paper-deep px-5 py-20 sm:px-8 lg:py-28">
       <SectionHeading eyebrow="How it works" title="Where the words come from">
-        Transclip takes the first of these that works.
+        Transclip takes the first of these that works. A podcast episode goes
+        straight to the last one, as there's only its sound.
       </SectionHeading>
 
       <Reveal className="mt-10 flex flex-col items-center justify-center gap-x-3 gap-y-2 sm:flex-row sm:flex-wrap">
@@ -280,7 +281,7 @@ export function HowItWorks() {
           <strong className="font-semibold text-ink">
             Want a fresh transcript made on your Mac?
           </strong>{" "}
-          Use <InlineCode>transclip -t</InlineCode> to skip YouTube's captions
+          Use <InlineCode>transclip -t</InlineCode> to skip the site's captions
           and automatic transcript and go straight to step 3: NVIDIA's Parakeet
           speech model transcribes the audio on your Mac. English only.
         </p>

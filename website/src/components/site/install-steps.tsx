@@ -508,7 +508,7 @@ const LINES: Line[] = [
     kind: "work",
     text: "Homebrew is downloading and checking each one",
     done: 9.8,
-    after: "Transclip 0.3.0 is installed",
+    after: "Transclip 0.6.0 is installed",
   },
   {
     at: 10.3,
@@ -737,7 +737,7 @@ function TypeTransclipArt({ playing, still, run }: ArtProps) {
           <div className="flex items-center gap-2 rounded-lg border border-term-ink/35 px-2.5 py-2 text-xs">
             <span className="text-coral">›</span>
             <span data-x="hint" className="text-term-ink/45">
-              Paste a YouTube link here
+              Paste a link…
             </span>
             <span data-x="link" className="truncate" />
             <span
@@ -785,7 +785,7 @@ const STEPS: {
   },
   {
     title: "Type transclip",
-    desc: "Then paste a YouTube link and press Return. The transcript is on your clipboard.",
+    desc: "Then paste a YouTube, Facebook or Apple Podcasts link and press Return. The transcript is on your clipboard.",
     Art: TypeTransclipArt,
     note: (
       <>
@@ -793,8 +793,7 @@ const STEPS: {
         press <InlineCode>1</InlineCode> or <InlineCode>2</InlineCode>. Then
         press <InlineCode>c</InlineCode> to copy it again,{" "}
         <InlineCode>s</InlineCode> to save it as a text file,{" "}
-        <InlineCode>q</InlineCode> to quit, or <Kbd>Esc</Kbd> for the next
-        video.
+        <InlineCode>q</InlineCode> to quit, or <Kbd>Esc</Kbd> for the next one.
       </>
     ),
   },

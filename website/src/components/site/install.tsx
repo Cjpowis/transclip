@@ -217,7 +217,7 @@ export function Footer({
               <a className={link} href={LINKS.modelLicence}>
                 NVIDIA Open Model License
               </a>
-              . Not affiliated with YouTube.
+              . Not affiliated with YouTube, Facebook or Apple.
             </p>
           </div>
         </div>

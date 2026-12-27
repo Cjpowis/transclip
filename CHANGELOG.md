@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (26 December 2026)
+## 0.6.0 (27 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
 before. Your History carries over.

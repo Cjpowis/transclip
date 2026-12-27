@@ -128,7 +128,7 @@ export function Hero({
               />
             </svg>
           </span>{" "}
-          of a YouTube video, on your clipboard.
+          of a video or podcast, on your clipboard.
         </motion.h1>
 
         <motion.p
@@ -139,9 +139,9 @@ export function Hero({
           transition={{ duration: 0.7, delay: 0.2 }}
           className="mx-auto mt-6 max-w-3xl text-lg text-pretty text-ink-soft sm:text-xl"
         >
-          Paste a link. Transclip fetches the captions, or listens to the video
-          itself, then copies the whole transcript, ready for ChatGPT, your
-          notes, or anywhere else.
+          Paste a YouTube, Facebook or Apple Podcasts link. Transclip fetches
+          the captions, or listens for itself, then copies the whole transcript,
+          ready for ChatGPT, your notes, or anywhere else.
         </motion.p>
 
         <motion.div

@@ -1,6 +1,6 @@
 /**
  * Every fact and sentence on the site lives here, taken from Transclip's
- * README and source (transclip 0.3.0). Nothing on the page should claim
+ * README and source (transclip 0.6.0). Nothing on the page should claim
  * more than this file does.
  */
 
@@ -54,23 +54,24 @@ export const SOURCES: {
   },
   {
     id: "auto",
-    name: "YouTube's automatic transcript",
+    name: "The site's automatic transcript",
     short: "Auto transcript",
-    blurb: "In the video's own language, if it has punctuation. Also instant.",
+    blurb:
+      "YouTube's, if it has punctuation, or Facebook's. In the video's own language, and also instant.",
   },
   {
     id: "mac",
     name: "Listening on your Mac",
     short: "On your Mac",
     blurb:
-      "NVIDIA's speech model transcribes the audio on your own computer (English only).",
+      "NVIDIA's speech model transcribes the audio on your own computer (English only). Podcasts always come here.",
   },
 ]
 
 export const OPTIONS: { flag: string; does: string }[] = [
   {
     flag: "-t, --transcribe",
-    does: "Skip YouTube's text and always transcribe on your Mac",
+    does: "Skip the site's text and always transcribe on your Mac",
   },
   {
     flag: "-p, --print",
@@ -109,12 +110,12 @@ export const REQUIREMENTS =
 
 /** In order: what it can't do, how it behaves, looking after it, creators. */
 export const GOOD_TO_KNOW: string[] = [
-  "Early preview, version 0.3. It doesn't run on Intel Macs, or on Windows or Linux yet. On a macOS older than 13.4 (Ventura), Homebrew won't install it, and macOS won't start it.",
-  "Live streams, playlists and channel links aren't supported. Give it a single video.",
-  "For a video YouTube says is in another language, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English. YouTube often doesn't say, and then Transclip warns you that a video that isn't in English comes out as nonsense.",
-  "Say yes to History and you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest five are on the home screen.",
-  "Once you stop a video (Esc, `q` or `Ctrl-C`), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
-  "Already have Transclip 0.2? Run `brew upgrade transclip`, then `transclip --delete-model` to free the 650 MB the old version downloaded.",
+  "Early preview, version 0.6. It doesn't run on Intel Macs, or on Windows or Linux yet. On a macOS older than 13.4 (Ventura), Homebrew won't install it, and macOS won't start it.",
+  "It takes YouTube and Facebook videos and Apple Podcasts episodes. Live streams, playlists, channels and whole shows aren't supported: give it a single video or episode.",
+  "For a video YouTube says is in another language, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English, so podcasts work in English only. YouTube often doesn't say, and Facebook and Apple Podcasts never do. Transclip then warns you that anything not in English comes out as nonsense.",
+  "Say yes to History and you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest are on the home screen, and you can pin the ones you want to keep at the top.",
+  "Once you stop one partway (Esc, `q` or `Ctrl-C`), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
+  "Already have Transclip? `brew upgrade transclip` gets the newest version. Coming from 0.2, also run `transclip --delete-model` to free the 650 MB it downloaded.",
   "`brew uninstall transclip` removes Transclip and the speech model Homebrew installed. Your History stays; the README says how to delete it too.",
   "Please respect creators' rights when you use transcripts.",
 ]
