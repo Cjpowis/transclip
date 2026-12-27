@@ -98,6 +98,7 @@ mod tools;
 mod transcribe;
 mod typing;
 mod viewer;
+mod web;
 #[cfg(windows)]
 mod windows;
 mod ytdlp;
