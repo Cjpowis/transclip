@@ -81,13 +81,24 @@ fn place_name(place: Place, site: &Site) -> String {
     match place {
         Place::Captions => "the video's own captions".into(),
         Place::Auto => site.automatic_transcript(),
-        Place::Here => format!("listening on {HERE}"),
+        // As long as fits beside "650 MB first" on a phone.
+        Place::Here => "locally with Parakeet".into(),
     }
 }
 
-/// The same, for a copy that was made so.
-fn made_by(place: Place, site: &Site) -> String {
-    capitalised(&place_name(place, site))
+/// How a copy was made.
+fn made_by(copy: &Copy, site: &Site) -> String {
+    match copy.place {
+        Place::Here => transcribe::made_locally(copy.model.as_deref()),
+        place => capitalised(&place_name(place, site)),
+    }
+}
+
+/// With a small first letter, to go on from other words.
+fn small(words: &str) -> String {
+    let mut chars = words.chars();
+    let first = chars.next().map(|c| c.to_ascii_lowercase());
+    first.into_iter().chain(chars).collect()
 }
 
 /// When a copy was made, as shortly as tells it from the others: the time of
@@ -140,7 +151,7 @@ pub fn question(
                 0 => (format!("default  {when}"), Choice::Open(c.id)),
                 _ => (when, Choice::OpenInstead(c.id)),
             };
-            add(made_by(c.place, site), &right, choice);
+            add(made_by(c, site), &right, choice);
         }
     } else {
         let open = if now.copies {
@@ -176,7 +187,7 @@ pub fn question(
     // been shown.
     let noun = site.noun();
     let mut from = format!(
-        "Listening on {HERE} makes a new transcript from the {noun}'s sound, with NVIDIA's speech model."
+        "Transcribing locally makes a new transcript from the {noun}'s sound, with NVIDIA's speech model."
     );
     if site.gives_text() {
         from = format!(
@@ -205,7 +216,10 @@ pub fn question(
     } else {
         let last_time = format!(
             "Last time: {}, {}, {} words",
-            place_name(copy.place, site),
+            match copy.place {
+                Place::Here => small(&made_by(copy, site)),
+                place => place_name(place, site),
+            },
             copy.when.day.written(),
             text::thousands(copy.words)
         );
@@ -323,15 +337,15 @@ mod tests {
             "│ What would you like?                                    │",
             "│                                                         │",
             "│   1  Open the saved one and copy it            instant  │",
-            "│   2  Again, listening on this Mac                       │",
+            "│   2  Again, locally with Parakeet                       │",
             "│   3  Again, YouTube's automatic transcript   last time  │",
             "│   4  Again, the video's own captions       none before  │",
             "│                                                         │",
             "│ The video's own captions and YouTube's automatic        │",
-            "│ transcript are fetched from YouTube. Listening on this  │",
-            "│ Mac makes a new transcript from the video's sound, with │",
-            "│ NVIDIA's speech model. Doing it again keeps both, the   │",
-            "│ new one first.                                          │",
+            "│ transcript are fetched from YouTube. Transcribing       │",
+            "│ locally makes a new transcript from the video's sound,  │",
+            "│ with NVIDIA's speech model. Doing it again keeps both,  │",
+            "│ the new one first.                                      │",
             "╰─ ↑↓  Choose   ⏎  Go   1-4  Pick   Esc  Back   q  Quit ──╯",
         ];
         let (question, choices) = ask(&[one(Place::Auto)], NOW);
@@ -357,13 +371,13 @@ mod tests {
         let (question, _) = ask(&[one(Place::Here)], NOW);
         assert_eq!(question.chosen, Some(0));
         let want = [
-            "│ Last time: listening on this Mac, Mon 23rd November     │",
-            "│ 2026, 2,277 words                                       │",
+            "│ Last time: transcribed locally by Parakeet, Mon 23rd    │",
+            "│ November 2026, 2,277 words                              │",
             "│                                                         │",
             "│ What would you like?                                    │",
             "│                                                         │",
             "│   1  Open the saved one and copy it            instant  │",
-            "│   2  Again, listening on this Mac            last time  │",
+            "│   2  Again, locally with Parakeet            last time  │",
             "│   3  Again, YouTube's automatic transcript              │",
             "│   4  Again, the video's own captions                    │",
             "│                                                         │",
@@ -380,10 +394,11 @@ mod tests {
         let (question, _) = ask(&[older], NOW);
         assert_eq!(question.chosen, Some(0));
         assert_eq!(question.answers[1].1, "last time");
+        let all = frame(&question, 100, 40).join(" ");
+        assert!(all.contains("a new transcript"), "{all}");
         assert!(
-            frame(&question, 100, 40)
-                .join(" ")
-                .contains("a new transcript")
+            all.contains("transcribed locally by an-older-model"),
+            "{all}"
         );
         // The same model in another Transclip, which may make other words.
         let other = Copy {
@@ -468,6 +483,19 @@ mod tests {
         }
     }
 
+    /// With the longest there can be beside it.
+    #[test]
+    fn doing_it_again_here_is_never_cut_short_on_a_phone() {
+        let no_model = Now {
+            has_model: false,
+            ..NOW
+        };
+        let rows = frame(&ask(&[one(Place::Here)], no_model).0, 59, 40);
+        let row = rows.iter().find(|r| r.contains("650 MB first"));
+        let row = row.unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(row.contains("2  Again, locally with Parakeet "), "{row}");
+    }
+
     #[test]
     fn nothing_is_copied_with_no_copy() {
         let now = Now {
@@ -495,9 +523,9 @@ mod tests {
             "│ What would you like?                                    │",
             "│                                                         │",
             "│   1  YouTube's automatic transcript     default  15:02  │",
-            "│   2  Listening on this Mac                   Sat 10:00  │",
+            "│   2  Transcribed locally by Parakeet         Sat 10:00  │",
             "│   3  The video's own captions                   23 Sep  │",
-            "│   4  Again, listening on this Mac                       │",
+            "│   4  Again, locally with Parakeet                       │",
             "│   5  Again, YouTube's automatic transcript              │",
             "│   6  Again, the video's own captions       none before  │",
             "│                                                         │",

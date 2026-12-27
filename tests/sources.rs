@@ -277,7 +277,7 @@ fn one_opened_from_history_is_warned_about_only_if_its_language_is_unknown() {
         run.shows("You already have this one:");
         run.send("1");
         run.shows("From your history");
-        run.shows("Listening on");
+        run.shows("Transcribed locally by Parakeet");
         let now = common::screen(&run.written).join("\n");
         assert_eq!(now.contains(warning), warned, "{language:?}:\n{now}");
         run.send("q");

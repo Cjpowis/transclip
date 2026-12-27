@@ -238,7 +238,7 @@ And five messages on standard error changed:
   human-written ones.
 - A line says when a download of captions or the automatic transcript is tried
   once more.
-- A line warns, before listening, when YouTube doesn't say what language the
+- A line warns, before transcribing, when YouTube doesn't say what language the
   video is in.
 
 ## Keep yt-dlp up to date

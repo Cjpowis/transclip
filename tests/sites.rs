@@ -926,7 +926,7 @@ fn an_episode_on_screen_is_called_one() {
     let now = common::screen(&run.written).join("\n");
     assert!(now.contains(" EPISODE "), "{now}");
     assert!(
-        now.contains("1 ") && now.contains(" Listening on "),
+        now.contains("1 ") && now.contains(" Transcribing locally with Parakeet"),
         "{now}"
     );
     assert!(!now.contains("captions"), "{now}");
@@ -962,7 +962,7 @@ fn an_episode_you_have_is_known_from_any_link_to_it() {
     run.shows("♪ 207 - Whitney Webb Returns");
     run.go("https://podcasts.apple.com/gb/podcast/id1135137367?i=1000482637777&t=9");
     run.shows("You already have this one:");
-    run.shows("2  Again, listening on this Mac");
+    run.shows("2  Again, locally with Parakeet");
     let now = common::screen(&run.written).join("\n");
     assert!(!now.contains("captions"), "{now}");
     run.send("1");
