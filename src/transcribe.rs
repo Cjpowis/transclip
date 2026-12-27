@@ -665,7 +665,10 @@ pub fn to_wav16k(input: &Path, output: &Path) -> Result<()> {
         }
         bail!(
             "ffmpeg couldn't convert the audio: {}",
-            crate::text::strip_controls(String::from_utf8_lossy(&out.stderr).trim())
+            // It repeats any address it finds in a file.
+            crate::links::only_sites(&crate::text::strip_controls(
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         );
     }
     Ok(())

@@ -99,6 +99,11 @@ impl Platform {
     }
 }
 
+/// Whether an address is Apple's own.
+pub fn is_apples(host: &str) -> bool {
+    on_any(host, &["apple.com"])
+}
+
 /// Whether an address is one of `sites`, or under one ("vm.tiktok.com" under
 /// "tiktok.com"). Given in lower case, without its port.
 fn on_any(host: &str, sites: &[&str]) -> bool {

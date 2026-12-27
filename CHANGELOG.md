@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 (unreleased)
+
+- **Podcasts with video work.** Episodes of shows that also have video, such as
+  Modern Wisdom, ended in a wall of errors from ffmpeg. Transclip now gets just
+  their sound, never the video. If any part of it can't be downloaded, it says
+  so and doesn't make a transcript with a gap in it.
+- **Errors about podcasts** give only the site of an address, not the rest of
+  it, which can have a private code in it.
+
 ## 0.6.0 (27 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as

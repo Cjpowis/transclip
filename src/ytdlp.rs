@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
+use crate::links;
 use crate::platform::{self, Platform, Site};
 use crate::show::{Show, Stage};
 
@@ -384,11 +385,14 @@ pub fn too_many_requests(e: &anyhow::Error) -> bool {
 
 /// Where a download starts. `Lookup` is the answer `probe` got, saved to a
 /// file: yt-dlp downloads straight away instead of asking YouTube about the
-/// whole video again. `Link` makes a fresh lookup.
+/// whole video again. `Link` makes a fresh lookup. `Stream` is a file with the
+/// address of an episode's stream (see `EpisodeSound`): in a file, as any
+/// program can see what another was started with.
 #[derive(Clone, Copy)]
 pub enum Origin<'a> {
     Link(&'a str),
     Lookup(&'a Path),
+    Stream(&'a Path),
 }
 
 impl Origin<'_> {
@@ -396,8 +400,64 @@ impl Origin<'_> {
         match self {
             Origin::Link(url) => cmd.args(["--", url]),
             Origin::Lookup(json) => cmd.arg("--load-info-json").arg(json),
+            // Left to itself, yt-dlp skips a piece that can't be had, and
+            // the words in it would be missing without a sign.
+            // The others are so that yt-dlp always counts the pieces (see
+            // `all_came`), whatever its owner's own settings say.
+            Origin::Stream(address) => cmd
+                .args(["--progress", "--progress-delta", "0"])
+                .args(["--downloader", "m3u8:native"])
+                .args(["--abort-on-unavailable-fragments", "--batch-file"])
+                .arg(address),
         };
     }
+}
+
+/// Where Apple Podcasts says an episode's sound is.
+#[derive(Debug, PartialEq)]
+pub enum EpisodeSound {
+    /// A file, which yt-dlp can download from its saved lookup.
+    File,
+    /// A stream, at this address, as an episode with video has. What's there
+    /// is a list of its versions (one is only sound), which yt-dlp has to be
+    /// given to read: from its lookup it takes the list for the sound.
+    Stream(String),
+    /// A stream from Apple itself, which is how it serves what's only for a
+    /// show's subscribers. yt-dlp would download it all the same.
+    ForSubscribers,
+}
+
+/// Where an episode's sound is, by yt-dlp's `answer` when it was looked up.
+/// Read apart from `VideoInfo`, so that nothing here can stop another site's
+/// answer being read.
+pub fn episode_sound(answer: &[u8]) -> EpisodeSound {
+    let said: serde_json::Value = serde_json::from_slice(answer).unwrap_or_default();
+    let formats = said["formats"].as_array().map_or(&[][..], Vec::as_slice);
+    // Where the list was, from a yt-dlp that has read it itself, comes first.
+    let streams: Vec<&str> = std::iter::once(&said)
+        .chain(formats)
+        .map(|of| &of["manifest_url"])
+        .chain([&said["url"]])
+        .chain(formats.iter().map(|of| &of["url"]))
+        .filter_map(serde_json::Value::as_str)
+        .filter(|address| is_stream(address))
+        .collect();
+    let from_apple =
+        |address: &&str| platform::host_of(address).is_some_and(|host| platform::is_apples(&host));
+    match streams.first() {
+        None => EpisodeSound::File,
+        Some(_) if streams.iter().any(from_apple) => EpisodeSound::ForSubscribers,
+        Some(address) => EpisodeSound::Stream(address.to_string()),
+    }
+}
+
+/// Whether an address is a stream's: one web address and nothing more, that
+/// ends ".m3u8".
+fn is_stream(address: &str) -> bool {
+    let place = address.split(['?', '#']).next().unwrap_or("");
+    platform::host_of(address).is_some()
+        && !address.contains(|c: char| c.is_whitespace() || c.is_control())
+        && place.to_ascii_lowercase().ends_with(".m3u8")
 }
 
 /// YouTube's reasons for not playing a video to us, as yt-dlp passes them on
@@ -556,7 +616,7 @@ const FACEBOOK_NO_VIDEO: &str = "Facebook didn't show a video at that link. It m
 
 /// The plain answer when yt-dlp finds the episode but no sound for it. (Its
 /// "No video formats found!" asks for a bug report too.)
-const EPISODE_WITHOUT_SOUND: &str =
+pub const EPISODE_WITHOUT_SOUND: &str =
     "Apple Podcasts didn't give the sound of that episode. It may be for subscribers only.";
 
 /// Not about the video: the site refusing us for now (asked too often, say),
@@ -731,11 +791,13 @@ pub fn probe(url: &str) -> Result<(VideoInfo, Vec<u8>)> {
         if let Some(answer) = plain_answer(&stderr) {
             return Err(answered(answer, &stderr));
         }
+        let mut said = last_lines(&out.stderr);
+        let host = platform::host_of(url).unwrap_or_default();
+        if Platform::from_host(&host) == Some(Platform::ApplePodcasts) {
+            said = without_the_address(&said);
+        }
         return Err(failed(
-            format!(
-                "yt-dlp couldn't read that link: {}",
-                last_lines(&out.stderr)
-            ),
+            format!("yt-dlp couldn't read that link: {said}"),
             &stderr,
         ));
     }
@@ -1064,6 +1126,40 @@ pub fn audio_choice(site: &Site) -> (&'static str, &'static str) {
     }
 }
 
+/// The same for an episode's stream: its version of only sound, or all there
+/// is when it's one list of pieces (which has no bitrate given, as each of
+/// several versions does), but never one that may have pictures. One in
+/// English, or that doesn't say, comes before any other, as that's all the
+/// speech model knows and yt-dlp can take a dub for the original. Then the
+/// smallest at 48 kbps or more, as for Facebook. (Six hosts looked at on 27
+/// December 2026 each had one of only sound, at 96-194 kbps.)
+const STREAM_CHOICE: (&str, &str) = (
+    "ba[language^=?en]/ba/b[vcodec=?none][height<=?0][tbr<=?0]",
+    "lang,acodec:opus,+abr:48,+res,+size",
+);
+
+/// The plain answer to what yt-dlp says (`stderr`) of an episode's stream it
+/// can't have the sound of. None if it's something else going wrong.
+fn stream_answer(stderr: &str) -> Option<String> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("requested format is not available") {
+        return Some("That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.".into());
+    }
+    if !lower.contains("giving up after") && !lower.contains("unable to continue") {
+        return None;
+    }
+    // "HTTP Error 404", if that's why.
+    const SAYS: &str = "http error ";
+    let why = lower
+        .find(SAYS)
+        .and_then(|at| lower.get(at + SAYS.len()..at + SAYS.len() + 3))
+        .filter(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(String::new(), |code| format!(" (HTTP Error {code})"));
+    Some(format!(
+        "Part of that episode's sound couldn't be downloaded{why}, so it wasn't transcribed. Try again later."
+    ))
+}
+
 /// One of a video's streams, as the lookup lists it.
 #[derive(Deserialize, Debug, Default)]
 struct Format {
@@ -1181,13 +1277,23 @@ fn sound_of(url: &str) -> Option<Sound> {
 pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Result<PathBuf> {
     const TEMPLATE: &str = "download:YTT|%(progress.downloaded_bytes)s|%(progress.total_bytes)s\
                             |%(progress.total_bytes_estimate)s|%(progress.speed)s";
-    let (mut format, sort) = audio_choice(site);
+    let podcast = *site == Site::Known(Platform::ApplePodcasts);
+    let stream = matches!(from, Origin::Stream(_));
+    let (mut format, sort) = if stream {
+        STREAM_CHOICE
+    } else {
+        audio_choice(site)
+    };
     if *site == Site::Known(Platform::Facebook)
         && let Origin::Lookup(lookup) = from
         && sd_will_do(&formats_in(lookup), sound_of)
     {
         format = "sd";
     }
+    let template = match stream {
+        true => format!("{TEMPLATE}|%(progress.fragment_index)s|%(progress.fragment_count)s"),
+        false => TEMPLATE.to_string(),
+    };
     let mut cmd = yt_dlp()?;
     cmd.args([
         "-f",
@@ -1196,7 +1302,7 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         sort,
         "--newline",
         "--progress-template",
-        TEMPLATE,
+        &template,
         "-o",
     ])
     .arg(dir.join("audio.%(ext)s"));
@@ -1217,12 +1323,14 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
 
     show.start(Stage::Audio, "Downloading ");
     let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut pieces = None;
     for line in stdout.lines().map_while(Result::ok) {
         let Some(rest) = line.strip_prefix("YTT|") else {
             continue;
         };
         let f: Vec<&str> = rest.split('|').collect();
         let num = |i: usize| f.get(i).and_then(|v| v.trim().parse::<f64>().ok());
+        pieces = num(4).zip(num(5)).or(pieces);
         let Some(got) = num(0) else { continue };
         let total = num(1).or(num(2)).filter(|t| *t > 0.0);
         let share = total.map(|t| (got / t).min(1.0));
@@ -1242,16 +1350,20 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
     if !status.success() {
         show.clear();
         // The site can say so here too, when the video is looked up afresh.
-        if let Some(answer) = plain_answer(&err) {
+        // But of a stream, "not found" isn't the episode, nor "unsupported"
+        // the link that was given.
+        if stream {
+            if let Some(answer) = stream_answer(&err) {
+                return Err(crate::plain(answer));
+            }
+        } else if let Some(answer) = plain_answer(&err) {
             return Err(answered(answer, &err));
         }
-        return Err(failed(
-            format!(
-                "Couldn't download the audio: {}",
-                last_lines(err.as_bytes())
-            ),
-            &err,
-        ));
+        let mut said = last_lines(err.as_bytes());
+        if podcast {
+            said = without_the_address(&said);
+        }
+        return Err(failed(format!("Couldn't download the audio: {said}"), &err));
     }
     let Some(path) = find_file(dir, "audio.", |n| {
         !n.ends_with(".part") && !n.ends_with(".ytdl")
@@ -1259,6 +1371,15 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         show.clear();
         bail!("yt-dlp finished but no audio file was saved");
     };
+    // ffmpeg would open whatever a list like that names.
+    if podcast && is_list(&path) {
+        show.clear();
+        bail!("Couldn't download the audio: a list of its pieces came, not the sound");
+    }
+    if stream && !all_came(pieces) {
+        show.clear();
+        bail!("Couldn't download the audio: yt-dlp didn't say that every piece of it came");
+    }
     let mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
     show.finish(
         Stage::Audio,
@@ -1266,6 +1387,41 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
         &format!("{mb:.1} MB"),
     );
     Ok(path)
+}
+
+/// Whether every piece of a stream came: how many yt-dlp last said it had, and
+/// of how many. It says neither when it leaves a stream to ffmpeg, as it does
+/// some that are encrypted, and ffmpeg goes past any piece it can't open.
+fn all_came(pieces: Option<(f64, f64)>) -> bool {
+    pieces.is_some_and(|(came, of)| came >= of)
+}
+
+/// What yt-dlp says of a podcast (its `last_lines`), without the address of
+/// its sound. yt-dlp also calls a stream by a part of that ("[generic]
+/// master: Unable to download webpage").
+fn without_the_address(said: &str) -> String {
+    let lines: Vec<String> = said
+        .split(" / ")
+        .map(|line| {
+            let reason = line
+                .strip_prefix("[generic] ")
+                .and_then(|named| named.split_once(": "))
+                .map_or(line, |(_, reason)| reason);
+            links::only_sites(reason)
+        })
+        .collect();
+    lines.join(" / ")
+}
+
+/// Whether a file is a stream's list of pieces or versions, by how it starts.
+fn is_list(path: &Path) -> bool {
+    let mut start = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(64).read_to_end(&mut start))
+        .is_ok_and(|_| {
+            let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start);
+            start.trim_ascii_start().starts_with(b"#EXTM3U")
+        })
 }
 
 fn find_file(dir: &Path, prefix: &str, ok: impl Fn(&str) -> bool) -> Option<PathBuf> {
@@ -2281,6 +2437,115 @@ mod tests {
                 audio_choice(&other),
                 ("ba/b", "lang,acodec:opus,+abr,+res,+size")
             );
+        }
+    }
+
+    /// Seen on 27 December 2026: a sound file for most episodes, and for one
+    /// with video a list of the versions there are, by six hosts. What Apple
+    /// serves that way itself is for a show's subscribers.
+    #[test]
+    fn an_episodes_sound_is_a_file_a_stream_or_for_subscribers() {
+        let stream = |address: &str| EpisodeSound::Stream(address.to_string());
+        for (answer, sound) in [
+            (
+                r#"{"url":"https://audio.example/e.mp3?x=.m3u8"}"#,
+                EpisodeSound::File,
+            ),
+            // Only Apple's streams: a file is as it was.
+            (
+                r#"{"url":"https://podcasts.apple.com/e.mp3"}"#,
+                EpisodeSound::File,
+            ),
+            (
+                r#"{"url":"https://hls.example/a/master.m3u8"}"#,
+                stream("https://hls.example/a/master.m3u8"),
+            ),
+            (
+                r#"{"url":"https://hls.example/a/Master.M3U8?k=1#x","formats":[]}"#,
+                stream("https://hls.example/a/Master.M3U8?k=1#x"),
+            ),
+            (
+                r#"{"url":"https://play.itunes.apple.com/hls/playlist.m3u8?a=1"}"#,
+                EpisodeSound::ForSubscribers,
+            ),
+            (
+                r#"{"url":"https://x@PLAY.itunes.apple.com.:443/p.m3u8"}"#,
+                EpisodeSound::ForSubscribers,
+            ),
+            (
+                r#"{"url":"https://notapple.com/p.m3u8"}"#,
+                stream("https://notapple.com/p.m3u8"),
+            ),
+            // A yt-dlp that has read the list itself says where that was.
+            (
+                r#"{"url":"https://hls.example/7.m3u8","formats":[{"url":"https://hls.example/7.m3u8","manifest_url":"https://hls.example/master.m3u8"},{"url":"https://hls.example/1.m3u8","manifest_url":"https://hls.example/master.m3u8"}]}"#,
+                stream("https://hls.example/master.m3u8"),
+            ),
+            (
+                r#"{"formats":[{"url":"https://cdn.example/7.mp4","manifest_url":"https://play.itunes.apple.com/p.m3u8"},{"url":3}]}"#,
+                EpisodeSound::ForSubscribers,
+            ),
+            // Nothing that isn't one web address goes in a list of them.
+            (
+                r#"{"url":"https://hls.example/a.m3u8\nhttps://other.example/b.m3u8"}"#,
+                EpisodeSound::File,
+            ),
+            (r#"{"url":"file:///etc/a.m3u8"}"#, EpisodeSound::File),
+            (
+                r#"{"url":["https://hls.example/a.m3u8"]}"#,
+                EpisodeSound::File,
+            ),
+            (r#"{"url":null,"formats":"none"}"#, EpisodeSound::File),
+            ("{}", EpisodeSound::File),
+            ("[]", EpisodeSound::File),
+            ("not JSON", EpisodeSound::File),
+        ] {
+            assert_eq!(episode_sound(answer.as_bytes()), sound, "{answer}");
+        }
+    }
+
+    /// yt-dlp counts a stream's pieces as they come, unless it left them to
+    /// ffmpeg, which goes past any it can't open.
+    #[test]
+    fn every_piece_of_a_stream_has_to_come() {
+        assert!(all_came(Some((7.0, 7.0))));
+        assert!(all_came(Some((8.0, 7.0))));
+        assert!(!all_came(Some((6.0, 7.0))));
+        assert!(!all_came(None));
+    }
+
+    /// What yt-dlp 2026.12.12 said on the owner's Mac (27 December 2026) of
+    /// streams made to go wrong.
+    #[test]
+    fn says_plainly_what_is_wrong_with_an_episodes_stream() {
+        let part = |why: &str| {
+            Some(format!(
+                "Part of that episode's sound couldn't be downloaded{why}, so it wasn't transcribed. Try again later."
+            ))
+        };
+        for (said, answer) in [
+            (
+                "ERROR: [download] Got error: HTTP Error 404: Not Found. Giving up after 10 retries\nERROR: fragment 5 not found, unable to continue\n",
+                part(" (HTTP Error 404)"),
+            ),
+            (
+                "ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries\n",
+                part(" (HTTP Error 403)"),
+            ),
+            (
+                "ERROR: [download] Got error: The read operation timed out. Giving up after 10 retries\n",
+                part(""),
+            ),
+            (
+                "ERROR: [generic] master: Requested format is not available. Use --list-formats for a list of available formats\n",
+                Some("That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.".into()),
+            ),
+            (
+                "ERROR: [generic] master: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)\n",
+                None,
+            ),
+        ] {
+            assert_eq!(stream_answer(said), answer, "{said}");
         }
     }
 

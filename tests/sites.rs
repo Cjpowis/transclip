@@ -28,6 +28,20 @@ case " $* " in
   *podcasts.apple.com*i=1000482637777*) echo '{"id":"1000482637777","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777&t=95","title":"207 - Whitney Webb Returns","series":"The Tim Dillon Show","duration":5369,"url":"https://audio.example/e.mp3","format_id":"0","vcodec":"none"}' ;;
   *podcasts.apple.com*i=1000000000002*) echo '{"id":"1000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000000000002&t=95","title":"A slow episode","series":"The Tim Dillon Show","duration":5369,"url":"https://audio.example/e.mp3","format_id":"0","vcodec":"none"}' ;;
   *podcasts.apple.com*i=1000000000003*) echo "ERROR: [apple:podcasts] 1000000000003: No video formats found!; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2; exit 1 ;;
+  *podcasts.apple.com*i=2000000000001*) echo '{"id":"2000000000001","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000001","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/whole/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000002*) echo '{"id":"2000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000002","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/missing/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000003*) echo '{"id":"2000000000003","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000003","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/refused-once/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000004*) echo '{"id":"2000000000004","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000004","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/leaky/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000005*) echo '{"id":"2000000000005","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000005","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/pictures/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000006*) echo '{"id":"2000000000006","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000006","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/lists/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000007*) echo '{"id":"2000000000007","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000007","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/slow/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000008*) echo '{"id":"2000000000008","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000008","title":"For subscribers","series":"A show with video","duration":60,"url":"https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/playlist.m3u8?a=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=3000000000001*) echo "ERROR: [apple:podcasts] 3000000000001: Unable to download m3u8 information: Max retries exceeded with url: /leaky/master.m3u8?token=SECRETCODE (caused by 'https://stream.example/leaky/master.m3u8?token=SECRETCODE')" >&2; exit 1 ;;
+  *podcasts.apple.com*i=3000000000002*) echo '{"id":"3000000000002","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000002","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/page/master.m3u8?token=SECRETCODE","format_id":"0","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000000*) echo '{"id":"2000000000000","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000000","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/uncounted/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
+  *podcasts.apple.com*i=2000000000009*)
+    at=whole; [ "$(grep -c i=2000000000009 "$HOME/asked")" = 1 ] && at=expired
+    echo '{"id":"2000000000009","extractor_key":"ApplePodcasts","webpage_url":"https://podcasts.apple.com/us/podcast/x/id1135137367?i=2000000000009","title":"Has video","series":"A show with video","duration":60,"url":"https://stream.example/'"$at"'/master.m3u8?token=SECRETCODE","format_id":"0","ext":"m3u8","protocol":"m3u8_native","vcodec":"none"}' ;;
   *facebook.com/reel/999999999999*)
     echo "ERROR: [facebook] 999999999999: Unable to extract video data from HTTPS://www.Facebook.com/reel/999999999999 (facebook.com/reel/999999999999); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues" >&2
     exit 1 ;;
@@ -64,10 +78,37 @@ while [ $# -gt 0 ]; do
   case $1 in
   -o) out=$2 ;;
   --load-info-json) about=$2 ;;
+  --batch-file) stream=$2 ;;
   esac
   shift
 done
 dir=$(dirname "$out")
+if [ -n "$stream" ]; then
+  echo asked >> "$HOME/audio"
+  cat "$stream" >> "$HOME/streams"
+  case "$(cat "$stream") $(wc -l < "$HOME/audio" | tr -d ' ')" in
+  *refused-once*" 1" | */expired/*) echo "ERROR: [generic] master: Unable to download webpage: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)" >&2; exit 1 ;;
+  */whole/*|*refused-once*) echo "YTT|5|5|NA|NA|7|7"; echo sound > "$dir/audio.mp4" ;;
+  */uncounted/*) echo "YTT|5|5|NA|NA|NA|NA"; echo sound > "$dir/audio.mp4" ;;
+  *missing*)
+    echo part > "$dir/audio.mp4.part"
+    echo part > "$dir/audio.mp4.ytdl"
+    echo "ERROR: [download] Got error: HTTP Error 404: Not Found. Giving up after 10 retries" >&2
+    echo "ERROR: fragment 5 not found, unable to continue" >&2
+    exit 1 ;;
+  *leaky*)
+    echo "ERROR: [generic] SECRETCODE: Something else first" >&2
+    echo "ERROR: [generic] SECRETCODE: Unable to download webpage: HTTPSConnectionPool(host='stream.example', port=443): Max retries exceeded with url: /leaky/master.m3u8?token=SECRETCODE (caused by 'https://me:SECRETCODE@stream.example/leaky/master.m3u8?token=SECRETCODE')" >&2; exit 1 ;;
+  */page/*) echo "ERROR: Unsupported URL: https://stream.example/page/master.m3u8?token=SECRETCODE" >&2; exit 1 ;;
+  *pictures*) echo "ERROR: [generic] master: Requested format is not available. Use --list-formats for a list of available formats" >&2; exit 1 ;;
+  *lists*) echo "YTT|5|5|NA|NA|7|7"; printf '#EXTM3U\n#EXTINF:4,\nhttps://stream.example/0.mp4?token=SECRETCODE\n' > "$dir/audio.mp4" ;;
+  *slow*)
+    echo part > "$dir/audio.mp4.part"
+    echo "$$" > "$HOME/pids"
+    exec sleep 60 ;;
+  esac
+  exit
+fi
 case "$out $(cat "$about")" in
 */captions.*"Rockets on Facebook SRT"*)
   printf '1\n00:00:00,000 --> 00:00:02,000\nHello from Facebook SRT.\n\n2\n00:00:02,000 --> 00:00:04,000\n<i>It works.</i>\n' > "$dir/captions.en_US.srt" ;;
@@ -929,5 +970,276 @@ fn an_episode_you_have_is_known_from_any_link_to_it() {
     let now = common::screen(&run.written).join("\n");
     assert!(now.contains(" EPISODE "), "{now}");
     run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+}
+
+/// An episode of a podcast that has video, by the last figure of its id
+/// (see `YT_DLP`).
+fn with_video(figure: u8) -> String {
+    format!("https://podcasts.apple.com/us/podcast/x/id1135137367?i=200000000000{figure}")
+}
+
+/// How often the audio was asked for, and the streams it was asked for from.
+fn streams(home: &Path) -> (usize, String) {
+    let read = |file| std::fs::read_to_string(home.join(file)).unwrap_or_default();
+    (read("audio").lines().count(), read("streams"))
+}
+
+/// A stream's code, which is nobody else's business.
+fn assert_no_code(ran: &Ran) {
+    for (place, text) in [
+        ("on screen", ran.said()),
+        ("yt-dlp's arguments", ran.asked()),
+        ("printed", ran.stdout().to_string()),
+    ] {
+        assert!(!text.contains("SECRETCODE"), "{place}: {text}");
+    }
+    // What the last error leaves for --report, on a Mac and on Linux. (A run
+    // that failed has one.)
+    let kept: String = ["Library/Caches", ""]
+        .iter()
+        .map(|cache| ran.home.path().join(cache).join("transclip/last-error"))
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect();
+    assert!(!kept.is_empty(), "no last-error");
+    assert!(!kept.contains("SECRETCODE"), "last-error: {kept}");
+    assert!(!kept.contains("https://"), "last-error: {kept}");
+}
+
+/// For an episode that has video, Apple Podcasts gives the address of a list
+/// of the versions there are. yt-dlp is given that to read, not told it's the
+/// sound itself (0.6.0 saved the lists as if they were the sound, and ffmpeg
+/// wouldn't have them). That's so with -t as well.
+#[test]
+fn an_episode_with_video_is_listened_to_from_its_stream() {
+    for args in [&[&with_video(1)[..]][..], &["-t", &with_video(1)]] {
+        let ran = run(args);
+        let said = ran.said();
+        // As far as the tests' ffmpeg, so the sound was saved.
+        assert!(said.contains("converts nothing"), "{said}");
+        let (times, stream) = streams(ran.home.path());
+        assert_eq!(times, 1);
+        assert_eq!(
+            stream.trim_end(),
+            "https://stream.example/whole/master.m3u8?token=SECRETCODE"
+        );
+        let asked = ran.asked();
+        let audio = asked
+            .lines()
+            .find(|l| l.contains("audio.%(ext)s"))
+            .unwrap_or_else(|| panic!("no sound asked for: {asked}"));
+        assert!(!audio.contains("--load-info-json"), "{audio}");
+        assert!(
+            audio.contains("--abort-on-unavailable-fragments"),
+            "{audio}"
+        );
+        // Whatever the owner's own yt-dlp settings are, its count of the
+        // pieces has to be there to read.
+        assert!(
+            audio.contains("--progress --progress-delta 0 --downloader m3u8:native "),
+            "{audio}"
+        );
+        // Only sound, whatever there is with pictures, and in English if it's
+        // dubbed: the speech model knows nothing else.
+        assert!(
+            audio.contains("-f ba[language^=?en]/ba/b[vcodec=?none][height<=?0][tbr<=?0] "),
+            "{audio}"
+        );
+        assert_no_code(&ran);
+    }
+}
+
+/// yt-dlp would take a stream Apple keeps for a show's subscribers, so it's
+/// refused before then.
+#[test]
+fn an_episode_for_subscribers_is_never_asked_for() {
+    for args in [&[&with_video(8)[..]][..], &["-t", &with_video(8)]] {
+        let ran = run(args);
+        assert_eq!(ran.out.status.code(), Some(1));
+        assert_eq!(
+            ran.said(),
+            "✗ Apple Podcasts didn't give the sound of that episode. It may be for subscribers only.\n"
+        );
+        assert_eq!(streams(ran.home.path()).0, 0);
+        assert_no_code(&ran);
+    }
+}
+
+/// Without every piece of it, the sound would have a gap that nothing says is
+/// there, so there's no transcript.
+#[test]
+fn a_piece_of_an_episode_that_never_comes_is_said() {
+    let ran = run(&[&with_video(2)]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.ends_with(
+            "✗ Part of that episode's sound couldn't be downloaded (HTTP Error 404), so it wasn't transcribed. Try again later.\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(streams(ran.home.path()).0, 1);
+    assert_no_code(&ran);
+}
+
+/// A download refused once is tried again, from the stream and not from the
+/// episode's page, which would only give the list again.
+#[test]
+fn a_stream_refused_once_is_tried_again() {
+    let ran = run(&[&with_video(3)]);
+    let said = ran.said();
+    assert!(
+        said.contains("refused the download, trying once more"),
+        "{said}"
+    );
+    assert!(said.contains("converts nothing"), "{said}");
+    let (times, asked) = streams(ran.home.path());
+    assert_eq!(times, 2);
+    assert_eq!(asked.matches("/refused-once/").count(), 2, "{asked}");
+    assert_no_code(&ran);
+}
+
+/// Its address can be what has expired, by the time a first run has the speech
+/// model, so the episode is looked up again.
+#[test]
+fn a_stream_refused_is_looked_up_again() {
+    let ran = run(&[&with_video(9)]);
+    let said = ran.said();
+    assert!(said.contains("converts nothing"), "{said}");
+    let (times, asked) = streams(ran.home.path());
+    assert_eq!(times, 2);
+    let (first, then) = asked.trim_end().split_once("SECRETCODE").unwrap();
+    assert!(first.contains("/expired/"), "{asked}");
+    assert!(then.contains("/whole/"), "{asked}");
+    let lookups = ran.asked().lines().filter(|l| l.contains(" -J ")).count();
+    assert_eq!(lookups, 2);
+    assert_no_code(&ran);
+}
+
+/// yt-dlp leaves some streams to ffmpeg, which says nothing of a piece it goes
+/// past. So sound that isn't known to be whole isn't used.
+#[test]
+fn a_stream_whose_pieces_were_not_counted_is_not_used() {
+    let ran = run(&[&with_video(0)]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.contains(
+            "✗ Couldn't download the audio: yt-dlp didn't say that every piece of it came\n"
+        ),
+        "{said}"
+    );
+    assert_no_code(&ran);
+}
+
+/// A stream's address can have a code in it that lets anyone listen, and
+/// yt-dlp repeats addresses in what it says.
+#[test]
+fn a_streams_address_is_not_repeated() {
+    let ran = run(&[&with_video(4)]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.contains(
+            "Couldn't download the audio: Something else first / Unable to download webpage"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("stream.example"), "{said}");
+    assert_no_code(&ran);
+}
+
+/// So can what's said when the episode is looked up.
+#[test]
+fn a_streams_address_is_not_repeated_from_a_lookup() {
+    let ran = run(&["https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000001"]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(said.contains("yt-dlp couldn't read that link"), "{said}");
+    assert!(said.contains("'https://stream.example/…'"), "{said}");
+    assert_no_code(&ran);
+}
+
+/// A web page where the stream should be isn't a link that has no video: the
+/// link was fine.
+#[test]
+fn a_page_in_a_streams_place_does_not_blame_the_link() {
+    let ran = run(&["https://podcasts.apple.com/us/podcast/x/id1135137367?i=3000000000002"]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.contains("✗ Couldn't download the audio: Unsupported URL: https://stream.example/…\n"),
+        "{said}"
+    );
+    assert_no_code(&ran);
+}
+
+/// Transclip doesn't download the pictures to get at the sound.
+#[test]
+fn a_stream_with_no_sound_of_its_own_is_said_so() {
+    let ran = run(&[&with_video(5)]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.ends_with(
+            "✗ That podcast doesn't give the episode's sound on its own, and Transclip doesn't download video.\n"
+        ),
+        "{said}"
+    );
+    assert_no_code(&ran);
+}
+
+/// A list of a stream's pieces isn't sound, whatever it was saved as. ffmpeg
+/// would open the addresses in it, and repeat them.
+#[test]
+fn a_list_of_pieces_is_never_given_to_ffmpeg() {
+    let ran = run(&[&with_video(6)]);
+    assert_eq!(ran.out.status.code(), Some(1));
+    let said = ran.said();
+    assert!(
+        said.contains("✗ Couldn't download the audio: a list of its pieces came, not the sound\n"),
+        "{said}"
+    );
+    assert!(!said.contains("ffmpeg"), "{said}");
+    assert_no_code(&ran);
+}
+
+/// Nor is an address that ffmpeg found in a file, as it did in 0.6.0.
+#[test]
+fn an_address_ffmpeg_repeats_is_cut_to_its_site() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run_with(
+        home.path(),
+        &[&PIPED[..], &[&with_video(1)]].concat(),
+        "#!/bin/sh\n\
+         echo \"[in#0 @ 0x789ac14000] Error when loading first segment 'https://stream.example/0.mp4?p=SECRETCODE'\" >&2\n\
+         exit 1\n",
+    );
+    let ran = Ran { out, home };
+    let said = ran.said();
+    assert!(
+        said.contains("Error when loading first segment 'https://stream.example/…'\n"),
+        "{said}"
+    );
+    assert_no_code(&ran);
+}
+
+/// Stopping one part way leaves nothing running and nothing behind.
+#[test]
+fn an_episode_with_video_can_be_stopped() {
+    let mut run = Run::new();
+    common::stand_in(run.bin.path(), "yt-dlp", YT_DLP);
+    // Or it's the speech model's download that would be stopped.
+    common::pretend_model(run.home.path());
+    run.begin(&[], &[]);
+    run.welcome("2");
+    run.go(&with_video(7));
+    let pids = run.pids();
+    assert!(streams(run.home.path()).1.contains("/slow/"));
+    run.shows("Apple Podcasts · A show with video · 1:00");
+    run.send(ESC);
+    run.shows("Stopped. Nothing was kept from that episode.");
+    run.nothing_left(&pids);
+    run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
 }

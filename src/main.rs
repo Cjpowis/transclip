@@ -1376,6 +1376,10 @@ fn look_up(link: &str, show: &Show) -> Result<Looked> {
         .or(info.series.as_deref())
         .map(text::strip_controls);
     let site = Site::of_video(info.extractor_key.as_deref(), &url, link);
+    let podcast = site == Site::Known(Platform::ApplePodcasts);
+    if podcast && ytdlp::episode_sound(&answer) == ytdlp::EpisodeSound::ForSubscribers {
+        return Err(plain(ytdlp::EPISODE_WITHOUT_SOUND));
+    }
     let untitled = format!("Untitled {}", site.noun());
     let title = info.title.as_deref().unwrap_or(&untitled);
     let title = match site {
@@ -1550,6 +1554,8 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         Ok(()) => ytdlp::Origin::Lookup(&lookup_file),
         Err(_) => ytdlp::Origin::Link(url),
     };
+    let stream = stream_in(lookup, site, tmp.path())?;
+    let origin = stream.as_deref().map_or(origin, ytdlp::Origin::Stream);
 
     // The language to look for first: as asked, or this computer's own.
     let want = args.lang.clone().unwrap_or_else(locale::system_lang);
@@ -2084,6 +2090,24 @@ fn refused_message(other_lang: bool) -> String {
     }
 }
 
+/// The address of a podcast episode's stream, in a file in `dir` for yt-dlp,
+/// when that's where its sound is by yt-dlp's `answer` to looking it up. One
+/// for the show's subscribers is refused.
+fn stream_in(answer: &[u8], site: &Site, dir: &Path) -> Result<Option<PathBuf>> {
+    if *site != Site::Known(Platform::ApplePodcasts) {
+        return Ok(None);
+    }
+    match ytdlp::episode_sound(answer) {
+        ytdlp::EpisodeSound::File => Ok(None),
+        ytdlp::EpisodeSound::ForSubscribers => Err(plain(ytdlp::EPISODE_WITHOUT_SOUND)),
+        ytdlp::EpisodeSound::Stream(address) => {
+            let file = dir.join("stream");
+            std::fs::write(&file, address).context("couldn't save where the episode is")?;
+            Ok(Some(file))
+        }
+    }
+}
+
 /// No usable captions: download the audio and transcribe it locally.
 /// Returns the transcript and how many seconds transcribing took.
 fn transcribe_audio(
@@ -2108,7 +2132,25 @@ fn transcribe_audio(
             ));
             show.progress(Stage::Audio, None, "refused, trying again");
             show.wait(Duration::from_secs(3))?;
-            ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show, site)?
+            // yt-dlp can't be left to look up a stream (see `EpisodeSound`).
+            // It starts again in a folder of its own, as pieces of what came
+            // before may not fit with those of the new one.
+            let again = dir.join("again");
+            let stream = match origin {
+                ytdlp::Origin::Stream(_) => {
+                    std::fs::create_dir(&again)?;
+                    let (_, answer) = ytdlp::probe(url)?;
+                    show.carry_on()?;
+                    stream_in(&answer, site, &again)?
+                }
+                _ => None,
+            };
+            match &stream {
+                Some(stream) => {
+                    ytdlp::download_audio(ytdlp::Origin::Stream(stream), &again, show, site)?
+                }
+                None => ytdlp::download_audio(ytdlp::Origin::Link(url), dir, show, site)?,
+            }
         }
         other => other?,
     };

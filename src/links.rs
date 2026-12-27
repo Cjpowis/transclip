@@ -339,6 +339,41 @@ pub fn without_tracking(link: &str) -> String {
     }
 }
 
+/// What another program said, with each web address in it cut to its site
+/// ("https://example.com/…"): the rest can hold a code that lets anyone in.
+/// It's still an address, for `--report` to leave out.
+pub fn only_sites(said: &str) -> String {
+    let mut out = String::with_capacity(said.len());
+    let mut last = "";
+    for word in said.split_inclusive(char::is_whitespace) {
+        let address =
+            word.trim_end_matches(|c: char| c.is_whitespace() || "'\")>].,;:".contains(c));
+        let after = &word[address.len()..];
+        if let Some(at) = address.find("://") {
+            let scheme = address[..at]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                .len();
+            out.push_str(&address[..scheme]);
+            match platform::host_of(&address[scheme..]) {
+                Some(host) => {
+                    let scheme = address[scheme..at].to_ascii_lowercase();
+                    out.push_str(&format!("{scheme}://{host}/…"));
+                }
+                None => out.push_str("(address)"),
+            }
+            out.push_str(after);
+        } else if last.trim_end().eq_ignore_ascii_case("url:") && address.starts_with('/') {
+            // "Max retries exceeded with url: /the/rest?of=it"
+            out.push_str("(address)");
+            out.push_str(after);
+        } else {
+            out.push_str(word);
+        }
+        last = word;
+    }
+    out
+}
+
 /// The YouTube video a link is to, where the link says so.
 pub fn video_id(link: &str) -> Option<&str> {
     let mut parts = Parts::of(link).filter(|p| p.site == Some(Platform::YouTube))?;
@@ -1077,5 +1112,44 @@ mod tests {
             without_tracking(&format!("{EPISODE}&t=95&itsct=podcast_box&uo=4#x")),
             EPISODE
         );
+    }
+
+    /// An address in a program's error can hold a code that lets anyone in.
+    #[test]
+    fn what_a_program_says_keeps_only_the_sites_of_its_addresses() {
+        for (said, kept) in [
+            ("HTTP Error 404: Not Found", "HTTP Error 404: Not Found"),
+            (
+                "Error when loading first segment 'https://hls.example/a/0.mp4?br=9&p=CODE'\nError opening input",
+                "Error when loading first segment 'https://hls.example/…'\nError opening input",
+            ),
+            (
+                "caused by HTTPS://me:CODE@Audio.Example:8443/x?k=CODE).",
+                "caused by https://audio.example/…).",
+            ),
+            (
+                "Max retries exceeded with url: /a/CODE/x.m3u8?k=CODE (Caused by",
+                "Max retries exceeded with url: (address) (Caused by",
+            ),
+            (
+                "https://a.example/CODE,https://b.example/CODE went",
+                "https://a.example/… went",
+            ),
+            (
+                "can't open crypto+https://a.example/CODE",
+                "can't open (address)",
+            ),
+            (
+                "concat:http://a.example/CODE|x",
+                "concat:http://a.example/…",
+            ),
+            (
+                "/var/folders/x/audio.mp4: no",
+                "/var/folders/x/audio.mp4: no",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(only_sites(said), kept, "{said}");
+        }
     }
 }
