@@ -126,7 +126,7 @@ use crate::progress::{AMBER, CROSS, GREEN, MUTED, RED, RESET, TICK};
 use crate::question::Answer;
 use crate::show::{Said, Show, Stage, Which};
 use crate::text::{Block, Timed};
-use crate::viewer::{Outcome, Start};
+use crate::viewer::{Outcome, Start, Under};
 
 /// "this Mac", or "this PC" on Windows, for messages.
 pub const HERE: &str = here!();
@@ -1195,6 +1195,9 @@ fn open_saved(
         save_dir: save_dir.map(Path::to_path_buf),
         saved: shown_file(&file),
         unknown_language: unknown_language(&t, saved.video_language.as_deref()),
+        other_language: other_language(&t, saved.video_language.as_deref()),
+        // How far it ran isn't kept.
+        under: None,
     };
     if open.choose {
         keep.changed(history.choose(&saved.mark));
@@ -1435,6 +1438,8 @@ fn one_video(
         save_dir: save_dir.map(Path::to_path_buf),
         saved: shown_file(&got.saved),
         unknown_language: unknown_language(&got.t, got.video.language.as_deref()),
+        other_language: other_language(&got.t, got.video.language.as_deref()),
+        under: got.under.clone(),
     };
     let copied = got.copied.as_ref().map(|r| r.is_ok());
     let shown = std::thread::scope(|s| {
@@ -1505,6 +1510,7 @@ struct Got {
     /// What goes in the history with it.
     video: Video,
     trail: viewer::Trail,
+    under: Option<Under>,
     /// How many seconds transcribing on this Mac took, when it did.
     transcribed_in: Option<f64>,
     copied: Option<Result<()>>,
@@ -1541,10 +1547,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     let noun = site.noun();
     // The Mac's speech model only understands English. Set when yt-dlp says
     // the video is in another language.
-    let other_lang = info
-        .language
-        .clone()
-        .filter(|l| l != "en" && !l.starts_with("en-"));
+    let other_lang = info.language.clone().filter(|l| !is_english(l));
 
     // Everything downloaded goes in here and is deleted when we finish, or
     // by the cleanup handler if the run is interrupted.
@@ -1581,7 +1584,8 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             "YouTube recently said captions were asked for too often. Try again in {mins} min."
         )));
     }
-    let skip_captions = here || paused.is_some() || !site.gives_text();
+    let podcast = site.is_podcasts();
+    let skip_captions = here || paused.is_some() || podcast;
     let mut refused = false;
     // How each place the words can come from went, for the transcript screen.
     let mut trail = viewer::Trail {
@@ -1589,8 +1593,16 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         auto: Outcome::NotNeeded,
         mac: Outcome::NotNeeded,
     };
-    if !site.gives_text() {
-        // Nothing to skip, or to say: it's always listened to here.
+    let mut under = None;
+    // As yt-dlp says, or else a podcast's feed.
+    let mut language = info.language.clone();
+    if podcast && !here {
+        let published = publishers(args, looked, only.is_some(), &mut trail, show)?;
+        found = published.words;
+        under = Some(published.under);
+        language = language.or(published.language);
+    } else if podcast {
+        // Nobody is asked, and there's nothing to say about it.
     } else if here {
         show.note(&format!(
             "Skipping {}'s captions and transcript, as asked",
@@ -1601,12 +1613,10 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             "YouTube recently said captions were asked for too often, so transcribing on {HERE} (captions again in {mins} min)"
         ));
     }
-    if skip_captions {
-        let skipped = Outcome::Nothing(match () {
-            _ if !site.gives_text() => "none",
-            _ if here => "skipped",
-            _ => "paused",
-        });
+    if podcast && !here {
+        // Done already.
+    } else if skip_captions {
+        let skipped = Outcome::Nothing(if here { "skipped" } else { "paused" });
         tell(&mut trail, show, Which::Captions, skipped, Said::Quiet);
         tell(&mut trail, show, Which::Auto, skipped, Said::Quiet);
     } else if only == Some(Place::Auto) {
@@ -1728,7 +1738,13 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             }
             // yt-dlp mostly learns the language from the automatic
             // transcript, so it often doesn't know when there's none.
-            if info.language.is_none() {
+            if let Some(lang) = &language
+                && !is_english(lang)
+            {
+                show.warn_piped(&format!(
+                    "The podcast says it's in '{lang}', and the speech model on {HERE} only understands English, so the transcript won't make sense"
+                ));
+            } else if language.is_none() {
                 show.warn_piped(&format!(
                     "{} doesn't say what language this {noun} is in. The speech model on {HERE} only understands English, so if the {noun} isn't in English the transcript won't make sense",
                     capitalised(site.called())
@@ -1798,7 +1814,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
             .as_ref()
             .and_then(|id| id.as_str())
             .map(text::strip_controls),
-        language: info.language.as_deref().map(text::strip_controls),
+        language: language.as_deref().map(text::strip_controls),
         had_nothing: [(Place::Captions, trail.captions), (Place::Auto, trail.auto)]
             .into_iter()
             .filter(|(_, how)| matches!(how, Outcome::Nothing("none" | "empty")))
@@ -1809,10 +1825,111 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         t,
         video,
         trail,
+        under,
         transcribed_in,
         copied: None,
         saved,
     })
+}
+
+/// What came of looking for a podcast's own transcript.
+struct Published {
+    /// It, if it's to be used.
+    words: Option<(Source, Vec<Timed>)>,
+    under: Under,
+    /// What language the podcast's feed says it's in.
+    language: Option<String>,
+}
+
+/// Look for a podcast's own transcript of an episode: Apple's public lookup
+/// says where the podcast's feed is, and that lists it. Not Apple's own
+/// transcript, which nobody is asked for. With `only`, not getting it is what
+/// went wrong.
+fn publishers(
+    args: &Args,
+    looked: &Looked,
+    only: bool,
+    trail: &mut viewer::Trail,
+    show: &Show,
+) -> Result<Published> {
+    /// For all of it. Nobody should wait long for what might not be there.
+    const TIME: Duration = Duration::from_secs(20);
+    let name = looked.site.own_words();
+    show.checking(Which::Captions, &format!("Looking for {name}"));
+    let stop = || show.carry_on().is_err();
+    let ask = web::Ask {
+        until: Instant::now() + TIME,
+        stop: &stop,
+    };
+    let (released, sound) = ytdlp::released_and_address(&looked.answer);
+    let length = looked.info.duration;
+    let wanted = feed::Wanted {
+        title: looked.title.clone(),
+        released,
+        sound,
+        length,
+    };
+    let answer = links::show_of(&looked.url)
+        .ok_or(publisher::Why::NoFeed)
+        .and_then(|(id, country)| publisher::apples_feed(id, &country, &ask))
+        .map_or_else(
+            |why| publisher::Answer {
+                words: Err(why),
+                language: None,
+            },
+            |feed| publisher::look(&feed, &wanted, args.lang.as_deref(), &ask),
+        );
+    show.carry_on()?;
+    let (words, under, outcome, said) = match answer.words {
+        Ok(words) => {
+            let runs_to = text::clock(words.runs_to.into());
+            let of = length.map_or(String::new(), |l| format!(" of {}", text::clock(l)));
+            let language = words.language.unwrap_or_default();
+            let runs = format!("Runs to {runs_to}{of}.");
+            let under = Under {
+                forms: vec![format!("Published by the podcast. {runs}"), runs],
+                warns: false,
+            };
+            let said = Said::Done(format!("Using {}", with_language(name, &language)));
+            let words = (Source::Captions(language), words.items);
+            (Some(words), under, Outcome::Used, said)
+        }
+        Err(why) if only => {
+            return Err(plain(format!("Couldn't use {name}. {}", why.line())));
+        }
+        Err(why) => {
+            let (right, line) = (why.right(), why.line());
+            let said = format!("Publisher's transcript: {right}. {line}");
+            // Most don't have one, which is nothing to notice.
+            let warns = why != publisher::Why::NotListed;
+            let said = if warns {
+                Said::Warn(said)
+            } else {
+                Said::Note(said)
+            };
+            let forms = vec![line];
+            (None, Under { forms, warns }, Outcome::Nothing(right), said)
+        }
+    };
+    show.under(&under);
+    tell(trail, show, Which::Captions, outcome, said);
+    Ok(Published {
+        words,
+        under,
+        language: answer.language,
+    })
+}
+
+/// "the video's own captions (en)", or without the language if it's not known.
+fn with_language(name: &str, language: &str) -> String {
+    match language.trim_end_matches("-orig") {
+        "" => name.to_string(),
+        language => format!("{name} ({language})"),
+    }
+}
+
+fn is_english(language: &str) -> bool {
+    language == "en" || language.starts_with("en-")
 }
 
 /// What the history calls a video, and the link to keep with it (see
@@ -2021,13 +2138,12 @@ fn summary(got: &Got, notes: &[String]) -> String {
     }
     let from = match &t.source {
         Source::Captions(l) => format!(
-            "Transcription taken from the video's own captions ({})",
-            l.trim_end_matches("-orig")
+            "Transcription taken from {}",
+            with_language(show::site_of(&t.url).own_words(), l)
         ),
         Source::AutoCaptions(l) => format!(
-            "Transcription taken from {} ({})",
-            show::site_of(&t.url).automatic_transcript(),
-            l.trim_end_matches("-orig")
+            "Transcription taken from {}",
+            with_language(&show::site_of(&t.url).automatic_transcript(), l)
         ),
         Source::Parakeet => made_here(got.transcribed_in, t.duration),
     };
@@ -2251,6 +2367,13 @@ impl Drop for SetOnDrop<'_> {
 /// language of. (One it says isn't English isn't listened to.)
 fn unknown_language(t: &Transcript, video_language: Option<&str>) -> bool {
     matches!(t.source, Source::Parakeet) && video_language.is_none()
+}
+
+/// Or that it isn't, by what a podcast says: its feed can be wrong, so it's
+/// transcribed all the same.
+fn other_language(t: &Transcript, video_language: Option<&str>) -> Option<String> {
+    let language = video_language.filter(|l| !is_english(l))?;
+    matches!(t.source, Source::Parakeet).then(|| language.to_string())
 }
 
 #[cfg(test)]

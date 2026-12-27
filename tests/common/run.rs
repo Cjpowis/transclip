@@ -209,6 +209,13 @@ impl Run {
         self.send(&format!("\x1b[200~{text}\x1b[201~"));
     }
 
+    /// Paste a link and go.
+    pub fn go(&mut self, link: &str) {
+        self.paste(link);
+        self.shows(link);
+        self.send(ENTER);
+    }
+
     /// Wait until `done`, or fail with what was on the screen.
     pub fn until(&mut self, what: &str, done: impl Fn(&Run, &str) -> bool) {
         let start = Instant::now();

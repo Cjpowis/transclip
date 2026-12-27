@@ -10,7 +10,7 @@ use indicatif::ProgressBar;
 
 use crate::platform::{Platform, Site};
 use crate::progress::{self, AMBER, GREEN, MUTED, RESET, TICK};
-use crate::viewer::Outcome;
+use crate::viewer::{Outcome, Under};
 
 /// The site a link is to, by its address. A bare id is YouTube's: yt-dlp
 /// takes one for a link to it.
@@ -104,6 +104,8 @@ pub struct Live {
     pub channel: Option<String>,
     pub duration: Option<f64>,
     pub sources: [SourceState; 3],
+    /// More about how a podcast's own transcript went.
+    pub under: Option<Under>,
     /// Empty until it starts listening on this Mac; then every stage at once.
     pub stages: Vec<(Stage, StageState)>,
     /// Warnings and notes the screen has no room for, to print when it
@@ -134,6 +136,7 @@ impl Default for Live {
                 SourceState::Waiting,
                 SourceState::Waiting,
             ],
+            under: None,
             stages: Vec::new(),
             notes: Vec::new(),
         }
@@ -306,6 +309,12 @@ impl Show<'_> {
             }
             l.sources[which as usize] = SourceState::Done(outcome);
         });
+    }
+
+    /// More about how a podcast's own transcript went, for the live screen.
+    /// It's drawn once the place itself is `checked`.
+    pub fn under(&self, under: &Under) {
+        self.live(|l| l.under = Some(under.clone()));
     }
 
     /// Listening on this Mac is starting: every stage it will go through.

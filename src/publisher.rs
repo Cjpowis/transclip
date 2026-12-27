@@ -2,7 +2,6 @@
 //! choosing one, and checking it before it's used. The wrong words, or part of
 //! them given as all, would be worse than none, so each way it can go wrong has
 //! a reason of its own, and the episode is transcribed here instead.
-#![expect(dead_code, reason = "used once podcasts ask for it")]
 
 use crate::captions;
 use crate::feed::{self, Feed, Listed, Match, Wanted};
@@ -246,7 +245,9 @@ fn language(said: Option<&str>) -> Option<String> {
     let part = |p: &str| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric());
     let fits =
         code.len() <= 35 && code.split('-').all(part) && (2..=3).contains(&base(&code).len());
-    fits.then_some(code)
+    let base = base(&code);
+    // The rest is as it's written: "en-GB".
+    fits.then(|| base.clone() + &code[base.len()..])
 }
 
 /// "en" of "en-GB".
@@ -815,6 +816,7 @@ mod tests {
             ("en", Some("en")),
             ("en-US", Some("en-US")),
             (" pt_BR ", Some("pt-BR")),
+            ("EN-us", Some("en-us")),
             ("zh-Hant-TW", Some("zh-Hant-TW")),
             ("", None),
             ("English (United States)", None),

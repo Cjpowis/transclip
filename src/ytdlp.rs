@@ -454,7 +454,6 @@ pub fn episode_sound(answer: &[u8]) -> EpisodeSound {
 /// When an episode came out, in seconds since 1970, and the address of its
 /// sound, by yt-dlp's `answer` when it was looked up. Read apart from
 /// `VideoInfo`, as `episode_sound` is.
-#[cfg_attr(not(test), expect(dead_code, reason = "used with the feed"))]
 pub fn released_and_address(answer: &[u8]) -> (Option<i64>, Option<String>) {
     let said: serde_json::Value = serde_json::from_slice(answer).unwrap_or_default();
     let released = said["timestamp"].as_f64().map(|at| at as i64);

@@ -5,7 +5,6 @@
 //! looked at.
 //!
 //! What yt-dlp downloads doesn't come through here.
-#![expect(dead_code, reason = "used once podcasts ask for it")]
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

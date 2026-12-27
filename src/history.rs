@@ -234,6 +234,17 @@ impl Place {
     }
 }
 
+/// Where a podcast's words came from, when they're its own.
+const PUBLISHERS: &str = "Publisher's transcript";
+
+/// The same in a word or so, of what `Kept::from` says.
+pub fn briefly(from: &str) -> &str {
+    match from {
+        PUBLISHERS => "Publisher's",
+        _ => transcribe::just_the_model(from),
+    }
+}
+
 /// A video, with its copies.
 #[derive(Clone, Debug)]
 pub struct Kept {
@@ -757,6 +768,7 @@ impl History {
             let length: Option<f64> = r.get(7)?;
             let channel: Option<String> = r.get(8)?;
             let from = match r.get::<_, String>(9)?.as_str() {
+                "captions" if listed.site.is_podcasts() => PUBLISHERS.into(),
                 "this_computer" => {
                     transcribe::made_locally(r.get::<_, Option<String>>(10)?.as_deref())
                 }

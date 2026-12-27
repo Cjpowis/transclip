@@ -307,9 +307,97 @@ pub fn stand_in(dir: &Path, program: &str, script: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// How the system says where a site is, on a Mac (dscacheutil) or Linux
+/// (getent): what $HOME/names has, a line for each ("site.com 192.0.2.1"), and
+/// nothing else, so that no test asks the internet.
+const NAMES: &str = r#"#!/bin/sh
+for site; do :; done
+grep "^$site " "$HOME/names" 2> /dev/null | cut -d ' ' -f 2 | tr ',' '\n' | sed 's/^/ip_address: /'
+"#;
+
+/// A curl for podcasts' feeds and what's in them (see `Web`). What it's told
+/// is noted in $HOME/requests. For the speech model it does as `run::CURL`.
+pub const WEB: &str = r#"#!/bin/sh
+case "$*" in
+*--config*)
+  input=$(cat)
+  printf '%s\n\n' "$input" >> "$HOME/requests"
+  url=$(printf '%s\n' "$input" | sed -n 's/^url = "https:\/\/\(.*\)"$/\1/p')
+  file="$HOME/web/$(printf %s "$url" | tr / %)"
+  if [ -e "$file.slow" ]; then echo "$$" > "$HOME/pids"; exec sleep 60; fi
+  if [ -e "$file.status" ]; then cat "$file.status" >&2; exit; fi
+  if [ ! -e "$file" ]; then printf '404 ' >&2; exit; fi
+  cat "$file"
+  printf '200 ' >&2
+  exit ;;
+esac
+while [ $# -gt 0 ]; do
+  if [ "$1" = -o ]; then echo part > "$2"; fi
+  shift
+done
+echo "$$" > "$HOME/pids"
+exec sleep 60
+"#;
+
+/// What's on the internet, for a run in `home`.
+pub struct Web<'a> {
+    pub home: &'a Path,
+}
+
+impl Web<'_> {
+    fn put_as(&self, address: &str, end: &str, what: &str) {
+        let rest = address.strip_prefix("https://").unwrap();
+        let site = rest.split('/').next().unwrap();
+        let dir = self.home.join("web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(rest.replace('/', "%") + end), what).unwrap();
+        let names = self.home.join("names");
+        let mut all = std::fs::read_to_string(&names).unwrap_or_default();
+        if !all.contains(&format!("{site} ")) {
+            all += &format!("{site} 93.184.215.14\n");
+            std::fs::write(names, all).unwrap();
+        }
+    }
+
+    /// `what` is at `address`.
+    pub fn put(&self, address: &str, what: &str) {
+        self.put_as(address, "", what);
+    }
+
+    /// Asking for `address` gets this: "302 https://elsewhere.com/".
+    pub fn says(&self, address: &str, status: &str) {
+        self.put_as(address, ".status", status);
+    }
+
+    /// Asking for `address` never gets an answer.
+    pub fn hangs(&self, address: &str) {
+        self.put_as(address, ".slow", "");
+    }
+
+    /// The addresses asked for, in order.
+    pub fn asked(&self) -> Vec<String> {
+        let told = std::fs::read_to_string(self.home.join("requests")).unwrap_or_default();
+        let url = |l: &str| Some(l.strip_prefix("url = \"")?.strip_suffix('"')?.to_string());
+        told.lines().filter_map(url).collect()
+    }
+}
+
 /// A run of the program that finds the stand-in in `bin`, and keeps its files
-/// in `home` and `temp`.
+/// in `home` and `temp`. The internet is only what the test says it is.
 pub fn surroundings(command: &mut Command, bin: &Path, home: &Path, temp: &Path) {
+    for (tool, script) in [
+        ("dscacheutil", NAMES),
+        ("getent", NAMES),
+        ("scutil", "#!/bin/sh\necho '<dictionary> {'\necho '}'\n"),
+    ] {
+        if !bin.join(tool).exists() {
+            stand_in(bin, tool, script);
+        }
+    }
+    for proxy in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        command.env_remove(proxy);
+        command.env_remove(proxy.to_ascii_uppercase());
+    }
     command
         .env(
             "PATH",

@@ -708,13 +708,6 @@ fn history(run: &Run) -> std::path::PathBuf {
 }
 
 impl Run {
-    /// Paste a link and go.
-    fn go(&mut self, link: &str) {
-        self.paste(link);
-        self.shows(link);
-        self.send(ENTER);
-    }
-
     /// How many times a site has been asked about a video.
     fn lookups(&self) -> usize {
         self.asked().lines().filter(|l| l.contains(" -J ")).count()
@@ -871,19 +864,21 @@ fn unsupported_sites_never_reach_the_downloader() {
 
 const EPISODE: &str = "https://podcasts.apple.com/us/podcast/x/id1135137367?i=1000482637777";
 
-/// Apple Podcasts gives only the sound, so an episode is always listened to,
-/// with no word of captions there never are. That's so with -t as well.
+/// Apple Podcasts gives only the sound. With no transcript of the podcast's
+/// own to be had (nothing here answers for it), it's listened to, with no word
+/// of captions there never are. That's so with -t as well.
 #[test]
 fn an_apple_podcasts_episode_is_listened_to() {
-    for args in [&[EPISODE][..], &["-t", EPISODE]] {
+    let looked = "! Publisher's transcript: couldn't check. The podcast's feed couldn't be read, so there may still be one.\n";
+    for (args, looked) in [(&[EPISODE][..], looked), (&["-t", EPISODE], "")] {
         let ran = run(args);
         assert_eq!(ran.out.status.code(), Some(1));
         let said = ran.said();
         assert!(
-            said.starts_with(
-                "✓ 207 - Whitney Webb Returns\n\
+            said.starts_with(&format!(
+                "✓ 207 - Whitney Webb Returns\n{looked}\
                  ! Apple Podcasts doesn't say what language this episode is in. The speech model on this Mac only understands English, so if the episode isn't in English the transcript won't make sense\n"
-            ),
+            )),
             "{said}"
         );
         assert!(said.contains("Couldn't download the audio"), "{said}");
@@ -912,7 +907,7 @@ fn a_show_or_an_episode_with_no_sound_to_be_had_is_said_plainly() {
     );
 }
 
-/// On screen it's an episode, from its show, with the one place its words can
+/// On screen it's an episode, from its show, with the two places its words can
 /// come from; and stopping it says so.
 #[test]
 fn an_episode_on_screen_is_called_one() {
@@ -926,7 +921,9 @@ fn an_episode_on_screen_is_called_one() {
     let now = common::screen(&run.written).join("\n");
     assert!(now.contains(" EPISODE "), "{now}");
     assert!(
-        now.contains("1 ") && now.contains(" Transcribing locally with Parakeet"),
+        now.contains("1 ✗ The publisher's transcript")
+            && now.contains("2 ")
+            && now.contains(" Transcribing locally with Parakeet"),
         "{now}"
     );
     assert!(!now.contains("captions"), "{now}");
@@ -938,8 +935,8 @@ fn an_episode_on_screen_is_called_one() {
     assert_eq!(run.ends().0, Some(0));
 }
 
-/// One you have is known whichever country's link it's shared with, and the
-/// only way to do it again is to listen again.
+/// One you have is known whichever country's link it's shared with. An older
+/// Transclip made it, which never looked for the podcast's own transcript.
 #[test]
 fn an_episode_you_have_is_known_from_any_link_to_it() {
     let mut run = Run::new();
@@ -963,8 +960,10 @@ fn an_episode_you_have_is_known_from_any_link_to_it() {
     run.go("https://podcasts.apple.com/gb/podcast/id1135137367?i=1000482637777&t=9");
     run.shows("You already have this one:");
     run.shows("2  Again, locally with Parakeet");
+    run.shows("3  Again, the publisher's transcript");
     let now = common::screen(&run.written).join("\n");
     assert!(!now.contains("captions"), "{now}");
+    assert!(!now.contains("none before"), "{now}");
     run.send("1");
     run.shows("Old words.");
     let now = common::screen(&run.written).join("\n");

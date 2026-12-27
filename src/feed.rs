@@ -1,6 +1,5 @@
 //! A podcast's feed: reading it, and finding an episode in it. Nothing here
 //! asks the internet for anything.
-#![cfg_attr(not(test), expect(dead_code, reason = "used once podcasts ask for it"))]
 
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};

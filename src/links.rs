@@ -100,7 +100,6 @@ fn episode(parts: &Parts) -> Option<String> {
 /// The number Apple Podcasts knows a show by, and the country whose Apple
 /// Podcasts it's in ("us" if it doesn't say), from a link to one of its
 /// episodes.
-#[cfg_attr(not(test), expect(dead_code, reason = "used with the feed"))]
 pub fn show_of(link: &str) -> Option<(u64, String)> {
     let parts = Parts::of(link).filter(|p| p.site == Some(Platform::ApplePodcasts))?;
     let path = parts.path();

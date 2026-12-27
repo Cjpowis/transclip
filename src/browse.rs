@@ -18,12 +18,11 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::dates::Day;
 use crate::field::{Edit, Field, Look};
-use crate::history::{History, Hits, Kept, Listed, Search, Trouble};
+use crate::history::{History, Hits, Kept, Listed, Search, Trouble, briefly};
 use crate::look::{self, AMBER, ENTER, MUTED, RED, capped, cut, green, keys_on_edge, page};
 use crate::progress::CROSS;
 use crate::settings::Settings;
 use crate::text;
-use crate::transcribe::just_the_model;
 use crate::typing::{Run, right_behind, typed};
 use crate::{cleanup, viewer};
 
@@ -1357,14 +1356,28 @@ impl Browse {
         let room = cols
             .title
             .saturating_sub(pin + chip.as_ref().map_or(0, |c| c.chars().count() + 1));
-        let title = crate::home::shown_title(l);
-        let t = cut(&title, room);
+        // How a podcast's was made goes after its name, which makes room.
+        let of = kept.copies.iter().position(|c| c.id == l.id);
+        let from = of.filter(|_| l.site.is_podcasts());
+        let by = match from.and_then(|c| kept.from.get(c)).map(|f| briefly(f)) {
+            Some("Publisher's") => " · publisher's".to_string(),
+            Some(model) => format!(" · {model}"),
+            None => String::new(),
+        };
+        let by_w = Span::raw(by.as_str()).width();
+        let mut title = crate::home::shown_title(l);
+        if by_w > 0 && Span::raw(title.as_str()).width() + by_w > room {
+            title.clone_from(&l.title);
+        }
+        let t = cut(&title, room.saturating_sub(by_w));
         let pad = cols.title.saturating_sub(
             Span::raw(t.as_str()).width()
+                + by_w
                 + pin
                 + chip.as_ref().map_or(0, |c| c.chars().count() + 1),
         );
         spans.push(Span::styled(t, style));
+        spans.push(Span::styled(by, Style::new().fg(MUTED)));
         if pinned {
             spans.push(Span::raw(" "));
             spans.push(
@@ -1437,7 +1450,7 @@ impl Browse {
         let whole = format!("{from}, {when}");
         let what = match Span::raw(whole.as_str()).width() <= room {
             true => whole,
-            false => cut(&format!("{}, {when}", just_the_model(from)), room),
+            false => cut(&format!("{}, {when}", briefly(from)), room),
         };
         let pad = room.saturating_sub(Span::raw(what.as_str()).width());
         let spans = vec![
@@ -1814,12 +1827,24 @@ mod tests {
         channel: Option<&str>,
         secs: Option<f64>,
     ) -> i64 {
+        put_from(history, id, title, words, channel, secs, Source::Parakeet)
+    }
+
+    fn put_from(
+        history: &History,
+        id: VideoKey,
+        title: &str,
+        words: usize,
+        channel: Option<&str>,
+        secs: Option<f64>,
+        source: Source,
+    ) -> i64 {
         let t = Transcript {
             title: title.into(),
             channel: channel.map(str::to_string),
             url: String::new(),
             duration: secs,
-            source: Source::Parakeet,
+            source,
             blocks: vec![Block::Para {
                 start: 0.0,
                 text: vec!["word"; words].join(" "),
@@ -1943,6 +1968,58 @@ mod tests {
                 group("Channel not known", &["42 domes"]),
             ]
         );
+    }
+
+    /// How each copy of a podcast was made: on its own row, and at the end of
+    /// the episode's, which its name makes room for. Not of a video.
+    #[test]
+    fn a_podcasts_copies_say_which_they_are() {
+        let (dir, history) = new();
+        let from = |id: &str, title: &str, source: Source| {
+            let id = VideoKey::extracted("ApplePodcasts", id).unwrap();
+            put_from(&history, id, title, 10, None, None, source);
+        };
+        put(&history, 1, "Arches", 10, None, None);
+        from(
+            "2",
+            "1066: What Happened to the Lighthouse?",
+            Source::Parakeet,
+        );
+        from("1", "12: NoirNet", Source::Parakeet);
+        from("1", "12: NoirNet", Source::Captions("en".into()));
+        let mut browse = open(&history, &dir);
+        press(&mut browse, &history, KeyCode::Down);
+        press(&mut browse, &history, KeyCode::Right);
+        for (width, wants) in [
+            (
+                59,
+                [
+                    "12: NoirNet · publisher's  ×2",
+                    "Publisher's, today ",
+                    "Parakeet, today ",
+                    "1066: What Happened t… · Parakeet ",
+                ],
+            ),
+            (
+                100,
+                [
+                    "12: NoirNet · Apple Podcasts · publisher's  ×2",
+                    "Publisher's transcript, today ",
+                    "Transcribed locally by Parakeet, today ",
+                    "1066: What Happened to the Lighthouse? · Apple Podcasts · Parakeet ",
+                ],
+            ),
+        ] {
+            let screen = rows(&mut browse, &history, width, 30);
+            for want in wants {
+                assert!(
+                    screen.iter().any(|r| r.contains(want)),
+                    "{want:?} in {screen:#?}"
+                );
+            }
+            let arches = screen.iter().find(|r| r.contains("Arches")).unwrap();
+            assert!(!arches.contains("Parakeet"), "{arches}");
+        }
     }
 
     #[test]

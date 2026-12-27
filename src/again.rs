@@ -79,11 +79,19 @@ fn listening(copy: &Copy, now: Now) -> Listening {
 
 fn place_name(place: Place, site: &Site) -> String {
     match place {
-        Place::Captions => "the video's own captions".into(),
+        Place::Captions => site.own_words().into(),
         Place::Auto => site.automatic_transcript(),
         // As long as fits beside "650 MB first" on a phone.
         Place::Here => "locally with Parakeet".into(),
     }
+}
+
+/// Whether the Transclip that made a copy looked for a podcast's own
+/// transcript. Those before 0.7.0 noted that there was none without looking.
+fn looks_for_publishers(version: Option<&str>) -> bool {
+    let mut parts = version.unwrap_or_default().split('.').map(str::parse);
+    let mut next = || parts.next().and_then(|p| p.ok()).unwrap_or(0u32);
+    (next(), next()) >= (0, 7)
 }
 
 /// How a copy was made.
@@ -161,18 +169,15 @@ pub fn question(
         };
         add(open.into(), "instant", Choice::Open(copy.id));
     }
-    // An episode's words only ever come from listening to it.
-    let places: &[Place] = match site.gives_text() {
-        true => &[Place::Here, Place::Auto, Place::Captions],
-        false => &[Place::Here],
-    };
-    for &place in places {
+    let looked = !site.is_podcasts() || looks_for_publishers(copy.version.as_deref());
+    // Here first, as the others are tried by themselves before it.
+    for &place in site.places().iter().rev() {
         let right = match (place, &listening) {
             (Place::Here, Listening::Same) if !now.has_model => "650 MB first",
             (Place::Here, Listening::NotYet) => "650 MB first",
             _ if place == copy.place && !several => "last time",
             (Place::Here, Listening::Cannot) => "English only",
-            _ if copy.had_nothing.contains(&place) => "none before",
+            _ if looked && copy.had_nothing.contains(&place) => "none before",
             _ => "",
         };
         let words = format!("Again, {}", place_name(place, site));
@@ -186,16 +191,18 @@ pub fn question(
     // Where each comes from. Nothing here says one is better: that hasn't
     // been shown.
     let noun = site.noun();
-    let mut from = format!(
-        "Transcribing locally makes a new transcript from the {noun}'s sound, with NVIDIA's speech model."
-    );
-    if site.gives_text() {
-        from = format!(
-            "The video's own captions and {} are fetched from {}. {from}",
+    let fetched = if site.is_podcasts() {
+        "The publisher's transcript is fetched from the podcast.".to_string()
+    } else {
+        format!(
+            "The video's own captions and {} are fetched from {}.",
             site.automatic_transcript(),
             site.called()
-        );
-    }
+        )
+    };
+    let from = format!(
+        "{fetched} Transcribing locally makes a new transcript from the {noun}'s sound, with NVIDIA's speech model."
+    );
     let mut under = match listening {
         Listening::New => format!("{from} {keeps_both}"),
         Listening::Same => "Doing it again would give the same words.".into(),
@@ -425,6 +432,76 @@ mod tests {
             ..one(Place::Here)
         };
         assert_eq!(ask(&[other], no_model).0.answers[1].1, "650 MB first");
+    }
+
+    fn ask_of_an_episode(copies: &[Copy]) -> (Question, Vec<Choice>) {
+        let podcasts = Site::Known(crate::platform::Platform::ApplePodcasts);
+        let link = "https://podcasts.apple.com/gb/podcast/x/id77?i=12";
+        question(copies, link, &podcasts, NOW, true).unwrap()
+    }
+
+    #[test]
+    fn an_episode_can_be_done_again_either_way() {
+        let (question, choices) = ask_of_an_episode(&[one(Place::Captions)]);
+        assert_eq!(
+            question.answers[1..],
+            [
+                ("Again, locally with Parakeet".into(), String::new()),
+                (
+                    "Again, the publisher's transcript".into(),
+                    "last time".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            choices[1..],
+            [Choice::Again(Place::Here), Choice::Again(Place::Captions)]
+        );
+        let all = frame(&question, 59, 40).join("\n");
+        assert!(
+            all.contains("Last time: the publisher's transcript, "),
+            "{all}"
+        );
+        assert!(
+            all.contains("The publisher's transcript is fetched from the"),
+            "{all}"
+        );
+        for not in ["captions", "automatic", "The video's"] {
+            assert!(!all.contains(not), "{not}: {all}");
+        }
+        // With several, each says which it is.
+        let copies = [
+            one(Place::Captions),
+            copy(8, Place::Here, "2026-11-21 10:00"),
+        ];
+        let (question, _) = ask_of_an_episode(&copies);
+        assert_eq!(question.answers[0].0, "The publisher's transcript");
+        assert_eq!(question.answers[1].0, "Transcribed locally by Parakeet");
+    }
+
+    /// Before 0.7.0 podcasts were noted as having no captions, though nobody
+    /// had looked.
+    #[test]
+    fn a_podcast_is_only_said_to_have_had_none_when_it_was_looked_for() {
+        for (version, right) in [
+            (Some("0.6.0"), ""),
+            (Some("0.6.1"), ""),
+            (Some("0.7.0"), "none before"),
+            (Some("0.10.2"), "none before"),
+            (Some("1.0.0"), "none before"),
+            (Some("nonsense"), ""),
+            (None, ""),
+        ] {
+            let copy = Copy {
+                version: version.map(str::to_string),
+                had_nothing: vec![Place::Captions, Place::Auto],
+                ..one(Place::Here)
+            };
+            let (question, _) = ask_of_an_episode(std::slice::from_ref(&copy));
+            assert_eq!(question.answers[2].1, right, "{version:?}");
+            // A video always was looked at.
+            assert_eq!(ask(&[copy], NOW).0.answers[3].1, "none before");
+        }
     }
 
     /// Nobody knows every video's language. The model is tried then.

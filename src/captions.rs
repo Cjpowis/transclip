@@ -162,7 +162,6 @@ fn in_order(raw: &str) -> Result<Vec<(f32, f32, Vec<String>)>> {
 /// first words of each turn. So does one written on every caption. Names
 /// written only where the speaker changes are left as they are. Nobody is ever
 /// named who isn't in the file.
-#[cfg_attr(not(test), expect(dead_code, reason = "used once podcasts ask for it"))]
 pub fn published(raw: &str) -> Result<Vec<Timed>> {
     let mut out = Read::default();
     // Who says each of `out.said`.
