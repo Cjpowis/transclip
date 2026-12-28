@@ -99,6 +99,7 @@ mod text;
 mod tools;
 mod transcribe;
 mod typing;
+mod video;
 mod viewer;
 mod web;
 #[cfg(windows)]
@@ -1196,8 +1197,10 @@ fn open_saved(
         saved: shown_file(&file),
         unknown_language: unknown_language(&t, saved.video_language.as_deref()),
         other_language: other_language(&t, saved.video_language.as_deref()),
-        // How far it ran isn't kept.
+        // How far it ran isn't kept, nor where it can be watched.
         under: None,
+        videos: Vec::new(),
+        looking: None,
     };
     if open.choose {
         keep.changed(history.choose(&saved.mark));
@@ -1239,7 +1242,7 @@ fn open_saved(
         has_home,
     );
     let (left, saved_in_viewer) = match shown {
-        Ok(shown) => shown,
+        Ok(shown) => (shown.left, shown.saved),
         Err(e) => terminal_gone(e),
     };
     let lines = match copied {
@@ -1440,6 +1443,8 @@ fn one_video(
         unknown_language: unknown_language(&got.t, got.video.language.as_deref()),
         other_language: other_language(&got.t, got.video.language.as_deref()),
         under: got.under.clone(),
+        videos: got.listed.take().into_iter().collect(),
+        looking: got.looking.take(),
     };
     let copied = got.copied.as_ref().map(|r| r.is_ok());
     let shown = std::thread::scope(|s| {
@@ -1452,11 +1457,14 @@ fn one_video(
         viewer::finished(terminal, &got.t, copied, options, None, has_home)
     });
     match shown {
-        Ok((left, saved)) => Ok(Ended::Left {
-            got: Box::new(got),
-            saved,
-            left,
-        }),
+        Ok(shown) => {
+            got.link_copied = shown.link_copied;
+            Ok(Ended::Left {
+                got: Box::new(got),
+                saved: shown.saved,
+                left: shown.left,
+            })
+        }
         Err(e) => terminal_gone(e),
     }
 }
@@ -1471,6 +1479,9 @@ fn notes(live: &Mutex<show::Live>) -> Vec<String> {
 fn copied_and_saved(got: Got, saved_in_viewer: Option<PathBuf>) -> (String, Option<anyhow::Error>) {
     let mut lines = String::new();
     match &got.copied {
+        _ if got.link_copied => lines.push_str(&format!(
+            "{GREEN}{TICK}{RESET} Copied to clipboard: the link to its video\n"
+        )),
         Some(Ok(())) => lines.push_str(&format!(
             "{GREEN}{TICK}{RESET} Copied to clipboard: {} words\n",
             text::thousands(got.t.words())
@@ -1511,9 +1522,15 @@ struct Got {
     video: Video,
     trail: viewer::Trail,
     under: Option<Under>,
+    /// Where it can be watched, which may still be being looked for, and what
+    /// its podcast lists. Not kept.
+    looking: Option<video::Looking>,
+    listed: Option<video::Link>,
     /// How many seconds transcribing on this Mac took, when it did.
     transcribed_in: Option<f64>,
     copied: Option<Result<()>>,
+    /// The link to its video was copied after that.
+    link_copied: bool,
     saved: Option<Result<PathBuf>>,
 }
 
@@ -1563,6 +1580,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         Err(_) => ytdlp::Origin::Link(url),
     };
     let stream = stream_in(lookup, site, tmp.path())?;
+    let looking = look_for_video(looked, stream.is_some(), show);
     let origin = stream.as_deref().map_or(origin, ytdlp::Origin::Stream);
 
     // The language to look for first: as asked, or this computer's own.
@@ -1595,12 +1613,14 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         mac: Outcome::NotNeeded,
     };
     let mut under = None;
+    let mut listed = None;
     // As yt-dlp says, or else a podcast's feed.
     let mut language = info.language.clone();
     if podcast && !here {
         let published = publishers(args, looked, only.is_some(), &mut trail, show)?;
         found = published.words;
         under = Some(published.under);
+        listed = published.video;
         language = language.or(published.language);
     } else if skip_captions {
         if let Some(mins) = paused {
@@ -1823,8 +1843,11 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         video,
         trail,
         under,
+        looking,
+        listed,
         transcribed_in,
         copied: None,
+        link_copied: false,
         saved,
     })
 }
@@ -1836,6 +1859,22 @@ struct Published {
     under: Under,
     /// What language the podcast's feed says it's in.
     language: Option<String>,
+    /// The video the feed lists for the episode.
+    video: Option<video::Link>,
+}
+
+/// Start looking for an episode's video, if Apple Podcasts gives a `stream`
+/// for it. Only for the screen: nothing's said of it elsewhere. Without a
+/// length to compare, nobody could say it's all there.
+fn look_for_video(looked: &Looked, stream: bool, show: &Show) -> Option<video::Looking> {
+    let length = looked.info.duration.filter(|l| *l > 0.0)?;
+    if !stream || !matches!(show, Show::Live(_)) {
+        return None;
+    }
+    let ytdlp::EpisodeSound::Stream(address) = ytdlp::episode_sound(&looked.answer) else {
+        return None;
+    };
+    Some(video::look(address, looked.link.clone(), length))
 }
 
 /// Look for a podcast's own transcript of an episode: Apple's public lookup
@@ -1874,6 +1913,7 @@ fn publishers(
             |why| publisher::Answer {
                 words: Err(why),
                 language: None,
+                video: None,
             },
             |feed| publisher::look(&feed, &wanted, args.lang.as_deref(), &ask),
         );
@@ -1915,6 +1955,7 @@ fn publishers(
         words,
         under,
         language: answer.language,
+        video: answer.video.as_deref().map(video::Link::listed),
     })
 }
 

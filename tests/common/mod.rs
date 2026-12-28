@@ -324,6 +324,7 @@ case "$*" in
   printf '%s\n\n' "$input" >> "$HOME/requests"
   url=$(printf '%s\n' "$input" | sed -n 's/^url = "https:\/\/\(.*\)"$/\1/p')
   file="$HOME/web/$(printf %s "$url" | tr / %)"
+  if [ -e "$file.moment" ]; then sleep "$(cat "$file.moment")"; fi
   if [ -e "$file.slow" ]; then echo "$$" > "$HOME/pids"; exec sleep 60; fi
   if [ -e "$file.status" ]; then cat "$file.status" >&2; exit; fi
   if [ ! -e "$file" ]; then printf '404 ' >&2; exit; fi
@@ -367,6 +368,11 @@ impl Web<'_> {
     /// Asking for `address` gets this: "302 https://elsewhere.com/".
     pub fn says(&self, address: &str, status: &str) {
         self.put_as(address, ".status", status);
+    }
+
+    /// What's at `address` takes this many seconds to come.
+    pub fn moment(&self, address: &str, seconds: usize) {
+        self.put_as(address, ".moment", &seconds.to_string());
     }
 
     /// Asking for `address` never gets an answer.
@@ -509,9 +515,12 @@ pub fn screen(written: &[u8]) -> Vec<String> {
                         _ => {}
                     }
                 }
-                // Copying, which ends in a bell.
+                // Copying, which ends in a bell, or a link, in "\x1b\\".
                 Some(']') => {
-                    chars.by_ref().find(|c| *c == '\u{7}');
+                    let end = chars.by_ref().find(|c| ['\u{7}', '\u{1b}'].contains(c));
+                    if end == Some('\u{1b}') {
+                        chars.next();
+                    }
                 }
                 _ => {}
             },

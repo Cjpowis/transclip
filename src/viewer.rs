@@ -22,15 +22,17 @@ use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::history::Place;
+use crate::icons::PLAY;
 use crate::look::{
-    AMBER, BAR_REST, DIM, INK, MUTED, RED, boxed, boxed_warning, capped, cut, green, keys_to_fit,
-    label_style,
+    self, AMBER, BAR_REST, DIM, INK, LINK, MUTED, RED, boxed, boxed_warning, capped, cut, green,
+    keys_to_fit, label_style,
 };
 use crate::platform::{Site, capitalised};
 use crate::progress::{CROSS, SPINNER, TICK};
 
 use crate::show::{Going, Live, SourceState, Stage, StageState, Which};
 use crate::transcribe::Tense;
+use crate::video::{Link, Looking};
 use crate::{Source, Transcript, cleanup, clipboard, save, text, transcribe, typing};
 
 /// The speech model on this Mac, as the VIDEO box names it.
@@ -99,6 +101,9 @@ pub struct Options {
     pub timestamps: bool,
     pub trail: Trail,
     pub under: Option<Under>,
+    /// Where an episode can be watched, and one that may be found yet.
+    pub videos: Vec<Link>,
+    pub looking: Option<Looking>,
     /// How many seconds transcribing on this Mac took, when it did.
     pub transcribed_in: Option<f64>,
     /// Where `s` saves: the `--save` folder, or Downloads when that's None.
@@ -145,6 +150,12 @@ struct App<'a> {
     on_match: bool,
     /// Asking whether to delete it.
     deleting: bool,
+    /// Which of the videos is chosen, while they're shown.
+    video: Option<usize>,
+    /// What came of copying one's link.
+    link_copied: Option<(String, Color)>,
+    /// A link was copied last, not the transcript.
+    link_last: bool,
     scroll: usize,
     wrapped_for: u16,
     lines: Vec<Wrapped>,
@@ -307,6 +318,54 @@ impl App<'_> {
             };
     }
 
+    /// Add the video that was being looked for, if it's been found. It's the
+    /// one that's been checked, so it goes first.
+    fn see_video(&mut self) {
+        if let Some(link) = self.opts.looking.as_mut().and_then(Looking::found) {
+            self.opts.videos.insert(0, link);
+            self.video = self.video.map(|chosen| chosen + 1);
+        }
+    }
+
+    fn choose_video(&mut self, from: usize, to: usize) {
+        self.video = Some(to);
+        // What was copied was the other's.
+        if from != to {
+            self.link_copied = None;
+        }
+    }
+
+    /// A key while the videos are shown. Says how it leaves the whole screen,
+    /// if it does.
+    fn video_key(&mut self, k: &KeyEvent, chosen: usize) -> Option<Left> {
+        match k.code {
+            _ if is_ctrl_c(k) => return Some(Left::Quit),
+            KeyCode::Char('q') => return Some(Left::Quit),
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('v') => self.video = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.choose_video(chosen, (chosen + 1).min(self.opts.videos.len() - 1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.choose_video(chosen, chosen.saturating_sub(1));
+            }
+            KeyCode::Enter | KeyCode::Char('c') => {
+                let copied = clipboard::copy(&self.opts.videos[chosen].url);
+                self.link_copied = Some(match copied {
+                    Ok(()) => {
+                        self.link_last = true;
+                        // It's no longer the transcript that's there.
+                        let now = format!("{TICK} Link copied. Press c to copy the transcript");
+                        self.status = (now, green());
+                        (format!("{TICK} Link copied to your clipboard"), green())
+                    }
+                    Err(e) => (format!("{CROSS} Couldn't copy: {e}"), RED),
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
     fn max_scroll(&self) -> usize {
         self.lines.len().saturating_sub(self.page.max(1))
     }
@@ -335,6 +394,7 @@ impl App<'_> {
             Err(e) => (format!("{CROSS} Couldn't copy: {e}"), RED),
         };
         self.copied |= copied.is_ok();
+        self.link_last &= copied.is_err();
     }
 }
 
@@ -529,6 +589,15 @@ pub fn is_ctrl_c(k: &KeyEvent) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')
 }
 
+/// How the finished screen went.
+pub struct Shown {
+    pub left: Left,
+    /// Where the transcript was saved with `s`, if it was.
+    pub saved: Option<PathBuf>,
+    /// The last thing copied was the link to a video.
+    pub link_copied: bool,
+}
+
 /// The finished screen, until it's left: by q, or by Esc, which goes back to
 /// the home screen if there is one (`has_home`). `copied`: None if auto-copy
 /// was turned off, otherwise whether it worked. Returns how it was left, and
@@ -540,7 +609,7 @@ pub fn finished<'a>(
     opts: Options,
     from_history: Option<FromHistory<'a>>,
     has_home: bool,
-) -> Result<(Left, Option<PathBuf>)> {
+) -> Result<Shown> {
     let status = said_when_finished(copied, &opts.saved);
     let mut app = App {
         t,
@@ -550,6 +619,9 @@ pub fn finished<'a>(
         go_to_match: true,
         on_match: false,
         deleting: false,
+        video: None,
+        link_copied: None,
+        link_last: false,
         scroll: 0,
         wrapped_for: 0,
         lines: Vec::new(),
@@ -559,7 +631,12 @@ pub fn finished<'a>(
         saved_here: None,
         has_home,
     };
-    event_loop(terminal, &mut app).map(|left| (left, app.saved_here))
+    let left = event_loop(terminal, &mut app)?;
+    Ok(Shown {
+        left,
+        saved: app.saved_here,
+        link_copied: app.link_last,
+    })
 }
 
 /// Whether this, on "Delete this transcript?", deletes it: y, pressed on
@@ -597,6 +674,7 @@ fn said_when_finished(
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
     let mut waiting = VecDeque::new();
     loop {
+        app.see_video();
         cleanup::on_screen(|| terminal.draw(|f| draw(f, app)))?;
         let (event, alone) = match waiting.pop_front() {
             Some(event) => event,
@@ -620,6 +698,12 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                 // n, Esc or anything else keeps it.
                 _ => app.deleting = false,
             },
+            Event::Key(k) if k.kind == KeyEventKind::Press && app.video.is_some() => {
+                let chosen = app.video.unwrap_or(0);
+                if let Some(left) = app.video_key(&k, chosen) {
+                    return Ok(left);
+                }
+            }
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if let Some(left) = leaving(&k, app.has_home) {
                     return Ok(left);
@@ -628,6 +712,10 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                     KeyCode::Char('c') => app.copy(),
                     KeyCode::Char('s') => app.save(),
                     KeyCode::Char('n') => app.next_match(),
+                    KeyCode::Char('v') if !app.opts.videos.is_empty() => {
+                        app.video = Some(0);
+                        app.link_copied = None;
+                    }
                     KeyCode::Char('x') if alone => app.deleting = app.from_history.is_some(),
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_by(1),
                     KeyCode::Up | KeyCode::Char('k') => app.scroll_by(-1),
@@ -640,6 +728,8 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                     _ => {}
                 }
             }
+            // Not the transcript, unseen behind the videos.
+            Event::Mouse(_) if app.video.is_some() => {}
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollDown => app.scroll_by(3),
                 MouseEventKind::ScrollUp => app.scroll_by(-3),
@@ -996,6 +1086,8 @@ fn working_keys(width: usize, has_home: bool) -> Line<'static> {
 enum Fit {
     /// Everything.
     Full,
+    /// All but that there's a video, which the keys say too.
+    Most,
     /// Just the title, the heading, the source that was used and the status.
     Short,
     /// As Short, without the heading.
@@ -1004,7 +1096,7 @@ enum Fit {
 
 /// The VIDEO box's lines.
 fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
-    let compact = fit != Fit::Full;
+    let compact = !matches!(fit, Fit::Full | Fit::Most);
     let t = app.t;
     let trail = app.opts.trail;
     let mut out: Vec<Line<'static>> = textwrap::wrap(&t.title, width)
@@ -1108,6 +1200,13 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     }
     if !compact {
         out.push(Line::default());
+        if !app.opts.videos.is_empty() && fit == Fit::Full {
+            let there = match app.opts.videos.iter().any(|v| v.checked) {
+                true => "Video available",
+                false => "Video listed by the podcast",
+            };
+            out.push(Line::from(format!("{PLAY} {there}")).fg(LINK));
+        }
     }
 
     // The status can be long (a saved file's path), so it wraps.
@@ -1178,40 +1277,174 @@ fn saved_keys(app: &App, width: usize) -> Line<'static> {
 
 /// The keys, with smaller gaps on a narrow screen, then without Scroll,
 /// then just the ways out, so Quit is never cut off.
-fn keys_line(width: usize, has_home: bool) -> Line<'static> {
-    if !has_home {
-        return keys_to_fit(
-            &[
-                &[
-                    ("c", "Copy"),
-                    ("s", "Save"),
-                    ("↑↓", "Scroll"),
-                    ("q", "Quit"),
-                ],
-                &[("c", "Copy"), ("s", "Save"), ("q", "Quit")],
-                &[("q", "Quit")],
-            ],
-            width,
-        );
+fn keys_line(width: usize, has_home: bool, video: bool) -> Line<'static> {
+    let (copy, save, scroll) = (("c", "Copy"), ("s", "Save"), ("↑↓", "Scroll"));
+    let watch: &[(&str, &str)] = if video { &[("v", "Video")] } else { &[] };
+    let quit = [("q", "Quit")];
+    let out: &[(&str, &str)] = match has_home {
+        true => &[("Esc", "Back"), ("q", "Quit")],
+        false => &quit,
+    };
+    let mut choices = vec![
+        [&[copy, save], watch, &[scroll], out].concat(),
+        [&[copy, save], watch, out].concat(),
+    ];
+    if video {
+        choices.push([&[copy], watch, out].concat());
+        choices.push([watch, out].concat());
     }
-    keys_to_fit(
-        &[
-            &[
-                ("c", "Copy"),
-                ("s", "Save"),
-                ("↑↓", "Scroll"),
-                ("Esc", "Back"),
-                ("q", "Quit"),
-            ],
-            &[("c", "Copy"), ("s", "Save"), ("Esc", "Back"), ("q", "Quit")],
-            &[("Esc", "Back"), ("q", "Quit")],
-            &[("q", "Quit")],
-        ],
-        width,
-    )
+    choices.extend([out.to_vec(), quit.to_vec()]);
+    let choices: Vec<&[(&str, &str)]> = choices.iter().map(Vec::as_slice).collect();
+    keys_to_fit(&choices, width)
+}
+
+/// Where an episode can be watched, one of them `chosen`: each with what's
+/// known of it, and its whole link. `room` is how many lines there are.
+fn draw_videos(f: &mut Frame, app: &App, chosen: usize) {
+    let area = capped(f.area());
+    let width = area.width.saturating_sub(4).max(10) as usize;
+    let room = area.height.saturating_sub(2) as usize;
+    let all = &app.opts.videos;
+    // Each line, and the link it's part of.
+    let mut lines = videos_lines(app, chosen, 0..all.len(), width, false);
+    if lines.len() > room {
+        lines = videos_lines(app, chosen, 0..all.len(), width, true);
+    }
+    if lines.len() > room {
+        lines = videos_lines(app, chosen, chosen..chosen + 1, width, true);
+    }
+    let copy = (look::ENTER, "Copy link");
+    let does: &[(&str, &str)] = match all.len() {
+        0 | 1 => &[copy],
+        _ => &[("↑↓", "Choose"), copy],
+    };
+    let mut back = look::keys(&[("Esc", "Back")], 0).spans;
+    back.extend([
+        Span::raw(" "),
+        Span::styled("─", Style::new().fg(look::quiet())),
+    ]);
+    let back = Line::from(back);
+    let does = look::keys_on_edge(does);
+    let mut frame = boxed("VIDEO", None);
+    // The way back is on it whatever else there's room for.
+    if does.width() + back.width() + 3 <= area.width as usize {
+        frame = frame.title_bottom(does);
+    }
+    let frame = frame.title_bottom(back.right_aligned());
+    let inside = frame.inner(area);
+    let (lines, links): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
+    let marks: Vec<(u16, u16, usize)> = (inside.y..inside.bottom())
+        .zip(lines.iter().zip(&links))
+        .filter_map(|(y, (line, link))| Some((y, line.width() as u16, (*link)?)))
+        .collect();
+    look::fitted(f, area, frame, lines);
+    let indent = VIDEO_INDENT.len() as u16;
+    for (y, width, link) in marks {
+        let at = (inside.x + indent, y);
+        look::link(f.buffer_mut(), at, width - indent, &all[link].url);
+    }
+}
+
+/// How far in what's said of a video is.
+const VIDEO_INDENT: &str = "   ";
+
+/// The lines for the videos in `which`, saying less where it's `compact`, each
+/// with which one's link it's part of, if it is.
+fn videos_lines(
+    app: &App,
+    chosen: usize,
+    which: Range<usize>,
+    width: usize,
+    compact: bool,
+) -> Vec<(Line<'static>, Option<usize>)> {
+    const INDENT: &str = VIDEO_INDENT;
+    let room = width.saturating_sub(INDENT.len() + 1).max(1);
+    let gap = || (!compact).then(|| (Line::default(), None));
+    let mut out: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+    out.extend(gap());
+    let title = format!("  {}", cut(&app.t.title, width.saturating_sub(2)));
+    out.push((Line::from(title).bold(), None));
+    out.extend(gap());
+    for (i, link) in app.opts.videos.iter().enumerate() {
+        if !which.contains(&i) {
+            continue;
+        }
+        let (tag, colour, about) = match link.checked {
+            true => (
+                format!("{TICK} full length"),
+                green(),
+                "The episode's own page. Checked: it has a picture and is about as long as the episode.",
+            ),
+            false => (
+                "not checked".to_string(),
+                AMBER,
+                "Listed by the podcast. It may be shorter or edited.",
+            ),
+        };
+        let row = video_row(link.site, &tag, colour, width, i == chosen);
+        out.push((row, None));
+        if !compact {
+            out.extend(
+                textwrap::wrap(about, room)
+                    .into_iter()
+                    .map(|l| (Line::from(format!("{INDENT}{l}")).fg(MUTED), None)),
+            );
+        }
+        // All of it, so that it can be read, on as many lines as it takes.
+        let url: Vec<char> = link.url.chars().collect();
+        out.extend(url.chunks(room).map(|part| {
+            let part: String = part.iter().collect();
+            (Line::from(format!("{INDENT}{part}")).fg(LINK), Some(i))
+        }));
+        out.extend(gap());
+    }
+    let (said, colour) = app.link_copied.clone().unwrap_or_else(|| {
+        let how = "Copy a link, or tap it if your terminal opens links.";
+        (how.to_string(), MUTED)
+    });
+    out.extend(
+        textwrap::wrap(&said, width.saturating_sub(2).max(1))
+            .into_iter()
+            .map(|l| (Line::from(format!("  {l}")).fg(colour), None)),
+    );
+    out
+}
+
+/// A video's site, and whether it's been checked. The one chosen is on a soft
+/// band, with the key that copies it.
+fn video_row(site: &str, tag: &str, colour: Color, width: usize, chosen: bool) -> Line<'static> {
+    let name = match chosen {
+        true => Style::new().fg(green()).bold(),
+        false => look::text(),
+    };
+    let mut spans = vec![
+        Span::styled(if chosen { "▌" } else { " " }, Style::new().fg(green())),
+        Span::raw("  "),
+        Span::styled(site.to_string(), name),
+        Span::styled(format!("  {tag}"), Style::new().fg(colour)),
+    ];
+    if chosen {
+        let key = Span::styled(format!("{} Copy ", look::ENTER), name);
+        let used: usize = spans.iter().map(Span::width).sum();
+        let left = width.saturating_sub(used);
+        spans.push(match left > key.width() {
+            true => Span::raw(" ".repeat(left - key.width())),
+            false => Span::raw(" ".repeat(left)),
+        });
+        if left > key.width() {
+            spans.push(key);
+        }
+        for span in &mut spans {
+            span.style = span.style.bg(look::band());
+        }
+    }
+    Line::from(spans)
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
+    if let Some(chosen) = app.video {
+        return draw_videos(f, app, chosen);
+    }
     let area = capped(f.area());
     // Each box has a border and a column of padding on each side.
     let width = area.width.saturating_sub(4).max(10) as usize;
@@ -1220,6 +1453,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     let mut fit = Fit::Full;
     let mut video = video_lines(app, width, fit);
     if video.len() as u16 + 2 + 1 + 6 + 1 > area.height {
+        fit = Fit::Most;
+        video = video_lines(app, width, fit);
+    }
+    if video.len() as u16 + 2 + 1 + 6 + 1 > area.height {
         fit = Fit::Short;
         video = video_lines(app, width, fit);
     }
@@ -1227,7 +1464,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         fit = Fit::Tiny;
         video = video_lines(app, width, fit);
     }
-    let compact = fit != Fit::Full;
+    let compact = !matches!(fit, Fit::Full | Fit::Most);
     let site = crate::show::site_of(&app.t.url);
     let [video_area, _, body_area, keys_area] = Layout::vertical([
         Constraint::Length(video.len() as u16 + 2),
@@ -1295,7 +1532,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     let keys = if app.from_history.is_some() {
         saved_keys(app, keys_area.width as usize)
     } else {
-        keys_line(keys_area.width as usize, app.has_home)
+        let video = !app.opts.videos.is_empty();
+        keys_line(keys_area.width as usize, app.has_home, video)
     };
     f.render_widget(Paragraph::new(keys), keys_area);
 }
@@ -1390,6 +1628,8 @@ mod tests {
             unknown_language: false,
             other_language: None,
             under: None,
+            videos: Vec::new(),
+            looking: None,
         };
         screen_of(t, opts, w, h, has_home)
     }
@@ -1413,6 +1653,8 @@ mod tests {
             unknown_language: false,
             other_language: other_language.map(str::to_string),
             under,
+            videos: Vec::new(),
+            looking: None,
         };
         screen_of(t, opts, w, 40, false)
     }
@@ -1426,6 +1668,9 @@ mod tests {
             go_to_match: true,
             on_match: false,
             deleting: false,
+            video: None,
+            link_copied: None,
+            link_last: false,
             scroll: 0,
             wrapped_for: 0,
             lines: Vec::new(),
@@ -1457,7 +1702,12 @@ mod tests {
         (0..a.height)
             .map(|y| {
                 (0..a.width)
-                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .map(|x| {
+                        // Without the mark that makes it part of a link.
+                        let symbol = buf[(x, y)].symbol();
+                        let plain = symbol.split("\x1b\\").nth(1).unwrap_or(symbol);
+                        plain.split('\x1b').next().unwrap_or(plain).to_string()
+                    })
                     .collect()
             })
             .collect::<Vec<String>>()
@@ -1606,6 +1856,188 @@ mod tests {
         }
     }
 
+    fn on_apple() -> Link {
+        Link {
+            site: "Apple Podcasts",
+            url: "https://podcasts.apple.com/gb/podcast/harbour-lights-radio/id1200000001?i=1000812345678".into(),
+            checked: true,
+        }
+    }
+
+    /// The finished screen for an episode that can be watched here, and which
+    /// of them is chosen, if they're being shown.
+    fn watching(videos: Vec<Link>, video: Option<usize>, w: u16, h: u16) -> Terminal<TestBackend> {
+        let t = podcast(Source::Captions("en".into()));
+        let used = |used| {
+            if used {
+                Outcome::Used
+            } else {
+                Outcome::NotNeeded
+            }
+        };
+        let opts = Options {
+            text_only: false,
+            timestamps: false,
+            trail: Trail {
+                captions: used(true),
+                auto: used(false),
+                mac: used(false),
+            },
+            transcribed_in: None,
+            save_dir: None,
+            saved: None,
+            unknown_language: false,
+            other_language: None,
+            under: None,
+            videos,
+            looking: None,
+        };
+        let mut app = App {
+            t: &t,
+            opts,
+            from_history: None,
+            at_match: 0,
+            go_to_match: false,
+            on_match: false,
+            deleting: false,
+            video,
+            link_copied: None,
+            link_last: false,
+            scroll: 0,
+            wrapped_for: 0,
+            lines: Vec::new(),
+            page: 1,
+            status: (format!("{TICK} Copied to your clipboard"), green()),
+            copied: true,
+            saved_here: None,
+            has_home: true,
+        };
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        term
+    }
+
+    #[test]
+    fn an_episode_with_video_says_so_and_one_without_does_not() {
+        let listed = Link::listed("abc123XYZ_0");
+        for w in [59, 100] {
+            for (videos, says) in [
+                (vec![on_apple()], "Video available"),
+                (vec![on_apple(), listed.clone()], "Video available"),
+                (vec![listed.clone()], "Video listed by the podcast"),
+            ] {
+                let s = as_text(&watching(videos, None, w, 40));
+                assert!(s.contains(&format!("{PLAY} {says} ")), "{s}");
+                let keys = s.trim_end().lines().last().unwrap();
+                for key in ["c  Copy", "s  Save", "v  Video", "Esc  Back", "q  Quit"] {
+                    assert!(keys.contains(key), "{w}, {key}: {keys}");
+                }
+            }
+            let s = as_text(&watching(vec![], None, w, 40));
+            assert!(!s.contains("Video") && !s.contains(" v "), "{s}");
+        }
+        // Where there's little room, the key alone, and nothing else is left
+        // out for it.
+        for h in 10..30 {
+            let with = as_text(&watching(vec![on_apple()], None, 59, h));
+            let without = as_text(&watching(vec![], None, 59, h));
+            assert!(with.contains("v  Video"), "{h}: {with}");
+            for line in ["Apple Podcasts · ", "TRANSCRIPTION TAKEN FROM"] {
+                assert_eq!(with.contains(line), without.contains(line), "{h}: {with}");
+            }
+        }
+        for w in 20..60 {
+            let s = as_text(&watching(vec![on_apple()], None, w, 40));
+            let keys = s.trim_end().lines().last().unwrap();
+            assert!(
+                keys.contains("Quit") || keys.contains("Back"),
+                "{w}: {keys}"
+            );
+            assert_eq!(keys.contains("Copy"), w >= 38, "{w}: {keys}");
+        }
+    }
+
+    #[test]
+    fn checked_and_listed_videos_are_told_apart() {
+        let both = vec![on_apple(), Link::listed("abc123XYZ_0")];
+        for w in [59, 100] {
+            let s = as_text(&watching(both.clone(), Some(0), w, 40));
+            let row = |starts: &str| s.lines().find(|l| l.contains(starts)).unwrap();
+            assert!(row(" VIDEO ").contains('╭'));
+            assert!(s.contains("How bridges hold themselves up"), "{s}");
+            let apple = row("Apple Podcasts");
+            assert!(
+                apple.contains(&format!("▌  Apple Podcasts  {TICK} full length")),
+                "{s}"
+            );
+            assert!(apple.contains("Copy"), "{s}");
+            assert!(s.contains("The episode's own page. Checked:"), "{s}");
+            let youtube = row("YouTube  ");
+            assert!(youtube.contains("YouTube  not checked"), "{s}");
+            assert!(!youtube.contains("Copy"), "{s}");
+            assert!(
+                s.contains("Listed by the podcast. It may be shorter or edited."),
+                "{s}"
+            );
+            assert!(s.contains("https://youtu.be/abc123XYZ_0"), "{s}");
+            assert!(
+                s.contains("Choose") && s.contains("Copy link") && s.contains("Esc  Back"),
+                "{s}"
+            );
+        }
+        let s = as_text(&watching(both, Some(1), 59, 40));
+        assert!(s.contains("▌  YouTube  not checked"), "{s}");
+        // With one there's nothing to choose.
+        let s = as_text(&watching(vec![on_apple()], Some(0), 59, 40));
+        assert!(!s.contains("Choose") && s.contains("Copy link"), "{s}");
+    }
+
+    /// However little room there is, down to a very small screen.
+    #[test]
+    fn the_whole_link_can_be_read_on_a_phone() {
+        let both = vec![on_apple(), Link::listed("abc123XYZ_0")];
+        for (w, h) in [
+            (59, 40),
+            (59, 16),
+            (59, 11),
+            (59, 8),
+            (40, 20),
+            (30, 12),
+            (120, 40),
+        ] {
+            for (chosen, link) in both.iter().enumerate() {
+                let s = as_text(&watching(both.clone(), Some(chosen), w, h));
+                let inside = |l: &str| l.trim_matches(['│', ' ']).to_string();
+                let joined: String = s.lines().map(inside).collect();
+                assert!(joined.contains(&link.url), "{w}x{h}, {chosen}:\n{s}");
+                assert!(s.contains("Back"), "{w}x{h}:\n{s}");
+            }
+        }
+    }
+
+    /// Both rows of one that's in two.
+    #[test]
+    fn each_piece_of_a_link_opens_all_of_it() {
+        let link = on_apple();
+        let term = watching(vec![link.clone()], Some(0), 59, 40);
+        let buf = term.backend().buffer();
+        let mark = format!("\x1b]8;;{}\x1b\\", link.url);
+        let mut opened = String::new();
+        let mut rows = Vec::new();
+        for (x, y) in (0..40).flat_map(|y| (0..59).map(move |x| (x, y))) {
+            if let Some(letter) = buf[(x, y)].symbol().strip_prefix(&mark) {
+                opened.push_str(letter.split('\x1b').next().unwrap());
+                rows.push(y);
+            }
+        }
+        assert_eq!(opened, link.url);
+        rows.dedup();
+        assert_eq!(rows.len(), 2);
+        // The words are where they'd be without.
+        let s = as_text(&term);
+        assert!(s.lines().all(|l| l.chars().count() == 59), "{s}");
+    }
+
     #[test]
     fn why_a_publishers_transcript_was_not_used_stays_on_the_screen() {
         let t = podcast(Source::Parakeet);
@@ -1639,6 +2071,8 @@ mod tests {
             unknown_language: false,
             other_language: Some("de".into()),
             under: None,
+            videos: Vec::new(),
+            looking: None,
         };
         let s = screen_of(&t, opts, 80, 12, false);
         assert!(s.contains("! not in English"), "{s}");
@@ -2043,6 +2477,8 @@ mod tests {
                     unknown_language: false,
                     other_language: None,
                     under: None,
+                    videos: Vec::new(),
+                    looking: None,
                 },
                 from_history: Some(FromHistory {
                     when: "Mon 23rd November 2026, 15:02".into(),
@@ -2058,6 +2494,9 @@ mod tests {
                 go_to_match: true,
                 on_match: false,
                 deleting: false,
+                video: None,
+                link_copied: None,
+                link_last: false,
                 scroll: 0,
                 wrapped_for: 0,
                 lines: Vec::new(),
@@ -2629,6 +3068,8 @@ mod tests {
                 unknown_language: false,
                 other_language: None,
                 under: None,
+                videos: Vec::new(),
+                looking: None,
             };
             let mut app = App {
                 t: &t,
@@ -2642,6 +3083,9 @@ mod tests {
                 go_to_match: false,
                 on_match: false,
                 deleting: false,
+                video: None,
+                link_copied: None,
+                link_last: false,
                 status: (String::new(), green()),
                 copied: false,
                 saved_here: None,
@@ -2700,6 +3144,8 @@ mod tests {
                     unknown_language: false,
                     other_language: None,
                     under: None,
+                    videos: Vec::new(),
+                    looking: None,
                 },
                 scroll: 0,
                 wrapped_for: 0,
@@ -2710,6 +3156,9 @@ mod tests {
                 go_to_match: false,
                 on_match: false,
                 deleting: false,
+                video: None,
+                link_copied: None,
+                link_last: false,
                 status: (String::new(), green()),
                 copied: false,
                 saved_here: None,

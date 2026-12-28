@@ -1,10 +1,12 @@
 //! How every full screen looks: the colours, the rounded boxes with a
 //! highlighted label on the top edge, and the key buttons.
 
+use std::num::NonZeroU16;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use ratatui::Frame;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -339,9 +341,52 @@ pub fn key_help(f: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Mark what's drawn in `width` columns from `x` on row `y` as a link, for a
+/// terminal that can open them (OSC 8). Any part of it opens all of `url`,
+/// though it's drawn over several rows. Each letter is marked by itself, as
+/// only those that change are drawn again.
+pub fn link(buf: &mut Buffer, (x, y): (u16, u16), width: u16, url: &str) {
+    // Nothing that could end the mark early, and do something else.
+    if crate::web::Address::read(url).is_none() {
+        return;
+    }
+    for x in x..x.saturating_add(width) {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            let marked = format!("\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\", cell.symbol());
+            cell.set_symbol(&marked)
+                .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_letter_of_a_link_opens_all_of_it() {
+        let mut buf = Buffer::with_lines(["ab https://a.com/x yz"]);
+        let before = Buffer::empty(buf.area);
+        link(&mut buf, (3, 0), 15, "https://a.com/x");
+        assert_eq!(
+            buf[(3, 0)].symbol(),
+            "\x1b]8;;https://a.com/x\x1b\\h\x1b]8;;\x1b\\"
+        );
+        let marked = |x| buf[(x, 0)].symbol().contains("https://a.com/x");
+        let which: Vec<u16> = (0..21).filter(|x| marked(*x)).collect();
+        assert_eq!(which, (3..18).collect::<Vec<_>>());
+        // Every one is drawn where it was, and none that's the same again.
+        let drawn: Vec<u16> = before.diff(&buf).iter().map(|(x, ..)| *x).collect();
+        assert!((3..18).all(|x| drawn.contains(&x)), "{drawn:?}");
+        assert!(drawn.contains(&19) && drawn.contains(&0), "{drawn:?}");
+        assert!(buf.diff(&buf.clone()).is_empty());
+        // Off the edge, or with something in it that isn't an address.
+        link(&mut buf, (20, 0), 9, "https://a.com/x");
+        link(&mut buf, (0, 5), 9, "https://a.com/x");
+        let mut buf = Buffer::with_lines(["ab"]);
+        link(&mut buf, (0, 0), 2, "https://a.com/\x1b\\\x1b[2J");
+        assert_eq!(buf, Buffer::with_lines(["ab"]));
+    }
 
     #[test]
     fn cut_ends_with_an_ellipsis_only_when_it_cuts() {

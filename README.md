@@ -79,8 +79,8 @@ Transclip takes the first of these that works:
 For a podcast episode there are two places:
 
 1. **The publisher's transcript**, if the podcast has published one with the
-   episode. Nothing is downloaded but the words, so it takes a second or two,
-   in any language. If it says who's speaking, so does your transcript.
+   episode. No sound is downloaded, so it takes a second or two, in any
+   language. If it says who's speaking, so does your transcript.
 2. **Transcribing the audio on your Mac**, as above. An hour-long episode takes
    about two minutes.
 
@@ -94,6 +94,13 @@ It never uses the transcripts Apple makes itself.
 
 The transcript is the podcast's language if there's a choice, or the one you
 ask for with `--lang`.
+
+If the episode can be watched too, the transcript screen says so, and `v` shows
+where: its page in Apple Podcasts, once Transclip has checked that there's a
+picture and that it's about as long as the episode, or a YouTube video the
+podcast lists for it, which isn't checked. Return copies the link. In a terminal
+that opens links you can tap it instead. The video itself is never downloaded,
+and nothing about it is saved.
 
 Want a fresh transcript made on your Mac? Use `transclip -t` to skip
 everything else and go straight to transcribing the audio. English only. For a
