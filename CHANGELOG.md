@@ -15,6 +15,11 @@
     every episode transcribed on your Mac needs `-t`.
   - History says which copies are the publisher's and which are Parakeet's, and
     pasting an episode you have offers both.
+- **Where to watch a podcast.** When an episode has video, the transcript screen
+  says so and `v` shows the link: its page in Apple Podcasts, checked to have a
+  picture and to be about as long as the episode, or a YouTube video the podcast
+  lists, which isn't checked. Return copies it, over SSH too. The video isn't
+  downloaded, and nothing about it is saved.
 - **Podcasts in other languages.** If a podcast says it isn't in English and has
   no transcript of its own, Transclip still transcribes it, and warns you that
   the speech model only understands English.
