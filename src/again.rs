@@ -247,6 +247,7 @@ pub fn question(
     let mut field = Field::new();
     field.insert(pasted);
     let question = Question {
+        label: "TRANSCLIP",
         top: vec![bold(HEADING), gap()],
         top_right: Vec::new(),
         field: Some(Box::new(move |width| {

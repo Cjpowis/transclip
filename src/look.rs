@@ -230,6 +230,26 @@ pub fn keys_on_edge_to_fit(choices: &[&[(&str, &str)]], width: u16) -> Line<'sta
         .unwrap_or_else(|| keys_on_edge(choices.last().copied().unwrap_or_default()))
 }
 
+/// Keys on the bottom edge of a frame `width` columns wide: on the left, and the
+/// way out on the right, if there's room for both.
+pub fn edges(
+    frame: Block<'static>,
+    left: &[(&str, &str)],
+    right: (&str, &str),
+    width: u16,
+) -> Block<'static> {
+    let left = keys_on_edge(left);
+    let mut done = keys(&[right], 0).spans;
+    done.extend([Span::raw(" "), Span::styled("─", Style::new().fg(quiet()))]);
+    let done = Line::from(done);
+    let both = left.width() + done.width() + 3 <= width as usize;
+    let frame = frame.title_bottom(left);
+    match both {
+        true => frame.title_bottom(done.right_aligned()),
+        false => frame,
+    }
+}
+
 /// A page in one frame: a label and maybe a note on its top left, and maybe
 /// something on its top right, if there's room for it.
 pub fn page(
@@ -320,6 +340,76 @@ pub fn over(f: &mut Frame, area: Rect, w: u16, h: u16, label: &str) -> Rect {
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
+}
+
+/// A slim bar at the left of the row that's chosen.
+pub fn marker(chosen: bool) -> Span<'static> {
+    if chosen {
+        Span::styled("▌", Style::new().fg(green()))
+    } else {
+        Span::raw(" ")
+    }
+}
+
+/// The row's spans, with a soft band behind them if it's the one chosen.
+pub fn banded(spans: Vec<Span<'static>>, chosen: bool) -> Line<'static> {
+    if !chosen {
+        return Line::from(spans);
+    }
+    Line::from(
+        spans
+            .into_iter()
+            .map(|s| s.patch_style(Style::new().bg(band())))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The ways to sort, with the one in use marked and the one highlighted lit.
+pub fn sort_menu(f: &mut Frame, area: Rect, sorts: &[(&str, &str)], at: usize, current: usize) {
+    let inner = over(f, area, 40, sorts.len() as u16 + 4, "SORT BY");
+    let width = inner.width as usize;
+    let mut lines = vec![Line::default()];
+    for (i, (name, hint)) in sorts.iter().enumerate() {
+        let lit = i == at;
+        let dot = if i == current { "● " } else { "  " };
+        let style = if lit {
+            Style::new().fg(green()).bold()
+        } else {
+            text()
+        };
+        let gap = width.saturating_sub(1 + 2 + name.len() + hint.chars().count() + 1);
+        lines.push(banded(
+            vec![
+                marker(lit),
+                Span::styled(dot, Style::new().fg(green())),
+                Span::styled(name.to_string(), style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(format!("{hint} "), Style::new().fg(faint())),
+            ],
+            lit,
+        ));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// On the right edge of `area`, from `y` down: which `view` of `all` lines are
+/// shown, from `start`. Nothing if they all are.
+pub fn scroll_bar(f: &mut Frame, area: Rect, y: u16, view: usize, start: usize, all: usize) {
+    if all <= view || view == 0 {
+        return;
+    }
+    let thumb = (view * view / all).max(1);
+    let pos = (view - thumb) * start / (all - view).max(1);
+    for i in 0..thumb {
+        let rect = Rect {
+            x: area.x + area.width - 1,
+            y: y + (pos + i) as u16,
+            width: 1,
+            height: 1,
+        };
+        let bar = Span::styled("┃", Style::new().fg(MUTED));
+        f.render_widget(Paragraph::new(bar), rect);
+    }
 }
 
 /// Every key a screen takes, and what each does, over it until a key's

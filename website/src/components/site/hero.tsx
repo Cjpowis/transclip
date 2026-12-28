@@ -140,8 +140,9 @@ export function Hero({
           className="mx-auto mt-6 max-w-3xl text-lg text-pretty text-ink-soft sm:text-xl"
         >
           Paste a YouTube, Facebook or Apple Podcasts link. Transclip fetches
-          the captions, or listens for itself, then copies the whole transcript,
-          ready for ChatGPT, your notes, or anywhere else.
+          the words if someone has written them down, or transcribes them on your
+          Mac, then copies the whole transcript, ready for ChatGPT, your notes, or
+          anywhere else.
         </motion.p>
 
         <motion.div

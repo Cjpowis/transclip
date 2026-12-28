@@ -19,7 +19,10 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::dates::Day;
 use crate::field::{Edit, Field, Look};
 use crate::history::{History, Hits, Kept, Listed, Search, Trouble, briefly};
-use crate::look::{self, AMBER, ENTER, MUTED, RED, capped, cut, green, keys_on_edge, page};
+use crate::look::{
+    self, AMBER, ENTER, MUTED, RED, banded, capped, cut, green, keys_on_edge, marker, page,
+    sort_menu,
+};
 use crate::progress::CROSS;
 use crate::settings::Settings;
 use crate::text;
@@ -30,6 +33,8 @@ use crate::{cleanup, viewer};
 pub enum Asked {
     /// A transcript, and what was being searched for.
     Open(i64, Option<Search>),
+    /// This much of a link, for the box on the home screen.
+    Link(String),
     Back,
     Quit,
 }
@@ -39,6 +44,8 @@ enum Act {
     Nothing,
     /// What's in the box changed.
     Search,
+    /// It's a link, but for its h: that opened History.
+    Link,
     Open,
     Back,
     Quit,
@@ -193,6 +200,11 @@ impl Browse {
         };
         browse.read(history)?;
         Ok(browse)
+    }
+
+    /// Start on the list, where letters are keys, rather than in the search.
+    pub fn start_in_list(&mut self) {
+        self.in_list = !self.all.is_empty();
     }
 
     /// Read it all again.
@@ -488,7 +500,7 @@ impl Browse {
             match self.take(event, history, &mut right_behind) {
                 Act::Nothing => {}
                 Act::Search => self.look_again(history),
-                Act::Open if self.quitting() => {
+                Act::Open | Act::Link if self.quitting() => {
                     self.finish_deleting(history);
                     return Ok(Asked::Quit);
                 }
@@ -498,6 +510,10 @@ impl Browse {
                         let search = self.found.as_ref().map(|f| f.search.clone());
                         return Ok(Asked::Open(id, search));
                     }
+                }
+                Act::Link => {
+                    self.finish_deleting(history);
+                    return Ok(Asked::Link(format!("h{}", self.field.text())));
                 }
                 Act::Back => {
                     self.finish_deleting(history);
@@ -642,7 +658,7 @@ impl Browse {
         self.in_list = false;
         self.next.extend(run.next);
         let act = self.insert(&run.words);
-        if !run.enter {
+        if !run.enter || act == Act::Link {
             act
         } else if act == Act::Search {
             // Enter on what was typed a moment before opens it once it's been
@@ -655,7 +671,11 @@ impl Browse {
     }
 
     fn insert(&mut self, words: &str) -> Act {
-        if self.field.insert(words) {
+        let typed = self.field.insert(words);
+        let box_starts = |link: &str| self.field.text().starts_with(link);
+        if box_starts("ttps://") || box_starts("ttp://") {
+            Act::Link
+        } else if typed {
             Act::Search
         } else {
             Act::Nothing
@@ -1062,7 +1082,8 @@ impl Browse {
         }
         f.render_widget(Paragraph::new(lines).block(frame), area);
         if let Some(at) = self.sorting {
-            sort_menu(f, area, at, self.settings.sort as usize);
+            let sorts: Vec<_> = SORTS.into_iter().zip(HINTS).collect();
+            sort_menu(f, area, &sorts, at, self.settings.sort as usize);
         }
         if self.help {
             help_box(f, area);
@@ -1077,7 +1098,12 @@ impl Browse {
             return vec![("↑↓", "Choose"), (ENTER, "Sort"), ("Esc", "Close")];
         }
         if !self.in_list {
-            return vec![("↑↓", "Choose"), (ENTER, "Open"), ("Esc", "Back")];
+            // What's found is in the order of the search.
+            let list = match self.field.is_empty() {
+                true => "List and sort",
+                false => "List",
+            };
+            return vec![("↓", list), (ENTER, "Open"), ("Esc", "Back")];
         }
         if self.pending.is_some() {
             return vec![("u", "Undo"), ("↑↓", "Choose"), (ENTER, "Open")];
@@ -1617,57 +1643,6 @@ struct Cols {
     lead: usize,
 }
 
-/// A slim bar at the left of the row that's chosen.
-fn marker(chosen: bool) -> Span<'static> {
-    if chosen {
-        Span::styled("▌", Style::new().fg(green()))
-    } else {
-        Span::raw(" ")
-    }
-}
-
-/// The row's spans, with a soft band behind them if it's the one chosen.
-fn banded(spans: Vec<Span<'static>>, chosen: bool) -> Line<'static> {
-    if !chosen {
-        return Line::from(spans);
-    }
-    Line::from(
-        spans
-            .into_iter()
-            .map(|s| s.patch_style(Style::new().bg(look::band())))
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// The ways to sort, with the one in use marked and the one highlighted lit.
-fn sort_menu(f: &mut Frame, area: Rect, at: usize, current: usize) {
-    let inner = look::over(f, area, 40, SORTS.len() as u16 + 4, "SORT BY");
-    let width = inner.width as usize;
-    let mut lines = vec![Line::default()];
-    for (i, name) in SORTS.iter().enumerate() {
-        let lit = i == at;
-        let dot = if i == current { "● " } else { "  " };
-        let style = if lit {
-            Style::new().fg(green()).bold()
-        } else {
-            look::text()
-        };
-        let hint = HINTS[i];
-        let gap = width.saturating_sub(1 + 2 + name.len() + hint.chars().count() + 1);
-        lines.push(banded(
-            vec![
-                marker(lit),
-                Span::styled(dot, Style::new().fg(green())),
-                Span::styled(name.to_string(), style),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(format!("{hint} "), Style::new().fg(look::faint())),
-            ],
-            lit,
-        ));
-    }
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
 /// Every key the list takes, and what it does.
 fn help_box(f: &mut Frame, area: Rect) {
     let keys = [
@@ -2119,6 +2094,61 @@ mod tests {
         press(&mut browse, &history, KeyCode::Down);
         press(&mut browse, &history, KeyCode::Esc);
         assert_eq!((browse.sorting, browse.settings.sort), (None, 2));
+    }
+
+    #[test]
+    fn sorting_is_in_sight_whichever_way_history_is_opened() {
+        let (_dir, history, mut browse) = four();
+        let edge = |browse: &mut Browse| rows(browse, &history, 59, 24).last().unwrap().clone();
+        // On the search box, where s is typing.
+        assert!(edge(&mut browse).contains("↓  List and sort"));
+        // On the list, where it sorts.
+        browse.start_in_list();
+        assert!(edge(&mut browse).contains("s  Sort"));
+        press(&mut browse, &history, KeyCode::Char('s'));
+        assert!(
+            rows(&mut browse, &history, 59, 24)
+                .join("\n")
+                .contains("SORT BY")
+        );
+        press(&mut browse, &history, KeyCode::Esc);
+        // What's found in a search is in the order of the search.
+        typed_in(&mut browse, &history, "/c");
+        assert!(!edge(&mut browse).contains("sort"));
+    }
+
+    /// Every link starts with an h, and that opens History. The rest of it says
+    /// what it was, however it comes and however long after.
+    #[test]
+    fn a_link_whose_h_opened_history_is_known_for_one() {
+        for start in ["ttps://", "ttp://"] {
+            // Typed, or as keys one at a time.
+            let (_dir, history, mut browse) = four();
+            browse.start_in_list();
+            typed_in(&mut browse, &history, start.strip_suffix('/').unwrap());
+            let last = press(&mut browse, &history, KeyCode::Char('/'));
+            assert_eq!(last, Act::Link);
+            assert_eq!(browse.field.text(), start);
+        }
+        // All at once, with an Enter behind it.
+        let (_dir, history, mut browse) = four();
+        browse.start_in_list();
+        let mut rest: VecDeque<Event> = "tps://youtu.be/abc123XYZ_0"
+            .chars()
+            .map(|c| Event::Key(KeyCode::Char(c).into()))
+            .chain([Event::Key(KeyCode::Enter.into())])
+            .collect();
+        let t = Event::Key(KeyCode::Char('t').into());
+        let act = browse.take(t, &history, &mut |_| rest.pop_front());
+        assert_eq!(act, Act::Link);
+        assert_eq!(browse.field.text(), "ttps://youtu.be/abc123XYZ_0");
+        // Nothing else is.
+        let (_dir, history, mut browse) = four();
+        typed_in(&mut browse, &history, "https:/");
+        assert_eq!(
+            press(&mut browse, &history, KeyCode::Char('/')),
+            Act::Search
+        );
     }
 
     #[test]

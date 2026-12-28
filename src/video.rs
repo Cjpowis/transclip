@@ -146,7 +146,11 @@ pub fn look(stream: String, page: String, stated: f64) -> Looking {
             until: Instant::now() + TIME,
             stop: &stop,
         };
-        shows_all(&|at| web::find(at, LIST, &ask).ok(), &stream, stated).then(|| Link {
+        let find = |at: &str| {
+            let found = web::find(at, LIST, &ask).ok()?;
+            Some((found.all, found.at))
+        };
+        shows_all(&find, &stream, stated).then(|| Link {
             site: Platform::ApplePodcasts.name(),
             url: page,
             checked: true,

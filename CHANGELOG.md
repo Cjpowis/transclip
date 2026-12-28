@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (28 December 2026)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before. Your History carries over.
 
 - **Publisher's transcripts for podcasts.** Some podcasts publish a transcript
   with each episode. Transclip now looks for it first and, if it's a good one,
@@ -20,11 +23,31 @@
   picture and to be about as long as the episode, or a YouTube video the podcast
   lists, which isn't checked. Return copies it, over SSH too. The video isn't
   downloaded, and nothing about it is saved.
+- **Podcast sources,** in Options, or with `transclip podcasts`: the podcasts
+  you've used, and whether each one publishes transcripts. Search them, sort
+  them, and open one to test it, look for its feed again if it has moved, or
+  turn its transcripts off so it's always transcribed on your Mac. `a` adds one,
+  by its link or one of its episodes'.
+  - It's off until you turn on **Remember podcasts**, as it's a record of what
+    you listen to. It's separate from History, and turning it off asks whether
+    to forget them.
+  - **A feed address of your own,** for a podcast that Apple lists the wrong
+    place for, or a feed that's yours. It's checked first, and nothing changes
+    until you say yes. Transclip never rewrites one you set: if it stops
+    answering, Apple's is used for that episode and it says so.
+  - For scripts and assistants, `transclip podcasts list`, `show`, `test`, `add`
+    and `set`, with `--json`. They only say what they would change unless you add
+    `--yes`.
 - **Podcasts in other languages.** If a podcast says it isn't in English and has
   no transcript of its own, Transclip still transcribes it, and warns you that
   the speech model only understands English.
+- **`H` opens History** from the home screen, on its list, so `s` sorts it
+  straight away. History's search now says that `↓` goes to the list, where
+  sorting is.
 - **Clearer words for transcripts made on your Mac.** Every screen now says
   "Transcribed locally by Parakeet", not "Listening on this Mac".
+- If another program has your History open, Transclip waits a second for it, as
+  it meant to, not nearly three.
 
 ## 0.6.1 (28 December 2026)
 

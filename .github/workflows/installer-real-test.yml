@@ -38,6 +38,7 @@ env:
 jobs:
   simulated:
     name: The installer's 126 checks, with stand-ins
+    if: github.repository == 'Cjpowis/transclip' # nowhere else
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -76,13 +77,13 @@ jobs:
           sudo rm -rf /opt/homebrew
           # GitHub's image may also put Homebrew on every shell's PATH; a new
           # Mac doesn't, and the check below must prove the installer's line.
-          for f in $(grep -rl homebrew /etc/paths.d /etc/zprofile /etc/zshrc /etc/profile /etc/bashrc 2>/dev/null); do
+          while IFS= read -r f; do
             case "$f" in
               /etc/paths.d/*) sudo rm -f "$f" ;;
               *) sudo sed -i '' '/[Hh]omebrew/d' "$f" ;;
             esac
             echo "Took Homebrew out of $f"
-          done
+          done < <(grep -rl homebrew /etc/paths.d /etc/zprofile /etc/zshrc /etc/profile /etc/bashrc 2>/dev/null)
           for f in ~/.zprofile ~/.zshrc ~/.bash_profile ~/.bashrc ~/.profile; do
             if [ -f "$f" ]; then sed -i '' '/brew shellenv/d;/[Hh]omebrew/d' "$f"; fi
           done
@@ -117,7 +118,7 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           test -x /opt/homebrew/bin/brew || fail "Homebrew not installed"
-          [ "$(grep -c 'brew shellenv' ~/.zprofile)" = 1 ] || fail "~/.zprofile should have the line exactly once"
+          [ "$(grep -c 'brew shellenv' ~/.zprofile)" = 1 ] || fail "The .zprofile should have the line exactly once"
           grep -q "Transclip $WANT is installed" install.log || fail "didn't say Transclip $WANT is installed"
           grep -q "already done" install.log || fail "didn't say Homebrew's Next steps are done"
           grep -q "brew analytics off" install.log || fail "didn't mention Homebrew's statistics"

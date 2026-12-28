@@ -30,8 +30,10 @@ export function Showcases() {
             stays on your Mac, in a file only your user account can read, and
             you can delete any transcript in it. Apart from History and any
             transcript you save as a file, Transclip keeps just the speech
-            model, the last error message and a note of when to try captions
-            again. Downloads are deleted afterwards, even if you stop partway.
+            model, what you choose in Options, the podcasts you've used if you
+            turn that on, the last error message and a note of when to try
+            captions again. Downloads are deleted afterwards, even if you stop
+            partway.
           </TileText>
         </Tile>
 

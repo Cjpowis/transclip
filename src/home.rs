@@ -55,7 +55,10 @@ enum Act {
     Open(usize),
     /// Pin or unpin one, by its place in Recent.
     Pin(usize),
+    /// Its search.
     History,
+    /// Its list, where letters are keys.
+    HistoryList,
     Options,
     Quit,
 }
@@ -69,7 +72,10 @@ pub enum Asked {
     Open(i64),
     /// Pin or unpin a transcript's video.
     Pin(i64),
+    /// Its search.
     History,
+    /// Its list, where letters are keys.
+    HistoryList,
     Options,
     Quit,
 }
@@ -289,7 +295,9 @@ impl Home {
                 Act::Nothing => {}
                 Act::Go => return Ok(Asked::Link(self.field.text().to_string())),
                 // Ctrl-C came right behind, so that's what's wanted.
-                Act::Open(_) | Act::Pin(_) | Act::History | Act::Options if self.quitting() => {
+                Act::Open(_) | Act::Pin(_) | Act::History | Act::HistoryList | Act::Options
+                    if self.quitting() =>
+                {
                     return Ok(Asked::Quit);
                 }
                 Act::Open(at) => {
@@ -303,6 +311,7 @@ impl Home {
                     }
                 }
                 Act::History => return Ok(Asked::History),
+                Act::HistoryList => return Ok(Asked::HistoryList),
                 Act::Options => return Ok(Asked::Options),
                 Act::Quit => return Ok(Asked::Quit),
             }
@@ -345,8 +354,11 @@ impl Home {
         if self.o_opens_options() && !run.enter && matches!(run.words.as_str(), "o" | "O") {
             return Act::Options;
         }
-        // The same for ? and every key, / and History's search, and P for
-        // pinning.
+        // The same for H and History, which knows the rest of a link when one
+        // follows; ? and every key, / and History's search, and P for pinning.
+        if self.o_opens_options() && !run.enter && matches!(run.words.as_str(), "h" | "H") {
+            return Act::HistoryList;
+        }
         if self.o_opens_options() && !run.enter && run.words == "?" {
             self.help = true;
             return Act::Nothing;
@@ -425,7 +437,7 @@ impl Home {
     /// A whole paste, which is for the box wherever it lands. What's in there
     /// has been answered if something's said under it, so then a paste takes
     /// its place: joined on, it would only be answered the same way again.
-    fn paste(&mut self, pasted: &str) {
+    pub fn paste(&mut self, pasted: &str) {
         self.chosen = None;
         if self.under != Under::Nothing {
             self.clear();
@@ -457,12 +469,14 @@ impl Home {
             None => vec![(ENTER, "Go"), ("Esc", "Quit")],
         };
         let keys = keys_on_edge(&keys);
-        // Options on the right, if there's room for it beside them.
-        let options = options_on_edge();
-        let room = keys.width() + options.width() + 3 <= area.width as usize;
+        // History and Options on the right, if there's room beside them for
+        // both, or for Options.
+        let fits = |right: &Line| keys.width() + right.width() + 3 <= area.width as usize;
+        let both = (self.recent.count > 0).then(|| on_edge(&[("H", "History"), OPTIONS]));
+        let right = both.into_iter().chain([on_edge(&[OPTIONS])]).find(fits);
         let mut frame = boxed("TRANSCLIP", None).title_bottom(keys);
-        if room && self.o_opens_options() {
-            frame = frame.title_bottom(options.right_aligned());
+        if let Some(right) = right.filter(|_| self.o_opens_options()) {
+            frame = frame.title_bottom(right.right_aligned());
         }
         // The whole window, whatever's in it.
         f.render_widget(ratatui::widgets::Paragraph::new(lines).block(frame), area);
@@ -476,6 +490,7 @@ impl Home {
                     ("↑↓", "Choose a video"),
                     (ENTER, "Open the one chosen"),
                     ("P", "Pin it to the top, or unpin it"),
+                    ("H", "History: all your transcripts, to sort and more"),
                     ("/", "Search all your transcripts"),
                     ("O", "Options"),
                     ("Esc", "Back, or quit"),
@@ -740,7 +755,8 @@ impl Home {
             stat("Storage", size(self.recent.bytes), "Last one", last),
             Line::default(),
             Line::from(vec![
-                Span::styled("    Press ", faint),
+                Span::styled("    H", look::key_style()),
+                Span::styled(" for History, ", faint),
                 Span::styled("/", look::key_style()),
                 Span::styled(" to search all your transcripts", faint),
             ]),
@@ -808,9 +824,11 @@ impl Home {
     }
 }
 
-/// The key for Options, for the right of the bottom edge.
-fn options_on_edge() -> Line<'static> {
-    let mut spans = look::keys(&[("O", "Options")], 0).spans;
+const OPTIONS: (&str, &str) = ("O", "Options");
+
+/// Keys for the right of the bottom edge.
+fn on_edge(keys: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = look::keys(keys, 2).spans;
     spans.extend([Span::raw(" "), Span::styled("─", quiet())]);
     Line::from(spans)
 }
@@ -1249,6 +1267,44 @@ mod tests {
     }
 
     #[test]
+    fn h_opens_history_on_its_list_while_the_box_is_empty() {
+        for c in ['h', 'H'] {
+            let mut home = Home::new();
+            home.show_recent(five());
+            let h = press(KeyCode::Char(c));
+            assert_eq!(home.take(h.clone(), &mut nothing_behind), Act::HistoryList);
+            // In Recent too.
+            frame(&mut home, 59, 30);
+            home.key(&KeyCode::Down.into());
+            assert_eq!(home.take(h.clone(), &mut nothing_behind), Act::HistoryList);
+            // With something in the box, it goes in there.
+            let mut home = with("https://youtu.be/");
+            home.take(h, &mut nothing_behind);
+            assert_eq!(home.field.text(), format!("https://youtu.be/{c}"));
+        }
+        // / still goes to the search.
+        let slash = press(KeyCode::Char('/'));
+        assert_eq!(Home::new().take(slash, &mut nothing_behind), Act::History);
+    }
+
+    #[test]
+    fn history_is_offered_beside_options_when_there_is_one_and_room() {
+        let mut home = Home::new();
+        home.show_recent(five());
+        let edge = |home: &mut Home, w| frame(home, w, 30).last().unwrap().clone();
+        assert!(edge(&mut home, 100).contains("H  History   O  Options"));
+        // On a phone, Overview says so.
+        let phone = frame(&mut home, 59, 40).join("\n");
+        assert!(phone.contains("O  Options"), "{phone}");
+        assert!(
+            phone.contains("H for History, / to search all your transcripts"),
+            "{phone}"
+        );
+        // With none kept there's nothing to open.
+        assert!(!edge(&mut Home::new(), 100).contains("History"));
+    }
+
+    #[test]
     fn options_is_offered_only_while_o_would_open_it() {
         let edge = |home: &mut Home| frame(home, 59, 30).last().unwrap().clone();
         assert!(edge(&mut Home::new()).contains("O  Options"));
@@ -1256,7 +1312,7 @@ mod tests {
         // Not where there's no room for it beside the other keys (Enter is a
         // word on Windows, so they're wider there).
         let keys = keys_on_edge(&[(ENTER, "Go"), ("Esc", "Quit")]).width();
-        let room = (keys + options_on_edge().width() + 3) as u16;
+        let room = (keys + on_edge(&[OPTIONS]).width() + 3) as u16;
         let edge = |w| frame(&mut Home::new(), w, 30).last().unwrap().clone();
         assert!(edge(room).contains("Options"));
         assert!(!edge(room - 1).contains("Options"));

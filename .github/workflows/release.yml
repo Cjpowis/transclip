@@ -34,6 +34,7 @@ env:
 jobs:
   release:
     name: Check, test, build and draft
+    if: github.repository == 'Cjpowis/transclip' # nowhere else
     runs-on: macos-latest
     timeout-minutes: 45
     permissions:
@@ -45,7 +46,7 @@ jobs:
           fetch-depth: 0 # main's history, to check the tag is on it
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable 2026-10-16
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
       - name: Check the tag, the version and the changelog
         run: |
           set -euo pipefail
@@ -70,7 +71,7 @@ jobs:
               echo "::error::CHANGELOG.md still says \"$heading\". Put the release date in its heading first."
               exit 1 ;;
           esac
-          if ! printf '%s\n' "$heading" | grep -Eq '^## [0-9.]+ \([0-9]{1,2} [A-Z][a-z]+ [0-9]{4}\)$'; then
+          if ! grep -Eq '^## [0-9.]+ \([0-9]{1,2} [A-Z][a-z]+ [0-9]{4}\)$' <<< "$heading"; then
             echo "::error::The CHANGELOG.md heading \"$heading\" has no date like \"(2 December 2026)\"."
             exit 1
           fi
@@ -86,7 +87,8 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          cargo --version | grep -q '^cargo 1\.99\.1 '
+          said="$(cargo --version)"
+          grep -q '^cargo 1\.100\.1 ' <<< "$said"
           cargo test --release --locked --all-targets
           shasum -a 256 target/release/transclip | tee "$RUNNER_TEMP/tested.sha256"
       - name: Build
@@ -97,7 +99,8 @@ jobs:
           shasum -a 256 -c "$RUNNER_TEMP/tested.sha256" ||
             { echo "::error::The release build isn't the program the tests ran."; exit 1; }
           version="${GITHUB_REF_NAME#v}"
-          ./target/release/transclip --version | grep -Fq "$version"
+          said="$(./target/release/transclip --version)"
+          grep -Fq "$version" <<< "$said"
           minos="$(otool -l target/release/transclip | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
           echo "The binary needs macOS $minos or newer."
           test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
@@ -108,7 +111,7 @@ jobs:
           strings target/release/transclip > "$RUNNER_TEMP/strings.txt"
           others="$(grep -o '/Users/[^/[:space:]]*' "$RUNNER_TEMP/strings.txt" | sort -u | grep -v -x "$HOME" || true)"
           if [ -n "$others" ]; then
-            echo "::error::The binary names a home folder other than this runner's: $(echo $others)"
+            echo "::error::The binary names a home folder other than this runner's: ${others//$'\n'/ }"
             exit 1
           fi
       - name: Licence notices

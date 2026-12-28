@@ -26,13 +26,22 @@ const ONE_NAME: Duration = Duration::from_secs(5);
 
 /// An https address taken apart, to be put together again for curl, so that
 /// what was checked is what's asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Address {
     /// In lower case.
     pub site: String,
     /// From the first "/" or "?", without any "#".
     pub rest: String,
 }
+
+/// By what's asked for: "https://good.com" is "https://good.com/".
+impl PartialEq for Address {
+    fn eq(&self, other: &Address) -> bool {
+        self.url() == other.url()
+    }
+}
+
+impl Eq for Address {}
 
 impl Address {
     /// None unless it's a plain address on a public site: https, with no
@@ -361,11 +370,21 @@ struct Means<'a> {
 
 /// What's at `address`, if there's no more of it than `most` bytes.
 pub fn get(address: &str, most: usize, ask: &Ask) -> Result<Vec<u8>, Trouble> {
-    find(address, most, ask).map(|(all, _)| all)
+    find(address, most, ask).map(|found| found.all)
 }
 
-/// The same, and where it was in the end.
-pub fn find(address: &str, most: usize, ask: &Ask) -> Result<(Vec<u8>, Address), Trouble> {
+/// What was at an address, and where that led.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub all: Vec<u8>,
+    /// Where it was in the end.
+    pub at: Address,
+    /// The same, if it has moved there for good.
+    pub for_good: Option<Address>,
+}
+
+/// The same as `get`, and where it was in the end.
+pub fn find(address: &str, most: usize, ask: &Ask) -> Result<Found, Trouble> {
     if (ask.stop)() {
         return Err(Trouble::Stopped);
     }
@@ -442,19 +461,19 @@ fn addresses_in(said: &str) -> Vec<IpAddr> {
 enum Came {
     All(Vec<u8>),
     /// It's somewhere else.
-    Moved(String),
+    Moved {
+        to: String,
+        for_good: bool,
+    },
 }
 
-fn get_with(
-    means: &Means,
-    address: &str,
-    most: usize,
-    ask: &Ask,
-) -> Result<(Vec<u8>, Address), Trouble> {
+fn get_with(means: &Means, address: &str, most: usize, ask: &Ask) -> Result<Found, Trouble> {
     if means.proxy {
         return Err(Trouble::Proxy);
     }
     let mut at = Address::read(address).ok_or(Trouble::Refused)?;
+    // Whether every move so far was, if there's been one.
+    let mut for_good: Option<bool> = None;
     for _ in 0..=REDIRECTS {
         // Where it leads is looked up afresh each time, and curl kept to it:
         // the answer can be another a moment later.
@@ -474,8 +493,17 @@ fn get_with(
             came => came,
         };
         match came.map_err(|(trouble, _)| trouble)? {
-            Came::All(all) => return Ok((all, at)),
-            Came::Moved(next) => at = at.join(&next).ok_or(Trouble::Refused)?,
+            Came::All(all) => {
+                return Ok(Found {
+                    all,
+                    for_good: for_good.unwrap_or(false).then(|| at.clone()),
+                    at,
+                });
+            }
+            Came::Moved { to, for_good: this } => {
+                at = at.join(&to).ok_or(Trouble::Refused)?;
+                for_good = Some(for_good.unwrap_or(true) && this);
+            }
         }
     }
     Err(Trouble::Failed)
@@ -506,7 +534,10 @@ fn request(
     let (status, next) = meta.split_once(' ').unwrap_or((meta, ""));
     match (said.status.code(), status.parse::<u16>().unwrap_or(0)) {
         (Some(0), 200..=299) => Ok(Came::All(said.out)),
-        (Some(0), 301 | 302 | 303 | 307 | 308) => Ok(Came::Moved(next.to_string())),
+        (Some(0), status @ (301 | 302 | 303 | 307 | 308)) => Ok(Came::Moved {
+            to: next.to_string(),
+            for_good: matches!(status, 301 | 308),
+        }),
         (_, 400..=499) => Err((Trouble::Gone, false)),
         (_, 500..) => Err((Trouble::Failed, true)),
         // Couldn't connect, or was cut off. Not a timeout (28): that's been
@@ -722,6 +753,21 @@ mod tests {
         }
     }
 
+    /// Darknet Diaries' feed says it's at the first; Apple, at the second.
+    #[test]
+    fn addresses_asked_for_the_same_way_are_the_same() {
+        let read = |at: &str| Address::read(at).unwrap();
+        for (one, other, same) in [
+            ("https://good.com", "https://good.com/", true),
+            ("https://good.com?a=1", "HTTP://Good.com/?a=1#top", true),
+            ("https://good.com/feed", "https://good.com/feed/", false),
+            ("https://good.com/feed", "https://good.com/Feed", false),
+            ("https://good.com/", "https://www.good.com/", false),
+        ] {
+            assert_eq!(read(one) == read(other), same, "{one} {other}");
+        }
+    }
+
     #[test]
     fn another_address_is_read_from_where_it_was_found() {
         let from = Address::read("https://a.com/one/two.m3u8?k=1").unwrap();
@@ -872,6 +918,7 @@ cat "$here/input.$$" >> "$here/inputs"
 times=$(grep -cF "url = \"$url\"" "$here/inputs")
 echo "$$" > "$here/pid"
 case $url in
+*/go/30*) rest=${url#*/go/}; printf '%s https://www.site.com/go/%s' "${rest%%/*}" "${rest#*/}" >&2 ;;
 */for-ever) while :; do echo "and on and on and on and on and on and on and on"; done ;;
 */hangs) exec sleep 60 ;;
 */to-an-address) printf '302 http://10.0.0.1/' >&2 ;;
@@ -908,7 +955,23 @@ esac
         }
 
         fn get_with(&self, proxy: bool, address: &str, most: usize, stop: Stop) -> Got {
-            let curl = || Ok(Command::new(self.dir.path().join("curl")));
+            self.find(proxy, address, most, stop).map(|found| found.all)
+        }
+
+        fn find(
+            &self,
+            proxy: bool,
+            address: &str,
+            most: usize,
+            stop: Stop,
+        ) -> Result<Found, Trouble> {
+            // By the shell. Run as a program it could be refused, just after it's
+            // written: another test starting one has a copy of it open.
+            let curl = || {
+                let mut curl = Command::new("/bin/sh");
+                curl.arg(self.dir.path().join("curl"));
+                Ok(curl)
+            };
             let names = |site: &str| match site {
                 "www.site.com" => vec![ip("93.184.215.14"), ip("2606:4700::1111")],
                 "other.site.com" => vec![ip("93.184.215.15")],
@@ -926,7 +989,7 @@ esac
                 until: Instant::now() + Duration::from_secs(20),
                 stop,
             };
-            get_with(&means, address, most, &ask).map(|(all, _)| all)
+            get_with(&means, address, most, &ask)
         }
 
         fn get(&self, address: &str) -> Got {
@@ -1024,6 +1087,30 @@ esac
             let addresses = curl.asked();
             assert_eq!(addresses.len(), asked, "{addresses:?}");
             assert!(addresses.iter().all(|a| a.starts_with("https://")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_permanent_moves_count() {
+        for (path, for_good) in [
+            ("go/301/end", true),
+            ("go/308/end", true),
+            ("go/301/308/end", true),
+            ("go/302/end", false),
+            ("go/303/end", false),
+            ("go/307/end", false),
+            ("go/301/302/end", false),
+            ("go/302/301/end", false),
+            ("end", false),
+        ] {
+            let curl = Curl::new();
+            let address = format!("https://www.site.com/{path}");
+            let found = curl.find(false, &address, 1000, &|| false).unwrap();
+            let last = curl.asked().pop().unwrap();
+            assert!(last.ends_with("/end") && found.at.url() == last, "{last}");
+            let there = for_good.then_some(last);
+            assert_eq!(found.for_good.map(|at| at.url()), there, "{path}");
         }
     }
 

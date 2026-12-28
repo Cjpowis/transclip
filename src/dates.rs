@@ -26,7 +26,7 @@ const WEEKDAYS: [&str; 7] = [
     "Wednesday",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Day {
     pub year: i64,
     /// From 1.
@@ -35,7 +35,7 @@ pub struct Day {
 }
 
 /// A day, and a time of day.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct When {
     pub day: Day,
     pub hour: u32,
