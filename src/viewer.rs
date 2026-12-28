@@ -154,6 +154,8 @@ struct App<'a> {
     video: Option<usize>,
     /// What came of copying one's link.
     link_copied: Option<(String, Color)>,
+    /// A link was copied last, not the transcript.
+    link_last: bool,
     scroll: usize,
     wrapped_for: u16,
     lines: Vec<Wrapped>,
@@ -325,6 +327,14 @@ impl App<'_> {
         }
     }
 
+    fn choose_video(&mut self, from: usize, to: usize) {
+        self.video = Some(to);
+        // What was copied was the other's.
+        if from != to {
+            self.link_copied = None;
+        }
+    }
+
     /// A key while the videos are shown. Says how it leaves the whole screen,
     /// if it does.
     fn video_key(&mut self, k: &KeyEvent, chosen: usize) -> Option<Left> {
@@ -333,13 +343,16 @@ impl App<'_> {
             KeyCode::Char('q') => return Some(Left::Quit),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('v') => self.video = None,
             KeyCode::Down | KeyCode::Char('j') => {
-                self.video = Some((chosen + 1).min(self.opts.videos.len() - 1));
+                self.choose_video(chosen, (chosen + 1).min(self.opts.videos.len() - 1));
             }
-            KeyCode::Up | KeyCode::Char('k') => self.video = Some(chosen.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.choose_video(chosen, chosen.saturating_sub(1));
+            }
             KeyCode::Enter | KeyCode::Char('c') => {
                 let copied = clipboard::copy(&self.opts.videos[chosen].url);
                 self.link_copied = Some(match copied {
                     Ok(()) => {
+                        self.link_last = true;
                         // It's no longer the transcript that's there.
                         let now = format!("{TICK} Link copied. Press c to copy the transcript");
                         self.status = (now, green());
@@ -381,6 +394,7 @@ impl App<'_> {
             Err(e) => (format!("{CROSS} Couldn't copy: {e}"), RED),
         };
         self.copied |= copied.is_ok();
+        self.link_last &= copied.is_err();
     }
 }
 
@@ -575,6 +589,15 @@ pub fn is_ctrl_c(k: &KeyEvent) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')
 }
 
+/// How the finished screen went.
+pub struct Shown {
+    pub left: Left,
+    /// Where the transcript was saved with `s`, if it was.
+    pub saved: Option<PathBuf>,
+    /// The last thing copied was the link to a video.
+    pub link_copied: bool,
+}
+
 /// The finished screen, until it's left: by q, or by Esc, which goes back to
 /// the home screen if there is one (`has_home`). `copied`: None if auto-copy
 /// was turned off, otherwise whether it worked. Returns how it was left, and
@@ -586,7 +609,7 @@ pub fn finished<'a>(
     opts: Options,
     from_history: Option<FromHistory<'a>>,
     has_home: bool,
-) -> Result<(Left, Option<PathBuf>)> {
+) -> Result<Shown> {
     let status = said_when_finished(copied, &opts.saved);
     let mut app = App {
         t,
@@ -598,6 +621,7 @@ pub fn finished<'a>(
         deleting: false,
         video: None,
         link_copied: None,
+        link_last: false,
         scroll: 0,
         wrapped_for: 0,
         lines: Vec::new(),
@@ -607,7 +631,12 @@ pub fn finished<'a>(
         saved_here: None,
         has_home,
     };
-    event_loop(terminal, &mut app).map(|left| (left, app.saved_here))
+    let left = event_loop(terminal, &mut app)?;
+    Ok(Shown {
+        left,
+        saved: app.saved_here,
+        link_copied: app.link_last,
+    })
 }
 
 /// Whether this, on "Delete this transcript?", deletes it: y, pressed on
@@ -699,6 +728,8 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                     _ => {}
                 }
             }
+            // Not the transcript, unseen behind the videos.
+            Event::Mouse(_) if app.video.is_some() => {}
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollDown => app.scroll_by(3),
                 MouseEventKind::ScrollUp => app.scroll_by(-3),
@@ -1055,6 +1086,8 @@ fn working_keys(width: usize, has_home: bool) -> Line<'static> {
 enum Fit {
     /// Everything.
     Full,
+    /// All but that there's a video, which the keys say too.
+    Most,
     /// Just the title, the heading, the source that was used and the status.
     Short,
     /// As Short, without the heading.
@@ -1063,7 +1096,7 @@ enum Fit {
 
 /// The VIDEO box's lines.
 fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
-    let compact = fit != Fit::Full;
+    let compact = !matches!(fit, Fit::Full | Fit::Most);
     let t = app.t;
     let trail = app.opts.trail;
     let mut out: Vec<Line<'static>> = textwrap::wrap(&t.title, width)
@@ -1167,7 +1200,7 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     }
     if !compact {
         out.push(Line::default());
-        if !app.opts.videos.is_empty() {
+        if !app.opts.videos.is_empty() && fit == Fit::Full {
             let there = match app.opts.videos.iter().any(|v| v.checked) {
                 true => "Video available",
                 false => "Video listed by the podcast",
@@ -1255,6 +1288,7 @@ fn keys_line(width: usize, has_home: bool, video: bool) -> Line<'static> {
     let choices = [
         [&[copy, save], watch, &[scroll], out].concat(),
         [&[copy, save], watch, out].concat(),
+        [&[copy], watch, out].concat(),
         [watch, out].concat(),
         out.to_vec(),
         quit.to_vec(),
@@ -1418,6 +1452,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     let mut fit = Fit::Full;
     let mut video = video_lines(app, width, fit);
     if video.len() as u16 + 2 + 1 + 6 + 1 > area.height {
+        fit = Fit::Most;
+        video = video_lines(app, width, fit);
+    }
+    if video.len() as u16 + 2 + 1 + 6 + 1 > area.height {
         fit = Fit::Short;
         video = video_lines(app, width, fit);
     }
@@ -1425,7 +1463,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         fit = Fit::Tiny;
         video = video_lines(app, width, fit);
     }
-    let compact = fit != Fit::Full;
+    let compact = !matches!(fit, Fit::Full | Fit::Most);
     let site = crate::show::site_of(&app.t.url);
     let [video_area, _, body_area, keys_area] = Layout::vertical([
         Constraint::Length(video.len() as u16 + 2),
@@ -1631,6 +1669,7 @@ mod tests {
             deleting: false,
             video: None,
             link_copied: None,
+            link_last: false,
             scroll: 0,
             wrapped_for: 0,
             lines: Vec::new(),
@@ -1862,6 +1901,7 @@ mod tests {
             deleting: false,
             video,
             link_copied: None,
+            link_last: false,
             scroll: 0,
             wrapped_for: 0,
             lines: Vec::new(),
@@ -1895,12 +1935,25 @@ mod tests {
             let s = as_text(&watching(vec![], None, w, 40));
             assert!(!s.contains("Video") && !s.contains(" v "), "{s}");
         }
-        // Where there's little room, the key alone.
-        let s = as_text(&watching(vec![on_apple()], None, 59, 14));
-        assert!(
-            !s.contains("Video available") && s.contains("v  Video"),
-            "{s}"
-        );
+        // Where there's little room, the key alone, and nothing else is left
+        // out for it.
+        for h in 10..30 {
+            let with = as_text(&watching(vec![on_apple()], None, 59, h));
+            let without = as_text(&watching(vec![], None, 59, h));
+            assert!(with.contains("v  Video"), "{h}: {with}");
+            for line in ["Apple Podcasts · ", "TRANSCRIPTION TAKEN FROM"] {
+                assert_eq!(with.contains(line), without.contains(line), "{h}: {with}");
+            }
+        }
+        for w in 20..60 {
+            let s = as_text(&watching(vec![on_apple()], None, w, 40));
+            let keys = s.trim_end().lines().last().unwrap();
+            assert!(
+                keys.contains("Quit") || keys.contains("Back"),
+                "{w}: {keys}"
+            );
+            assert_eq!(keys.contains("Copy"), w >= 38, "{w}: {keys}");
+        }
     }
 
     #[test]
@@ -2442,6 +2495,7 @@ mod tests {
                 deleting: false,
                 video: None,
                 link_copied: None,
+                link_last: false,
                 scroll: 0,
                 wrapped_for: 0,
                 lines: Vec::new(),
@@ -3030,6 +3084,7 @@ mod tests {
                 deleting: false,
                 video: None,
                 link_copied: None,
+                link_last: false,
                 status: (String::new(), green()),
                 copied: false,
                 saved_here: None,
@@ -3102,6 +3157,7 @@ mod tests {
                 deleting: false,
                 video: None,
                 link_copied: None,
+                link_last: false,
                 status: (String::new(), green()),
                 copied: false,
                 saved_here: None,

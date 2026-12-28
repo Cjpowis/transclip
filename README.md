@@ -79,8 +79,8 @@ Transclip takes the first of these that works:
 For a podcast episode there are two places:
 
 1. **The publisher's transcript**, if the podcast has published one with the
-   episode. Nothing is downloaded but the words, so it takes a second or two,
-   in any language. If it says who's speaking, so does your transcript.
+   episode. No sound is downloaded, so it takes a second or two, in any
+   language. If it says who's speaking, so does your transcript.
 2. **Transcribing the audio on your Mac**, as above. An hour-long episode takes
    about two minutes.
 

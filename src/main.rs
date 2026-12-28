@@ -1242,7 +1242,7 @@ fn open_saved(
         has_home,
     );
     let (left, saved_in_viewer) = match shown {
-        Ok(shown) => shown,
+        Ok(shown) => (shown.left, shown.saved),
         Err(e) => terminal_gone(e),
     };
     let lines = match copied {
@@ -1457,11 +1457,14 @@ fn one_video(
         viewer::finished(terminal, &got.t, copied, options, None, has_home)
     });
     match shown {
-        Ok((left, saved)) => Ok(Ended::Left {
-            got: Box::new(got),
-            saved,
-            left,
-        }),
+        Ok(shown) => {
+            got.link_copied = shown.link_copied;
+            Ok(Ended::Left {
+                got: Box::new(got),
+                saved: shown.saved,
+                left: shown.left,
+            })
+        }
         Err(e) => terminal_gone(e),
     }
 }
@@ -1476,6 +1479,9 @@ fn notes(live: &Mutex<show::Live>) -> Vec<String> {
 fn copied_and_saved(got: Got, saved_in_viewer: Option<PathBuf>) -> (String, Option<anyhow::Error>) {
     let mut lines = String::new();
     match &got.copied {
+        _ if got.link_copied => lines.push_str(&format!(
+            "{GREEN}{TICK}{RESET} Copied to clipboard: the link to its video\n"
+        )),
         Some(Ok(())) => lines.push_str(&format!(
             "{GREEN}{TICK}{RESET} Copied to clipboard: {} words\n",
             text::thousands(got.t.words())
@@ -1523,6 +1529,8 @@ struct Got {
     /// How many seconds transcribing on this Mac took, when it did.
     transcribed_in: Option<f64>,
     copied: Option<Result<()>>,
+    /// The link to its video was copied after that.
+    link_copied: bool,
     saved: Option<Result<PathBuf>>,
 }
 
@@ -1839,6 +1847,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         listed,
         transcribed_in,
         copied: None,
+        link_copied: false,
         saved,
     })
 }

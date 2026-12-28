@@ -512,6 +512,12 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     run.shows("✓ Link copied to your clipboard");
     run.send("\x1b[B");
     run.shows("▌  YouTube");
+    // Which isn't the one that was copied.
+    assert!(!now(&run).contains("Link copied"), "{}", now(&run));
+    // Turning the wheel here doesn't move the transcript behind.
+    for _ in 0..5 {
+        run.send("\x1b[<65;10;10M");
+    }
     run.send(ENTER);
     let (apple, youtube) = (copy(LINK), copy("https://youtu.be/abc123XYZ_0"));
     run.until("both copied", |run, _| {
@@ -522,6 +528,7 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     run.send("v");
     run.shows("Link copied. Press c to copy the transcript");
     run.shows("Maya Reed: Words number 0,");
+    run.shows(" 0% ");
     run.send(ESC);
     run.home_again();
     run.send(ESC);
@@ -610,6 +617,94 @@ fn a_slow_video_server_holds_nothing_up() {
     run.shows("Video available");
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
+}
+
+/// What's left in the terminal says what's on the clipboard now.
+#[test]
+fn a_copied_link_is_what_is_said_to_be_on_the_clipboard() {
+    for (keys, says, not) in [
+        ("", "Copied to clipboard: 1,", "link"),
+        ("v\r", "Copied to clipboard: the link to its video", "words"),
+        ("v\rvc", "Copied to clipboard: 1,", "link"),
+    ] {
+        let mut run = on_screen(|web| {
+            publish_a_good_one(web);
+            show_video(web, 10);
+        });
+        run.copies = true;
+        run.over_ssh = true;
+        run.begin(&[], &[LINK]);
+        run.shows("Video available");
+        for key in keys.chars() {
+            run.send(&key.to_string());
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !keys.is_empty() {
+            let shown = match keys.ends_with('c') {
+                true => "Copied again",
+                false => "Link copied to",
+            };
+            run.shows(shown);
+        }
+        run.send("q");
+        let (code, written) = run.ends();
+        assert_eq!(code, Some(0));
+        let left = written.rsplit("\x1b[?1049l").next().unwrap();
+        let line = left.lines().find(|l| l.contains("Copied to clipboard"));
+        let line = line.unwrap_or_else(|| panic!("{keys:?}: {left}"));
+        assert!(
+            line.contains(says) && !line.contains(not),
+            "{keys:?}: {left}"
+        );
+    }
+}
+
+/// With the video still being looked for beside the sound's download.
+#[test]
+fn stopping_is_as_quick_while_a_video_is_looked_for() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        show_video(web, 10);
+        web.hangs(STREAM);
+    });
+    common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
+    run.begin(&[], &["-t"]);
+    run.welcome("2");
+    for turn in 0..12 {
+        run.send("\x15");
+        run.go(LINK);
+        run.shows("Downloading audio");
+        std::thread::sleep(Duration::from_millis(turn * 17));
+        let asked = Instant::now();
+        run.send(ESC);
+        run.shows("Stopped. Nothing was kept from that episode.");
+        let took = asked.elapsed();
+        assert!(took < Duration::from_millis(800), "turn {turn}: {took:?}");
+        common::assert_nothing_in(run.temp.path());
+    }
+    run.send("q");
+}
+
+/// A download that fails is said at once, whatever the video's server does.
+#[test]
+fn a_failed_download_does_not_wait_for_the_video() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        show_video(web, 10);
+        web.hangs(STREAM);
+    });
+    let started = Instant::now();
+    run.begin(&[], &["-t", LINK]);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(1), "{written}");
+    assert!(written.contains("Couldn't download the audio"), "{written}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let pids = std::fs::read_to_string(run.home.path().join("pids")).unwrap_or_default();
+    let pids: Vec<i32> = pids
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    run.nothing_left(&pids);
 }
 
 /// Left before it's found, nothing goes on.

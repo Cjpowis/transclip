@@ -372,7 +372,12 @@ pub fn after_helper(status: std::process::ExitStatus, interrupted: bool) {
     let by_a_stop = interrupted || ended_by_a_stop(status);
     if by_a_stop && !STOPPED_THEM.load(Ordering::SeqCst) {
         let asked = Instant::now();
-        while !stopping() && asked.elapsed() < Duration::from_secs(1) {
+        // Nor if it was one of those stopped here after all: another can have
+        // been started beside it meanwhile.
+        while !stopping()
+            && !STOPPED_THEM.load(Ordering::SeqCst)
+            && asked.elapsed() < Duration::from_secs(1)
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
     }

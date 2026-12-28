@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use crate::platform::Platform;
 use crate::web::{self, Address, Ask};
 
-/// The most a list may be, in bytes. The longest of 19 real ones was 21 KB.
+/// The most a list may be, in bytes. The longest real one seen was 353 KB, of an
+/// hour in two-second pieces.
 const LIST: usize = 4 * 1024 * 1024;
 
 /// Somewhere to watch an episode.
@@ -138,6 +139,7 @@ pub fn look(stream: String, page: String, stated: f64) -> Looking {
     const TIME: Duration = Duration::from_secs(10);
     let enough = Arc::new(AtomicBool::new(false));
     let over = enough.clone();
+    let page = in_plain_letters(&page);
     let looking = move || {
         let stop = || over.load(Ordering::Relaxed);
         let ask = Ask {
@@ -174,6 +176,23 @@ impl Drop for Looking {
             let _ = thread.join();
         }
     }
+}
+
+/// An address as it's sent, whatever it was pasted as. Letters two columns wide
+/// can't be told where to go on a second row, nor marked one by one.
+fn in_plain_letters(address: &str) -> String {
+    let mut plain = String::new();
+    for letter in address.chars() {
+        if letter.is_ascii() {
+            plain.push(letter);
+        } else {
+            let mut bytes = [0; 4];
+            for byte in letter.encode_utf8(&mut bytes).bytes() {
+                plain.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    plain
 }
 
 /// Whether the stream at `at` has a picture, and is as long as it's `stated`
@@ -249,6 +268,15 @@ mod tests {
             assert_eq!(found.pieces.as_deref(), Some(pieces), "{list}");
             assert!(found.picture);
         }
+    }
+
+    #[test]
+    fn a_link_is_shown_in_plain_letters() {
+        let written = "https://podcasts.apple.com/gb/podcast/ゆる-é-%E3%82%86/id77?i=12&x=1";
+        assert_eq!(
+            in_plain_letters(written),
+            "https://podcasts.apple.com/gb/podcast/%E3%82%86%E3%82%8B-%C3%A9-%E3%82%86/id77?i=12&x=1"
+        );
     }
 
     #[test]
