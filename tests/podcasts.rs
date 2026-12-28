@@ -15,6 +15,9 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 const LINK: &str = "https://podcasts.apple.com/gb/podcast/x/id77?i=9000000000012";
+/// Where the stream of an episode with video is, and the list of its sound.
+const STREAM: &str = "https://play.site.com/12/main.m3u8?token=SECRETCODE";
+const PIECES: &str = "https://play.site.com/12/sound.m3u8?token=SECRETCODE";
 const LOOKUP: &str = "https://itunes.apple.com/lookup?id=77&country=gb";
 const FEED: &str = "https://feeds.site.com/harbour?token=SECRETCODE";
 const VTT: &str = "https://files.site.com/12.vtt?token=SECRETCODE";
@@ -90,6 +93,26 @@ fn publish(web: &Web, language: &str, listed: &str) {
 fn publish_a_good_one(web: &Web) {
     publish(web, ENGLISH, &listed(VTT, "text/vtt"));
     web.put(VTT, &captions(10));
+}
+
+/// The episode has video: a stream, with a picture and `minutes` long.
+fn show_video(web: &Web, minutes: usize) {
+    let from = "https://audio.site.com/12.mp3";
+    std::fs::write(web.home.join("instead"), format!("s|{from}|{STREAM}|g")).unwrap();
+    web.put(
+        STREAM,
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"One\",URI=\"sound.m3u8?token=SECRETCODE\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO=\"a\"\nvideo.m3u8\n",
+    );
+    let pieces = "#EXTINF:10,\nx.ts\n".repeat(minutes * 6);
+    web.put(PIECES, &format!("#EXTM3U\n{pieces}#EXT-X-ENDLIST\n"));
+}
+
+/// What's listed for the episode, with its video on YouTube.
+fn with_youtube(listed: &str) -> String {
+    format!(
+        r#"{listed}<podcast:alternateEnclosure type="video/youtube"><podcast:source uri="https://www.youtube.com/watch?v=abc123XYZ_0"/></podcast:alternateEnclosure>"#
+    )
 }
 
 struct Ran {
@@ -418,8 +441,182 @@ fn on_screen(set_up: impl FnOnce(&Web)) -> Run {
     run
 }
 
+/// The same, but the sound takes for ever to come.
+fn slow_audio() -> String {
+    let fails = "echo \"ERROR: unable to download video data";
+    let slow = format!("echo \"$$\" > \"$HOME/pids\"; exec sleep 60; {fails}");
+    YT_DLP.replace(fails, &slow)
+}
+
 fn now(run: &Run) -> String {
     common::screen(&run.written).join("\n")
+}
+
+/// What was asked for in a run on the screen, in order.
+fn asked(run: &Run) -> Vec<String> {
+    let web = Web {
+        home: run.home.path(),
+    };
+    web.asked()
+}
+
+/// Every file of Transclip's own, as text.
+fn everything_kept(folder: &Path) -> String {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        all += &match path.is_dir() {
+            true => everything_kept(&path),
+            false => String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned(),
+        };
+    }
+    all
+}
+
+#[test]
+fn an_episodes_video_is_found_and_its_link_copied() {
+    use base64::Engine;
+    let mut run = on_screen(|web| {
+        publish(web, ENGLISH, &with_youtube(&listed(VTT, "text/vtt")));
+        // So that the video's been found by the time it's come.
+        web.takes_a_moment(VTT, &captions(10));
+        show_video(web, 10);
+    });
+    run.over_ssh = true;
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.go(LINK);
+    run.shows("Video available");
+    let mut addresses = asked(&run);
+    addresses.sort();
+    let mut all = [LOOKUP, FEED, VTT, STREAM, PIECES];
+    all.sort();
+    assert_eq!(addresses, all);
+    run.send("v");
+    run.shows("Copying puts the link on your clipboard.");
+    let s = now(&run);
+    for want in [
+        " VIDEO ",
+        "Apple Podcasts  ✓ full length",
+        LINK,
+        "YouTube  not checked",
+        "https://youtu.be/abc123XYZ_0",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+    }
+    // Over SSH, by the terminal.
+    let copy = |link: &str| {
+        let link = base64::engine::general_purpose::STANDARD.encode(link);
+        format!("\x1b]52;c;{link}\x07")
+    };
+    run.send(ENTER);
+    run.shows("✓ Link copied to your clipboard");
+    run.send("\x1b[B");
+    run.shows("▌  YouTube");
+    run.send(ENTER);
+    let (apple, youtube) = (copy(LINK), copy("https://youtu.be/abc123XYZ_0"));
+    run.until("both copied", |run, _| {
+        let written = String::from_utf8_lossy(&run.written).into_owned();
+        written.contains(&apple) && written.contains(&youtube)
+    });
+    // Back to the transcript, which isn't what's on the clipboard now.
+    run.send("v");
+    run.shows("Link copied. Press c to copy the transcript");
+    run.shows("Maya Reed: Words number 0,");
+    run.send(ESC);
+    run.home_again();
+    run.send(ESC);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(0));
+    // Nothing of it is kept, or left in the terminal.
+    let kept = everything_kept(&run.home.path().join(APP));
+    assert!(kept.contains("The Lighthouse Keeper"));
+    for private in ["play.site.com", "SECRETCODE", "abc123XYZ_0"] {
+        assert!(!kept.contains(private), "{private}");
+        let after = written.rsplit("\x1b[?1049l").next().unwrap();
+        assert!(!after.contains(private), "{after}");
+    }
+    assert!(!written.contains("SECRETCODE") && !written.contains("play.site.com"));
+}
+
+/// The stream's own site is where the sound comes from in any case.
+#[test]
+fn forced_local_transcription_still_looks_for_apples_video_and_asks_nobody_else() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        show_video(web, 10);
+    });
+    common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
+    run.begin(&[], &["-t", LINK]);
+    let pids = run.pids();
+    run.until("the video looked at", |run, _| asked(run).len() == 2);
+    assert_eq!(asked(&run), [STREAM, PIECES]);
+    run.send("q");
+    run.ends();
+    run.nothing_left(&pids);
+    assert_eq!(asked(&run), [STREAM, PIECES]);
+}
+
+#[test]
+fn a_slow_video_server_holds_nothing_up() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        show_video(web, 10);
+        web.hangs(STREAM);
+    });
+    let started = Instant::now();
+    run.begin(&[], &[LINK]);
+    let pids = run.pids();
+    run.shows("Runs to 10:00 of 10:00.");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!now(&run).contains("Video"), "{}", now(&run));
+    run.nothing_left(&pids);
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+}
+
+/// Nor a trailer, nor one that isn't a stream of video at all.
+#[test]
+fn a_podcast_without_a_whole_video_says_nothing_of_one() {
+    for (what, minutes) in [("no stream", None), ("a trailer", Some(1))] {
+        let mut run = on_screen(|web| {
+            publish(web, ENGLISH, &listed(VTT, "text/vtt"));
+            web.takes_a_moment(VTT, &captions(10));
+            if let Some(minutes) = minutes {
+                show_video(web, minutes);
+            }
+        });
+        run.begin(&[], &[LINK]);
+        run.shows("Runs to 10:00 of 10:00.");
+        let video = asked(&run)
+            .iter()
+            .filter(|a| a.contains("play.site.com"))
+            .count();
+        assert_eq!(video, if minutes.is_some() { 2 } else { 0 }, "{what}");
+        run.send("v");
+        std::thread::sleep(Duration::from_millis(300));
+        run.shows("Runs to 10:00 of 10:00.");
+        assert!(!now(&run).contains("Video"), "{what}: {}", now(&run));
+        run.send("q");
+        assert_eq!(run.ends().0, Some(0));
+    }
+}
+
+/// Where nobody could see it, it isn't looked for.
+#[test]
+fn printing_asks_for_no_video_and_says_nothing_of_it() {
+    let ran = run(&[], |web| {
+        publish(web, ENGLISH, &with_youtube(&listed(VTT, "text/vtt")));
+        web.put(VTT, &captions(10));
+        show_video(web, 10);
+    });
+    assert_eq!(ran.code, Some(0), "{}", ran.said);
+    assert_eq!(ran.web().asked(), [LOOKUP, FEED, VTT]);
+    assert_eq!(
+        ran.said,
+        "✓ 12: The Lighthouse Keeper\n✓ Using the publisher's transcript (en)\n"
+    );
+    assert!(!ran.printed.contains("youtu"), "{}", ran.printed);
 }
 
 #[test]
@@ -480,11 +677,7 @@ fn how_it_went_is_shown_on_the_screen() {
         publish(web, ENGLISH, &listed(VTT, "text/vtt"));
         web.put(VTT, &captions(8));
     });
-    let slow = YT_DLP.replace(
-        "echo \"ERROR: unable to download video data",
-        "echo \"$$\" > \"$HOME/pids\"; exec sleep 60; echo \"ERROR: unable to download video data",
-    );
-    common::stand_in(run.bin.path(), "yt-dlp", &slow);
+    common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
     run.begin(&[], &[LINK]);
     let pids = run.pids();
     run.shows("Downloading audio");
@@ -503,7 +696,7 @@ fn how_it_went_is_shown_on_the_screen() {
 
     // With -t nobody has looked, so it isn't said that there's none.
     let mut run = on_screen(publish_a_good_one);
-    common::stand_in(run.bin.path(), "yt-dlp", &slow);
+    common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
     run.begin(&[], &["-t", LINK]);
     let pids = run.pids();
     run.shows("Downloading audio");

@@ -4,7 +4,8 @@
 //! a reason of its own, and the episode is transcribed here instead.
 
 use crate::captions;
-use crate::feed::{self, Feed, Listed, Match, Wanted};
+use crate::feed::{self, Episode, Feed, Listed, Match, Wanted};
+use crate::links;
 use crate::text::{self, Timed};
 use crate::web::{self, Ask, Trouble};
 use crate::ytdlp::base_lang;
@@ -107,6 +108,8 @@ pub struct Answer {
     pub words: Result<Words, Why>,
     /// The language the podcast says it's in, if its feed was read.
     pub language: Option<String>,
+    /// The YouTube video it lists for the episode, by its id.
+    pub video: Option<String>,
 }
 
 /// Something that fetches an address, up to so many bytes.
@@ -143,13 +146,16 @@ fn look_with(get: Get, over: Over, feed: &str, wanted: &Wanted, lang: Option<&st
             return Answer {
                 words: Err(why),
                 language: None,
+                video: None,
             };
         }
     };
     let own = language(feed.language.as_deref());
+    let mut video = None;
     let words = match feed::find(&feed.episodes, wanted) {
         Match::One(i) => {
             let episode = &feed.episodes[i];
+            video = youtube(&feed.episodes, i);
             let length = wanted.length.or(episode.length);
             best(
                 (get, over),
@@ -165,7 +171,17 @@ fn look_with(get: Get, over: Over, feed: &str, wanted: &Wanted, lang: Option<&st
     Answer {
         words,
         language: own,
+        video,
     }
+}
+
+/// The YouTube video a feed lists for an episode, if it's a video, and no
+/// other episode's: one they share is an advert for the podcast, or a mistake.
+fn youtube(episodes: &[Episode], which: usize) -> Option<String> {
+    let of = |e: usize| episodes[e].videos.iter().filter_map(|v| links::video_id(v));
+    let id = of(which).next()?;
+    let others = (0..episodes.len()).filter(|e| *e != which);
+    (!others.flat_map(of).any(|other| other == id)).then(|| id.to_string())
 }
 
 /// Fetch the feed and read it. If it comes cut short, or something else comes,
@@ -880,6 +896,39 @@ mod tests {
         let other = feed(&(tag(VTT, "text/vtt", "en") + &tag(SRT, "application/srt", "de")));
         let net = Net::of(&[(FEED, Ok(&other)), (VTT, Ok(&cut)), (SRT, Ok(&good))]);
         assert!(net.look(None).words.is_err());
+    }
+
+    #[test]
+    fn a_youtube_video_two_episodes_share_is_not_offered() {
+        let video = |at: &str| {
+            format!(
+                r#"<podcast:alternateEnclosure type="video/youtube"><podcast:source uri="{at}"/></podcast:alternateEnclosure>"#
+            )
+        };
+        let (one, two) = (
+            "https://youtu.be/abc123XYZ_0",
+            "https://youtu.be/def456UVW_1",
+        );
+        let found = |ours: &str, theirs: &str| {
+            let theirs = format!("<item><title>13: A Storm</title>{theirs}</item></channel>");
+            let whole = feed(ours).replace("</channel>", &theirs);
+            let net = Net::of(&[(FEED, Ok(&whole))]);
+            net.look(None).video
+        };
+        let ours = Some("abc123XYZ_0".to_string());
+        assert_eq!(found(&video(one), ""), ours);
+        assert_eq!(found(&video(one), &video(two)), ours);
+        let long = "https://www.youtube.com/watch?v=abc123XYZ_0&amp;t=9";
+        assert_eq!(found(&video(long), ""), ours);
+        assert_eq!(found(&video(one), &video(long)), None);
+        for other in [
+            "https://www.youtube.com/@harbour",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://cdn.site.com/12.mp4",
+            "https://vimeo.com/123456",
+        ] {
+            assert_eq!(found(&video(other), ""), None, "{other}");
+        }
     }
 
     /// yt-dlp doesn't always know it, and the feed usually does.

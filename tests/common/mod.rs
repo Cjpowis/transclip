@@ -324,6 +324,7 @@ case "$*" in
   printf '%s\n\n' "$input" >> "$HOME/requests"
   url=$(printf '%s\n' "$input" | sed -n 's/^url = "https:\/\/\(.*\)"$/\1/p')
   file="$HOME/web/$(printf %s "$url" | tr / %)"
+  if [ -e "$file.moment" ]; then sleep 1; fi
   if [ -e "$file.slow" ]; then echo "$$" > "$HOME/pids"; exec sleep 60; fi
   if [ -e "$file.status" ]; then cat "$file.status" >&2; exit; fi
   if [ ! -e "$file" ]; then printf '404 ' >&2; exit; fi
@@ -367,6 +368,12 @@ impl Web<'_> {
     /// Asking for `address` gets this: "302 https://elsewhere.com/".
     pub fn says(&self, address: &str, status: &str) {
         self.put_as(address, ".status", status);
+    }
+
+    /// `what` is at `address`, and takes a second to come.
+    pub fn takes_a_moment(&self, address: &str, what: &str) {
+        self.put(address, what);
+        self.put_as(address, ".moment", "");
     }
 
     /// Asking for `address` never gets an answer.

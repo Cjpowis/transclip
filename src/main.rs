@@ -99,6 +99,7 @@ mod text;
 mod tools;
 mod transcribe;
 mod typing;
+mod video;
 mod viewer;
 mod web;
 #[cfg(windows)]
@@ -1196,8 +1197,9 @@ fn open_saved(
         saved: shown_file(&file),
         unknown_language: unknown_language(&t, saved.video_language.as_deref()),
         other_language: other_language(&t, saved.video_language.as_deref()),
-        // How far it ran isn't kept.
+        // How far it ran isn't kept, nor where it can be watched.
         under: None,
+        videos: Vec::new(),
     };
     if open.choose {
         keep.changed(history.choose(&saved.mark));
@@ -1440,6 +1442,7 @@ fn one_video(
         unknown_language: unknown_language(&got.t, got.video.language.as_deref()),
         other_language: other_language(&got.t, got.video.language.as_deref()),
         under: got.under.clone(),
+        videos: got.videos.clone(),
     };
     let copied = got.copied.as_ref().map(|r| r.is_ok());
     let shown = std::thread::scope(|s| {
@@ -1511,6 +1514,8 @@ struct Got {
     video: Video,
     trail: viewer::Trail,
     under: Option<Under>,
+    /// Where it can be watched. Not kept.
+    videos: Vec<video::Link>,
     /// How many seconds transcribing on this Mac took, when it did.
     transcribed_in: Option<f64>,
     copied: Option<Result<()>>,
@@ -1521,6 +1526,17 @@ struct Got {
 /// then save the transcript (copying comes after). `show` says what's happening, as
 /// lines or on the live screen.
 fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<Got> {
+    std::thread::scope(|scope| fetch_beside(scope, args, job, save_dir, show))
+}
+
+/// `fetch`, with a `scope` for what's done beside it.
+fn fetch_beside<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    args: &Args,
+    job: Job,
+    save_dir: Option<&Path>,
+    show: &'scope Show,
+) -> Result<Got> {
     let Job { link, only, looked } = job;
     let fresh;
     let looked = match looked {
@@ -1563,6 +1579,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         Err(_) => ytdlp::Origin::Link(url),
     };
     let stream = stream_in(lookup, site, tmp.path())?;
+    let looking = look_for_video(scope, looked, stream.is_some(), show);
     let origin = stream.as_deref().map_or(origin, ytdlp::Origin::Stream);
 
     // The language to look for first: as asked, or this computer's own.
@@ -1595,12 +1612,14 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         mac: Outcome::NotNeeded,
     };
     let mut under = None;
+    let mut listed = None;
     // As yt-dlp says, or else a podcast's feed.
     let mut language = info.language.clone();
     if podcast && !here {
         let published = publishers(args, looked, only.is_some(), &mut trail, show)?;
         found = published.words;
         under = Some(published.under);
+        listed = published.video;
         language = language.or(published.language);
     } else if skip_captions {
         if let Some(mins) = paused {
@@ -1793,6 +1812,10 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         blocks,
     };
 
+    // What's been found by now: the transcript doesn't wait for it.
+    let found = looking.and_then(video::Looking::take);
+    let videos = found.into_iter().chain(listed).collect();
+
     // From here it's too late to stop it and say nothing was kept.
     show.made()?;
     // A saved file always has the title and link on top.
@@ -1823,6 +1846,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
         video,
         trail,
         under,
+        videos,
         transcribed_in,
         copied: None,
         saved,
@@ -1836,6 +1860,34 @@ struct Published {
     under: Under,
     /// What language the podcast's feed says it's in.
     language: Option<String>,
+    /// The video the feed lists for the episode.
+    video: Option<video::Link>,
+}
+
+/// Start looking for an episode's video, if Apple Podcasts gives a `stream`
+/// for it. Only for the screen: nothing's said of it elsewhere. Without a
+/// length to compare, nobody could say it's all there.
+fn look_for_video<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    looked: &Looked,
+    stream: bool,
+    show: &'scope Show,
+) -> Option<video::Looking<'scope>> {
+    let length = looked.info.duration.filter(|l| *l > 0.0)?;
+    if !stream || !matches!(show, Show::Live(_)) {
+        return None;
+    }
+    let ytdlp::EpisodeSound::Stream(address) = ytdlp::episode_sound(&looked.answer) else {
+        return None;
+    };
+    let stop = || show.carry_on().is_err();
+    Some(video::look(
+        scope,
+        address,
+        looked.link.clone(),
+        length,
+        stop,
+    ))
 }
 
 /// Look for a podcast's own transcript of an episode: Apple's public lookup
@@ -1874,6 +1926,7 @@ fn publishers(
             |why| publisher::Answer {
                 words: Err(why),
                 language: None,
+                video: None,
             },
             |feed| publisher::look(&feed, &wanted, args.lang.as_deref(), &ask),
         );
@@ -1915,6 +1968,7 @@ fn publishers(
         words,
         under,
         language: answer.language,
+        video: answer.video.as_deref().map(video::Link::listed),
     })
 }
 
