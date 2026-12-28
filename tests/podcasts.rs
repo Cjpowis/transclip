@@ -539,6 +539,38 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     assert!(!written.contains("SECRETCODE") && !written.contains("play.site.com"));
 }
 
+/// The pieces are listed by where the stream was found in the end.
+#[test]
+fn a_stream_that_has_moved_is_still_looked_at() {
+    let moved = "https://hls.site.com/new/main.m3u8";
+    let pieces = "https://hls.site.com/new/sound.m3u8";
+    let mut run = on_screen(|web| {
+        publish(web, ENGLISH, &listed(VTT, "text/vtt"));
+        web.takes_a_moment(VTT, &captions(10));
+        show_video(web, 10);
+        let copy = |from: &str, to: &str| {
+            let name = |at: &str| at.strip_prefix("https://").unwrap().replace('/', "%");
+            let from = web.home.join("web").join(name(from));
+            web.put(
+                to,
+                &std::fs::read_to_string(from)
+                    .unwrap()
+                    .replace("?token=SECRETCODE", ""),
+            );
+        };
+        copy(STREAM, moved);
+        copy(PIECES, pieces);
+        web.says(STREAM, &format!("302 {moved}"));
+        web.says(PIECES, "404 ");
+    });
+    run.begin(&[], &[LINK]);
+    run.shows("Video available");
+    let addresses = asked(&run);
+    assert!(addresses.contains(&pieces.to_string()), "{addresses:?}");
+    run.send("q");
+    run.ends();
+}
+
 /// The stream's own site is where the sound comes from in any case.
 #[test]
 fn forced_local_transcription_still_looks_for_apples_video_and_asks_nobody_else() {

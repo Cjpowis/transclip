@@ -149,7 +149,7 @@ pub fn look<'scope>(
             until: Instant::now() + TIME,
             stop: &stop,
         };
-        shows_all(&|at| web::get(at, LIST, &ask).ok(), &stream, stated).then(|| Link {
+        shows_all(&|at| web::find(at, LIST, &ask).ok(), &stream, stated).then(|| Link {
             site: Platform::ApplePodcasts.name(),
             url: page,
             checked: true,
@@ -165,15 +165,22 @@ pub fn look<'scope>(
 
 /// Whether the stream at `at` has a picture, and is as long as it's `stated`
 /// to be.
-fn shows_all(get: &dyn Fn(&str) -> Option<Vec<u8>>, at: &str, stated: f64) -> bool {
-    let read = |at: &str| get(at).map(|list| String::from_utf8_lossy(&list).into_owned());
-    let pieces = || {
-        let versions = versions(&read(at)?).filter(|v| v.picture)?;
-        let pieces = Address::read(at)?.join(&versions.pieces?)?;
-        read(&pieces.url())
+fn shows_all(find: Find, at: &str, stated: f64) -> bool {
+    let read = |at: &str| {
+        let (list, at) = find(at)?;
+        Some((String::from_utf8_lossy(&list).into_owned(), at))
     };
-    pieces().is_some_and(|list| full_length(length(&list), stated))
+    let pieces = || {
+        let (list, at) = read(at)?;
+        let versions = versions(&list).filter(|v| v.picture)?;
+        // Written from where the list was in the end.
+        read(&at.join(&versions.pieces?)?.url())
+    };
+    pieces().is_some_and(|(list, _)| full_length(length(&list), stated))
 }
+
+/// Something that fetches an address, and says where that led.
+type Find<'a> = &'a dyn Fn(&str) -> Option<(Vec<u8>, Address)>;
 
 impl Looking<'_> {
     /// The link, if it's been found by now. Nothing waits for it.
@@ -270,10 +277,13 @@ mod tests {
         let all = |long: usize| "#EXTM3U\n".to_string() + &"#EXTINF:10,\nx.ts\n".repeat(long);
         let main = "https://play.site.com/12/main.m3u8?x=1";
         let there = |main_list: &'static str, long: usize| {
-            move |at: &str| match at {
-                "https://play.site.com/12/main.m3u8?x=1" => Some(main_list.as_bytes().to_vec()),
-                "https://play.site.com/12/low/v.m3u8" => Some(all(long).into_bytes()),
-                _ => None,
+            move |at: &str| {
+                let list = match at {
+                    "https://play.site.com/12/main.m3u8?x=1" => main_list.to_string(),
+                    "https://play.site.com/12/low/v.m3u8" => all(long),
+                    _ => return None,
+                };
+                Some((list.into_bytes(), Address::read(at)?))
             }
         };
         let picture = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\nlow/v.m3u8\n";

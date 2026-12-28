@@ -361,6 +361,11 @@ struct Means<'a> {
 
 /// What's at `address`, if there's no more of it than `most` bytes.
 pub fn get(address: &str, most: usize, ask: &Ask) -> Result<Vec<u8>, Trouble> {
+    find(address, most, ask).map(|(all, _)| all)
+}
+
+/// The same, and where it was in the end.
+pub fn find(address: &str, most: usize, ask: &Ask) -> Result<(Vec<u8>, Address), Trouble> {
     if (ask.stop)() {
         return Err(Trouble::Stopped);
     }
@@ -440,7 +445,12 @@ enum Came {
     Moved(String),
 }
 
-fn get_with(means: &Means, address: &str, most: usize, ask: &Ask) -> Result<Vec<u8>, Trouble> {
+fn get_with(
+    means: &Means,
+    address: &str,
+    most: usize,
+    ask: &Ask,
+) -> Result<(Vec<u8>, Address), Trouble> {
     if means.proxy {
         return Err(Trouble::Proxy);
     }
@@ -464,7 +474,7 @@ fn get_with(means: &Means, address: &str, most: usize, ask: &Ask) -> Result<Vec<
             came => came,
         };
         match came.map_err(|(trouble, _)| trouble)? {
-            Came::All(all) => return Ok(all),
+            Came::All(all) => return Ok((all, at)),
             Came::Moved(next) => at = at.join(&next).ok_or(Trouble::Refused)?,
         }
     }
@@ -916,7 +926,7 @@ esac
                 until: Instant::now() + Duration::from_secs(20),
                 stop,
             };
-            get_with(&means, address, most, &ask)
+            get_with(&means, address, most, &ask).map(|(all, _)| all)
         }
 
         fn get(&self, address: &str) -> Got {
