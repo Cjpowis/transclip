@@ -734,6 +734,27 @@ fn leaving_ends_the_looking_for_a_video() {
     }
 }
 
+/// Nor once Transclip has ended. A shell that goes on after it is what most
+/// people start it from: without one, the system ends what's left by itself.
+#[test]
+fn nothing_is_left_looking_for_a_video_in_a_shell() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        show_video(web, 10);
+        web.hangs(STREAM);
+    });
+    let shell = r#""$0" "$@"; echo > "$HOME/ended"; exec sleep 30"#;
+    run.begin(&["/bin/sh", "-c", shell], &[LINK]);
+    let pids = run.pids();
+    run.shows("Runs to 10:00 of 10:00.");
+    run.send("q");
+    let ended = run.home.path().join("ended");
+    run.until("it's ended", |_, _| ended.exists());
+    for pid in pids {
+        assert!(!common::running(pid), "{pid} still runs");
+    }
+}
+
 /// Nor a trailer, nor one that isn't a stream of video at all.
 #[test]
 fn a_podcast_without_a_whole_video_says_nothing_of_one() {
@@ -893,6 +914,7 @@ fn one_opened_from_history_says_it_is_not_in_english() {
     )
     .unwrap();
     run.begin(&[], &[]);
+    run.home_again();
     run.go(LINK);
     run.shows("You already have this one:");
     run.send("1");

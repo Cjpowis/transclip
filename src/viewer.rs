@@ -1285,14 +1285,15 @@ fn keys_line(width: usize, has_home: bool, video: bool) -> Line<'static> {
         true => &[("Esc", "Back"), ("q", "Quit")],
         false => &quit,
     };
-    let choices = [
+    let mut choices = vec![
         [&[copy, save], watch, &[scroll], out].concat(),
         [&[copy, save], watch, out].concat(),
-        [&[copy], watch, out].concat(),
-        [watch, out].concat(),
-        out.to_vec(),
-        quit.to_vec(),
     ];
+    if video {
+        choices.push([&[copy], watch, out].concat());
+        choices.push([watch, out].concat());
+    }
+    choices.extend([out.to_vec(), quit.to_vec()]);
     let choices: Vec<&[(&str, &str)]> = choices.iter().map(Vec::as_slice).collect();
     keys_to_fit(&choices, width)
 }
