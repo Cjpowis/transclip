@@ -478,8 +478,7 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     use base64::Engine;
     let mut run = on_screen(|web| {
         publish(web, ENGLISH, &with_youtube(&listed(VTT, "text/vtt")));
-        // So that the video's been found by the time it's come.
-        web.takes_a_moment(VTT, &captions(10));
+        web.put(VTT, &captions(10));
         show_video(web, 10);
     });
     run.over_ssh = true;
@@ -546,7 +545,7 @@ fn a_stream_that_has_moved_is_still_looked_at() {
     let pieces = "https://hls.site.com/new/sound.m3u8";
     let mut run = on_screen(|web| {
         publish(web, ENGLISH, &listed(VTT, "text/vtt"));
-        web.takes_a_moment(VTT, &captions(10));
+        web.put(VTT, &captions(10));
         show_video(web, 10);
         let copy = |from: &str, to: &str| {
             let name = |at: &str| at.strip_prefix("https://").unwrap().replace('/', "%");
@@ -589,22 +588,55 @@ fn forced_local_transcription_still_looks_for_apples_video_and_asks_nobody_else(
     assert_eq!(asked(&run), [STREAM, PIECES]);
 }
 
+/// The transcript comes first, and the video when it's found, if it is.
 #[test]
 fn a_slow_video_server_holds_nothing_up() {
     let mut run = on_screen(|web| {
-        publish_a_good_one(web);
+        publish(web, ENGLISH, &with_youtube(&listed(VTT, "text/vtt")));
+        web.put(VTT, &captions(10));
         show_video(web, 10);
-        web.hangs(STREAM);
+        web.moment(STREAM, 3);
     });
-    let started = Instant::now();
     run.begin(&[], &[LINK]);
-    let pids = run.pids();
     run.shows("Runs to 10:00 of 10:00.");
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(!now(&run).contains("Video"), "{}", now(&run));
-    run.nothing_left(&pids);
+    run.shows("Video listed by the podcast");
+    run.send("v");
+    run.shows("▌  YouTube");
+    assert!(!now(&run).contains("full length"), "{}", now(&run));
+    // Found while they're shown: the one chosen is still the one chosen.
+    run.shows("✓ full length");
+    run.shows("▌  YouTube");
+    run.send("v");
+    run.shows("Video available");
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
+}
+
+/// Left before it's found, nothing goes on.
+#[test]
+fn leaving_ends_the_looking_for_a_video() {
+    for leave in ["q", ESC] {
+        let mut run = on_screen(|web| {
+            publish_a_good_one(web);
+            show_video(web, 10);
+            web.hangs(STREAM);
+        });
+        run.begin(&[], &[]);
+        run.welcome("2");
+        run.go(LINK);
+        let pids = run.pids();
+        run.shows("Runs to 10:00 of 10:00.");
+        let asked = Instant::now();
+        run.send(leave);
+        if leave == ESC {
+            run.home_again();
+            run.nothing_left(&pids);
+            run.send(ESC);
+        }
+        assert_eq!(run.ends().0, Some(0));
+        run.nothing_left(&pids);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+    }
 }
 
 /// Nor a trailer, nor one that isn't a stream of video at all.
@@ -613,18 +645,21 @@ fn a_podcast_without_a_whole_video_says_nothing_of_one() {
     for (what, minutes) in [("no stream", None), ("a trailer", Some(1))] {
         let mut run = on_screen(|web| {
             publish(web, ENGLISH, &listed(VTT, "text/vtt"));
-            web.takes_a_moment(VTT, &captions(10));
+            web.put(VTT, &captions(10));
             if let Some(minutes) = minutes {
                 show_video(web, minutes);
             }
         });
         run.begin(&[], &[LINK]);
         run.shows("Runs to 10:00 of 10:00.");
-        let video = asked(&run)
-            .iter()
-            .filter(|a| a.contains("play.site.com"))
-            .count();
-        assert_eq!(video, if minutes.is_some() { 2 } else { 0 }, "{what}");
+        let wanted = if minutes.is_some() { 2 } else { 0 };
+        let of_video = |run: &Run| {
+            let all = asked(run);
+            all.iter().filter(|a| a.contains("play.site.com")).count()
+        };
+        run.until(what, |run, _| of_video(run) == wanted);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(of_video(&run), wanted, "{what}");
         run.send("v");
         std::thread::sleep(Duration::from_millis(300));
         run.shows("Runs to 10:00 of 10:00.");

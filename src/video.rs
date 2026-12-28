@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{Scope, ScopedJoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::platform::Platform;
@@ -125,26 +125,21 @@ fn full_length(stream: f64, stated: f64) -> bool {
     stated > 0.0 && (0.85..=1.10).contains(&(stream / stated))
 }
 
-/// Looking for an episode's video, while its transcript is got.
-pub struct Looking<'scope> {
-    thread: Option<ScopedJoinHandle<'scope, Option<Link>>>,
+/// Looking for an episode's video, while its transcript is got and then while
+/// it's read. Nothing waits for it, and it ends when this is dropped.
+pub struct Looking {
+    thread: Option<JoinHandle<Option<Link>>>,
     enough: Arc<AtomicBool>,
 }
 
 /// Look at the stream Apple Podcasts gives for an episode, `stated` seconds
-/// long, whose own page is `page`. `stop` says whether everything's to stop.
-pub fn look<'scope>(
-    scope: &'scope Scope<'scope, '_>,
-    stream: String,
-    page: String,
-    stated: f64,
-    stop: impl Fn() -> bool + Send + Sync + 'scope,
-) -> Looking<'scope> {
+/// long, whose own page is `page`.
+pub fn look(stream: String, page: String, stated: f64) -> Looking {
     const TIME: Duration = Duration::from_secs(10);
     let enough = Arc::new(AtomicBool::new(false));
     let over = enough.clone();
     let looking = move || {
-        let stop = || over.load(Ordering::Relaxed) || stop();
+        let stop = || over.load(Ordering::Relaxed);
         let ask = Ask {
             until: Instant::now() + TIME,
             stop: &stop,
@@ -156,10 +151,28 @@ pub fn look<'scope>(
         })
     };
     // Without a thread to spare, it isn't looked for.
-    let thread = std::thread::Builder::new().spawn_scoped(scope, looking);
+    let thread = std::thread::Builder::new().spawn(looking);
     Looking {
         thread: thread.ok(),
         enough,
+    }
+}
+
+impl Looking {
+    /// The link, once, when it's been found.
+    pub fn found(&mut self) -> Option<Link> {
+        let done = self.thread.take_if(|thread| thread.is_finished())?;
+        done.join().ok()?
+    }
+}
+
+/// However it's left, the looking ends, and what it started.
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.enough.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -181,21 +194,6 @@ fn shows_all(find: Find, at: &str, stated: f64) -> bool {
 
 /// Something that fetches an address, and says where that led.
 type Find<'a> = &'a dyn Fn(&str) -> Option<(Vec<u8>, Address)>;
-
-impl Looking<'_> {
-    /// The link, if it's been found by now. Nothing waits for it.
-    pub fn take(mut self) -> Option<Link> {
-        self.enough.store(true, Ordering::Relaxed);
-        self.thread.take()?.join().ok()?
-    }
-}
-
-/// However the work ends, the looking does.
-impl Drop for Looking<'_> {
-    fn drop(&mut self) {
-        self.enough.store(true, Ordering::Relaxed);
-    }
-}
 
 #[cfg(test)]
 mod tests {

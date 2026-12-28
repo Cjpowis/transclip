@@ -32,7 +32,7 @@ use crate::progress::{CROSS, SPINNER, TICK};
 
 use crate::show::{Going, Live, SourceState, Stage, StageState, Which};
 use crate::transcribe::Tense;
-use crate::video::Link;
+use crate::video::{Link, Looking};
 use crate::{Source, Transcript, cleanup, clipboard, save, text, transcribe, typing};
 
 /// The speech model on this Mac, as the VIDEO box names it.
@@ -101,8 +101,9 @@ pub struct Options {
     pub timestamps: bool,
     pub trail: Trail,
     pub under: Option<Under>,
-    /// Where an episode can be watched.
+    /// Where an episode can be watched, and one that may be found yet.
     pub videos: Vec<Link>,
+    pub looking: Option<Looking>,
     /// How many seconds transcribing on this Mac took, when it did.
     pub transcribed_in: Option<f64>,
     /// Where `s` saves: the `--save` folder, or Downloads when that's None.
@@ -313,6 +314,15 @@ impl App<'_> {
                 }
                 Err(e) => (format!("{CROSS} Couldn't save: {e:#}"), RED),
             };
+    }
+
+    /// Add the video that was being looked for, if it's been found. It's the
+    /// one that's been checked, so it goes first.
+    fn see_video(&mut self) {
+        if let Some(link) = self.opts.looking.as_mut().and_then(Looking::found) {
+            self.opts.videos.insert(0, link);
+            self.video = self.video.map(|chosen| chosen + 1);
+        }
     }
 
     /// A key while the videos are shown. Says how it leaves the whole screen,
@@ -635,6 +645,7 @@ fn said_when_finished(
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
     let mut waiting = VecDeque::new();
     loop {
+        app.see_video();
         cleanup::on_screen(|| terminal.draw(|f| draw(f, app)))?;
         let (event, alone) = match waiting.pop_front() {
             Some(event) => event,
@@ -1579,6 +1590,7 @@ mod tests {
             other_language: None,
             under: None,
             videos: Vec::new(),
+            looking: None,
         };
         screen_of(t, opts, w, h, has_home)
     }
@@ -1603,6 +1615,7 @@ mod tests {
             other_language: other_language.map(str::to_string),
             under,
             videos: Vec::new(),
+            looking: None,
         };
         screen_of(t, opts, w, 40, false)
     }
@@ -1837,6 +1850,7 @@ mod tests {
             other_language: None,
             under: None,
             videos,
+            looking: None,
         };
         let mut app = App {
             t: &t,
@@ -2004,6 +2018,7 @@ mod tests {
             other_language: Some("de".into()),
             under: None,
             videos: Vec::new(),
+            looking: None,
         };
         let s = screen_of(&t, opts, 80, 12, false);
         assert!(s.contains("! not in English"), "{s}");
@@ -2409,6 +2424,7 @@ mod tests {
                     other_language: None,
                     under: None,
                     videos: Vec::new(),
+                    looking: None,
                 },
                 from_history: Some(FromHistory {
                     when: "Mon 23rd November 2026, 15:02".into(),
@@ -2998,6 +3014,7 @@ mod tests {
                 other_language: None,
                 under: None,
                 videos: Vec::new(),
+                looking: None,
             };
             let mut app = App {
                 t: &t,
@@ -3072,6 +3089,7 @@ mod tests {
                     other_language: None,
                     under: None,
                     videos: Vec::new(),
+                    looking: None,
                 },
                 scroll: 0,
                 wrapped_for: 0,
