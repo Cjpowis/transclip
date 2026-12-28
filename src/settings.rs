@@ -43,6 +43,9 @@ pub struct Settings {
     pub sort: u8,
     /// The last "What's new" seen.
     pub seen: String,
+    /// Whether to remember the podcasts that are used. None: it hasn't been
+    /// asked, so no.
+    pub remember: Option<bool>,
 }
 
 impl Default for Settings {
@@ -66,6 +69,7 @@ impl Default for Settings {
             tidy: 0,
             sort: 0,
             seen: String::new(),
+            remember: None,
         }
     }
 }
@@ -117,7 +121,9 @@ pub enum Item {
     Stamps,
     SaveTo,
     Here,
+    Podcasts,
     KeepHistory,
+    RememberPodcasts,
     Undo,
     DeleteAll,
     Tidy,
@@ -127,7 +133,7 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; 21] = [
+    pub const ALL: [Item; if cfg!(windows) { 21 } else { 23 }] = [
         Item::SpaceBetween,
         Item::PinLabel,
         Item::PinsMost,
@@ -142,7 +148,12 @@ impl Item {
         Item::Stamps,
         Item::SaveTo,
         Item::Here,
+        // On Windows nobody's asked for a podcast's transcript yet (see `web`).
+        #[cfg(not(windows))]
+        Item::Podcasts,
         Item::KeepHistory,
+        #[cfg(not(windows))]
+        Item::RememberPodcasts,
         Item::Undo,
         Item::DeleteAll,
         Item::Tidy,
@@ -160,8 +171,11 @@ impl Item {
             | Item::Gap
             | Item::Overview => Some("Front screen"),
             Item::Icons | Item::Colours | Item::Accent | Item::Time => Some("Look"),
-            Item::Copy | Item::Stamps | Item::SaveTo | Item::Here => Some("Transcripts"),
+            Item::Copy | Item::Stamps | Item::SaveTo | Item::Here | Item::Podcasts => {
+                Some("Transcripts")
+            }
             Item::KeepHistory
+            | Item::RememberPodcasts
             | Item::Undo
             | Item::DeleteAll
             | Item::Tidy
@@ -187,7 +201,9 @@ impl Item {
             Item::Stamps => "Timestamps",
             Item::SaveTo => "Also save a text file",
             Item::Here => "Get the words from",
+            Item::Podcasts => "Podcast sources",
             Item::KeepHistory => "Keep history",
+            Item::RememberPodcasts => "Remember podcasts",
             Item::Undo => "Undo time",
             Item::DeleteAll => "Delete all history",
             Item::Tidy => "Tidy up after",
@@ -244,6 +260,7 @@ impl Settings {
                 ["Off", "Downloads", "Desktop", "Documents"][self.save_to.min(3) as usize].into()
             }
             Item::Here => if self.here { "This computer" } else { "Auto" }.into(),
+            Item::RememberPodcasts => on(self.remember == Some(true)),
             Item::Undo if self.undo == 0 => "Off".into(),
             Item::Undo => format!("{} seconds", self.undo),
             Item::Tidy => match self.tidy {
@@ -253,7 +270,8 @@ impl Settings {
                 365 => "1 year".into(),
                 days => format!("{days} days"),
             },
-            Item::KeepHistory
+            Item::Podcasts
+            | Item::KeepHistory
             | Item::DeleteAll
             | Item::OlderCopies
             | Item::SpeechModel
@@ -283,9 +301,14 @@ impl Settings {
             Item::Stamps => self.stamps = along(&[0, 1, 2], self.stamps, forward),
             Item::SaveTo => self.save_to = along(&[0, 1, 2, 3], self.save_to, forward),
             Item::Here => self.here = !self.here,
+            Item::RememberPodcasts => self.remember = Some(self.remember != Some(true)),
             Item::Undo => self.undo = along(&[0, 5, 10, 15, 30], self.undo, forward),
             Item::Tidy => self.tidy = along(&[0, 30, 90, 365], self.tidy, forward),
-            Item::KeepHistory | Item::DeleteAll | Item::OlderCopies | Item::SpeechModel => {}
+            Item::Podcasts
+            | Item::KeepHistory
+            | Item::DeleteAll
+            | Item::OlderCopies
+            | Item::SpeechModel => {}
         }
     }
 
@@ -309,12 +332,19 @@ impl Settings {
             Item::Here => self.here = d.here,
             Item::Undo => self.undo = d.undo,
             Item::Tidy => self.tidy = d.tidy,
-            Item::KeepHistory | Item::DeleteAll | Item::OlderCopies | Item::SpeechModel => {}
+            Item::RememberPodcasts => self.remember = d.remember,
+            Item::Podcasts
+            | Item::KeepHistory
+            | Item::DeleteAll
+            | Item::OlderCopies
+            | Item::SpeechModel => {}
             // What's been seen, and how History's sorted, aren't settings.
+            // Nor is what's kept, which has its own way to be deleted.
             Item::Restore => {
                 *self = Settings {
                     sort: self.sort,
                     seen: self.seen.clone(),
+                    remember: self.remember,
                     ..d
                 }
             }
@@ -334,6 +364,13 @@ impl Settings {
         look::set_accent(self.accent.rgb());
         look::set_colours(self.colours);
         crate::dates::set_12_hour(!self.clock24);
+    }
+
+    /// Keep whether to remember podcasts, and nothing else that's changed.
+    pub fn keep_remember(on: bool) -> Result<()> {
+        let mut kept = Settings::kept();
+        kept.remember = Some(on);
+        kept.keep()
     }
 
     /// The settings kept on this computer, or the defaults.
@@ -406,6 +443,13 @@ impl Settings {
                 }
                 "history_sort" => s.sort = value.parse().unwrap_or(0),
                 "seen" => s.seen = value.to_string(),
+                "remember_podcasts" => {
+                    s.remember = match value {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    }
+                }
                 _ => {}
             }
         }
@@ -435,6 +479,7 @@ impl Settings {
                 "tidy_days",
                 "history_sort",
                 "seen",
+                "remember_podcasts",
             ]
             .contains(&s)
         };
@@ -479,6 +524,7 @@ impl Settings {
             format!("tidy_days = {}", self.tidy),
             format!("history_sort = {}", self.sort),
             format!("seen = {}", self.seen),
+            format!("remember_podcasts = {}", self.remember.map_or("ask", onoff)),
         ]);
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
@@ -554,6 +600,30 @@ mod tests {
             tidy: 90,
             sort: 7,
             seen: "layout-1".into(),
+            remember: Some(true),
+        }
+    }
+
+    /// It's a record of what someone listens to, so nothing but a yes is one.
+    #[test]
+    fn whether_to_remember_podcasts_is_unknown_until_it_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("options");
+        for (line, is) in [
+            ("", None),
+            ("remember_podcasts = ask", None),
+            ("remember_podcasts = maybe", None),
+            ("remember_podcasts = on", Some(true)),
+            ("remember_podcasts = off", Some(false)),
+        ] {
+            std::fs::write(&path, line).unwrap();
+            let mut settings = Settings::read(&path);
+            assert_eq!(settings.remember, is, "{line}");
+            settings.write(&path).unwrap();
+            assert_eq!(Settings::read(&path).remember, is, "{line}");
+            // It's not put back with the settings, as Keep history isn't.
+            settings.reset(Item::Restore);
+            assert_eq!(settings.remember, is, "{line}");
         }
     }
 
@@ -676,6 +746,7 @@ mod tests {
             Settings {
                 sort: 7,
                 seen: "layout-1".into(),
+                remember: Some(true),
                 ..Settings::default()
             }
         );

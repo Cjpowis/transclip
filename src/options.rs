@@ -17,7 +17,7 @@ use crate::look::{self, AMBER, ENTER, INK, LINK, MUTED, boxed, capped, green, ke
 use crate::settings::{Item, Settings};
 use crate::text;
 use crate::typing::{self, typed};
-use crate::{cleanup, viewer};
+use crate::{cleanup, platform, sources, viewer};
 
 /// What's known beside the settings, for Your data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,7 +30,32 @@ pub struct Info {
     /// How many are older than 30 days, 3 months and a year, pinned ones
     /// aside: what tidying up after each would delete.
     pub older: [usize; 3],
+    /// How many podcasts are remembered only because they've been used, if
+    /// that can be told.
+    pub podcasts: Option<usize>,
+    /// How many there are altogether.
+    pub sources: Option<usize>,
 }
+
+/// What's been chosen here about remembering podcasts, and not done yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// Whether to, if that's been changed.
+    pub remember: Option<bool>,
+    pub forget_used: bool,
+}
+
+/// How things are with podcasts, after Podcast sources.
+pub struct Known {
+    pub remember: Option<bool>,
+    pub used: Option<usize>,
+    pub all: Option<usize>,
+}
+
+/// Does what's pending, opens Podcast sources, and says how that was left and
+/// what's pending still, as it couldn't be done.
+pub type Sources<'a> =
+    &'a mut dyn FnMut(&mut DefaultTerminal, Pending) -> Result<(sources::Left, Known, Pending)>;
 
 /// What's to be done once Options is left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +67,8 @@ pub struct Asks {
     pub delete_model: bool,
     /// Tidy up now, as newly chosen: it's been said yes to.
     pub tidy: bool,
+    /// Forget the podcasts that are only there because they've been used.
+    pub forget_used: bool,
 }
 
 /// How Options was left, with the settings as they are now (each change is
@@ -63,6 +90,9 @@ enum Step {
     Model,
     /// Tidying up, newly chosen, would delete some as Options is left.
     Tidy,
+    /// No more podcasts are to be remembered: whether to forget those there
+    /// are.
+    Forget,
 }
 
 pub struct Options {
@@ -76,11 +106,15 @@ pub struct Options {
     words: usize,
     /// Tidying up as it was on coming in.
     tidy_was: u32,
+    /// Whether podcasts are remembered, as it's kept.
+    remember_was: Option<bool>,
     info: Info,
     asks: Asks,
     step: Option<Step>,
     /// Something done, said in the preview.
     done: Option<String>,
+    /// Podcast sources is to be opened.
+    opening: bool,
 }
 
 /// The preview's height inside its box, at most.
@@ -96,6 +130,7 @@ impl Options {
         };
         Options {
             tidy_was: settings.tidy,
+            remember_was: settings.remember,
             settings,
             chosen: 0,
             recent,
@@ -105,11 +140,12 @@ impl Options {
             asks: Asks::default(),
             step: None,
             done: None,
+            opening: false,
         }
     }
 
-    /// Show Options until it's left.
-    pub fn ask(&mut self, terminal: &mut DefaultTerminal) -> Result<Left> {
+    /// Show Options until it's left. `sources` opens Podcast sources.
+    pub fn ask(&mut self, terminal: &mut DefaultTerminal, sources: Sources) -> Result<Left> {
         let mut waiting: VecDeque<(Event, bool)> = VecDeque::new();
         loop {
             cleanup::on_screen(|| terminal.draw(|f| self.draw(f)))?;
@@ -122,6 +158,24 @@ impl Options {
             };
             if let Some(left) = self.take(event, alone) {
                 return Ok(left);
+            }
+            if std::mem::take(&mut self.opening) {
+                // What that page shows is what's kept, so a "no" said here comes
+                // first.
+                let chosen = self.settings.remember;
+                let pending = Pending {
+                    remember: chosen.filter(|_| chosen != self.remember_was),
+                    forget_used: self.asks.forget_used,
+                };
+                let (left, known, pending) = sources(terminal, pending)?;
+                // It can be changed there too.
+                self.remember_was = known.remember;
+                self.settings.remember = pending.remember.or(known.remember);
+                self.asks.forget_used = pending.forget_used;
+                (self.info.podcasts, self.info.sources) = (known.used, known.all);
+                if left == sources::Left::Quit {
+                    return Ok(self.left(false));
+                }
             }
         }
     }
@@ -202,10 +256,14 @@ impl Options {
                 let on = !self.keep_on();
                 self.asks.keep_on = Some(on);
             }
+            (KeyCode::Left | KeyCode::Right, _) if item == Item::RememberPodcasts => {
+                self.turn_remembering();
+            }
             (KeyCode::Left, _) => self.settings.step(item, false),
             (KeyCode::Right, _) => self.settings.step(item, true),
             (KeyCode::Enter, _) => match item {
                 Item::Restore => self.settings.reset(item),
+                Item::Podcasts => self.opening = true,
                 Item::DeleteAll if self.count > 0 && !self.asks.delete_all => {
                     self.step = Some(Step::AllSure)
                 }
@@ -218,6 +276,11 @@ impl Options {
             }
             (_, Some(c)) if item == Item::PinLabel && !typing::held(k) => {
                 self.type_in(&c.to_string());
+            }
+            (_, Some('r' | 'R')) if !typing::held(k) && item == Item::RememberPodcasts => {
+                if self.settings.remember == Some(true) {
+                    self.turn_remembering();
+                }
             }
             (_, Some('r' | 'R')) if !typing::held(k) => self.settings.reset(item),
             _ => {}
@@ -285,9 +348,36 @@ impl Options {
                 self.asks.delete_model = true;
                 self.done = Some("The speech model will be deleted as you leave Options.".into());
             }
+            (Step::Forget, KeyCode::Enter) => {
+                self.step = None;
+                self.asks.forget_used = true;
+                self.done = Some(format!(
+                    "{} will be forgotten as you leave Options.",
+                    platform::capitalised(&self.used_podcasts())
+                ));
+            }
             _ => {}
         }
         None
+    }
+
+    /// Remember podcasts, or don't; and then ask whether to forget those there
+    /// are.
+    fn turn_remembering(&mut self) {
+        self.settings.step(Item::RememberPodcasts, true);
+        self.asks.forget_used = false;
+        if self.settings.remember == Some(false) && self.info.podcasts != Some(0) {
+            self.step = Some(Step::Forget);
+        }
+    }
+
+    /// "the 41 podcasts you've used"
+    fn used_podcasts(&self) -> String {
+        match self.info.podcasts {
+            Some(1) => "the podcast you've used".into(),
+            Some(n) => format!("the {} podcasts you've used", text::thousands(n)),
+            None => "the podcasts you've used".into(),
+        }
     }
 
     fn keep_on(&self) -> bool {
@@ -299,11 +389,17 @@ impl Options {
         match item {
             Item::KeepHistory => if self.keep_on() { "On" } else { "Off" }.into(),
             Item::DeleteAll if self.asks.delete_all => "To be deleted".into(),
+            Item::DeleteAll if self.count == 1 => "1 transcript".into(),
             Item::DeleteAll => format!("{} transcripts", text::thousands(self.count)),
             Item::OlderCopies if self.asks.delete_copies => "To be deleted".into(),
             Item::OlderCopies => match self.info.copies {
                 0 => "None".into(),
                 n => format!("{n} to delete"),
+            },
+            Item::Podcasts => match self.info.sources {
+                Some(1) => "1 podcast".into(),
+                Some(n) => format!("{} podcasts", text::thousands(n)),
+                None => String::new(),
             },
             Item::SpeechModel if self.asks.delete_model => "To be deleted".into(),
             Item::SpeechModel => self
@@ -329,9 +425,11 @@ impl Options {
             (Some(Step::AllType(_)), _) => vec![("A–Z", "Type DELETE ALL")],
             (Some(Step::AllSure), _) => vec![(ENTER, "Yes, go on")],
             (Some(Step::Tidy), _) => vec![(ENTER, "Delete them and leave")],
+            (Some(Step::Forget), _) => vec![(ENTER, "Forget them")],
             (Some(_), _) => vec![(ENTER, "Delete")],
             (None, Item::PinLabel) => vec![("↑↓", "Choose"), ("a–z", "Type")],
             (None, Item::Restore) => vec![("↑↓", "Choose"), (ENTER, "Restore")],
+            (None, Item::Podcasts) => vec![("↑↓", "Choose"), (ENTER, "Open")],
             (None, Item::DeleteAll) => vec![("↑↓", "Choose"), (ENTER, "Delete all…")],
             (None, Item::OlderCopies | Item::SpeechModel) => {
                 vec![("↑↓", "Choose"), (ENTER, "Delete")]
@@ -394,7 +492,8 @@ impl Options {
             let lines = match self.item().section() {
                 // A question, wherever it was asked from.
                 _ if self.step.is_some() => self.about(width),
-                Some("Transcripts") => self.copied(width),
+                Some("Transcripts") if self.item() != Item::Podcasts => self.copied(width),
+                Some("Transcripts") => self.about(width),
                 Some("Your data") => self.about(width),
                 _ => {
                     let mut home = Home::new();
@@ -591,6 +690,15 @@ impl Options {
                     look::text(),
                 ));
             }
+            (Some(Step::Forget), _) => {
+                let question = format!("Forget {}?", self.used_podcasts());
+                lines.extend(wrap(&question, Style::new().fg(AMBER).bold()));
+                lines.push(Line::default());
+                lines.extend(wrap(
+                    "Podcasts you've added or changed stay. History stays too.",
+                    look::text(),
+                ));
+            }
             (Some(Step::Model), _) => {
                 lines.push(Line::styled(
                     "  Delete the speech model?",
@@ -610,8 +718,16 @@ impl Options {
                         format!("{count} transcripts kept on this computer."),
                         "On: each new transcript is kept, to open, search and pin later. Off: new ones aren't kept; the ones you have stay until you delete them.",
                     ),
+                    Item::Podcasts => (
+                        "Where Transclip looks for transcripts that podcasts publish themselves.".into(),
+                        "Found automatically when you paste an episode. Open this to see them, test one or turn one off.",
+                    ),
+                    Item::RememberPodcasts => (
+                        "Keep a list of the podcasts you use, and where each one publishes its transcripts.".into(),
+                        "It's separate from History. Podcasts you add yourself are always kept.",
+                    ),
                     Item::Undo => (
-                        "How long u can bring back what you've just deleted in History.".into(),
+                        "How long you can bring back what you've just deleted in History.".into(),
                         "Leaving History before then finishes deleting it.",
                     ),
                     Item::DeleteAll => (
@@ -619,7 +735,7 @@ impl Options {
                             "{count} transcripts · {} words",
                             text::thousands(self.words)
                         ),
-                        "Deletes every transcript on this computer, pinned ones too. Your settings stay.",
+                        "Deletes every transcript on this computer, pinned ones too. Your settings and podcasts stay.",
                     ),
                     Item::Tidy if self.older() > 0 && self.settings.tidy != self.tidy_was => (
                         format!(
@@ -687,23 +803,7 @@ impl Options {
         let start = at.saturating_sub(3).min(lines.len().saturating_sub(view));
         let shown: Vec<Line<'static>> = lines.iter().skip(start).take(view).cloned().collect();
         f.render_widget(Paragraph::new(shown), list);
-        if lines.len() > view && view > 0 {
-            let thumb = (view * view / lines.len()).max(1);
-            let pos = (view - thumb) * start / (lines.len() - view).max(1);
-            let x = area.x + area.width - 1;
-            for i in 0..thumb {
-                let rect = Rect {
-                    x,
-                    y: list.y + (pos + i) as u16,
-                    width: 1,
-                    height: 1,
-                };
-                f.render_widget(
-                    Paragraph::new(Span::styled("┃", Style::new().fg(MUTED))),
-                    rect,
-                );
-            }
-        }
+        look::scroll_bar(f, area, list.y, view, start, lines.len());
     }
 
     fn row(&self, item: Item, chosen: bool, width: usize) -> Line<'static> {
@@ -741,6 +841,10 @@ impl Options {
             (i, true) if Options::action(i) => vec![
                 Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
                 Span::styled(format!("{ENTER} Delete"), picked()),
+            ],
+            (Item::Podcasts, true) => vec![
+                Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
+                Span::styled(format!("{ENTER} Open"), picked()),
             ],
             (_, true) => vec![
                 Span::styled("‹", Style::new().fg(MUTED)),
@@ -807,8 +911,127 @@ mod tests {
             copies: 2,
             model: Some(640_000_000),
             older: [3, 1, 0],
+            podcasts: Some(41),
+            sources: Some(43),
         };
         Options::new(Settings::default(), Recent::sample(), info)
+    }
+
+    /// It's a record of what someone listens to: off until they say, and
+    /// forgotten only if they say.
+    #[cfg(not(windows))]
+    #[test]
+    fn turning_remembering_podcasts_off_asks_before_forgetting() {
+        let mut o = options();
+        go_to(&mut o, Item::RememberPodcasts);
+        assert_eq!(o.value(Item::RememberPodcasts), "Off");
+        let shown = screen(&o, 80, 45);
+        assert!(shown.contains("Keep a list of the podcasts you use, and where each one"));
+        assert!(shown.contains("It's separate from History."));
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::RememberPodcasts), "On");
+        assert_eq!(o.step, None);
+        // Off, and those there are stay.
+        press(&mut o, KeyCode::Left);
+        let shown = screen(&o, 80, 45);
+        assert!(
+            shown.contains("Forget the 41 podcasts you've used?"),
+            "{shown}"
+        );
+        assert!(shown.contains("Podcasts you've added or changed stay. History stays too."));
+        assert!(shown.contains("⏎  Forget them") || cfg!(windows), "{shown}");
+        assert!(shown.contains("Esc  Keep them"));
+        press(&mut o, KeyCode::Esc);
+        let Some(Left::Done(settings, asks)) = press(&mut o, KeyCode::Esc) else {
+            panic!("not left");
+        };
+        assert_eq!((settings.remember, asks), (Some(false), Asks::default()));
+        // Off, and forgotten.
+        press(&mut o, KeyCode::Right);
+        press(&mut o, KeyCode::Right);
+        press(&mut o, KeyCode::Enter);
+        assert!(screen(&o, 80, 45).contains("will be forgotten as you leave Options."));
+        assert!(o.left(true).asks().forget_used);
+        // Unless it's turned on again first.
+        press(&mut o, KeyCode::Right);
+        assert!(!o.left(true).asks().forget_used);
+        // R is another way to turn it off, and asks too.
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!(o.step, Some(Step::Forget));
+        press(&mut o, KeyCode::Esc);
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!((o.step.clone(), o.settings.remember), (None, Some(false)));
+        press(&mut o, KeyCode::Right);
+        // With none to forget, there's nothing to ask.
+        o.info.podcasts = Some(0);
+        press(&mut o, KeyCode::Right);
+        assert_eq!((o.step.clone(), o.settings.remember), (None, Some(false)));
+        // Nor is not being able to tell the same as none.
+        o.info.podcasts = None;
+        o.settings.remember = Some(true);
+        press(&mut o, KeyCode::Right);
+        assert!(screen(&o, 80, 45).contains("Forget the podcasts you've used?"));
+        press(&mut o, KeyCode::Esc);
+        o.info.podcasts = Some(1);
+        o.settings.remember = Some(true);
+        press(&mut o, KeyCode::Right);
+        assert!(screen(&o, 80, 45).contains("Forget the podcast you've used?"));
+    }
+
+    /// What's on the screen, as if it weren't in lines or boxes.
+    fn words(o: &Options, width: u16) -> String {
+        let shown = screen(o, width, 45);
+        let words = shown.split(|c: char| c.is_whitespace() || "│╭╮╰╯─".contains(c));
+        let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+        words.join(" ")
+    }
+
+    /// On a phone, with what each says whole.
+    #[cfg(not(windows))]
+    #[test]
+    fn remembering_podcasts_can_be_read_on_a_phone() {
+        let mut o = options();
+        go_to(&mut o, Item::RememberPodcasts);
+        let words = |o: &Options| words(o, 59);
+        let shown = words(&o);
+        assert!(
+            shown.contains("where each one publishes its transcripts."),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Podcasts you add yourself are always kept."),
+            "{shown}"
+        );
+        o.settings.remember = Some(true);
+        press(&mut o, KeyCode::Right);
+        let shown = words(&o);
+        assert!(
+            shown.contains("Forget the 41 podcasts you've used?"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("changed stay. History stays too."),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn deleting_history_says_podcasts_stay() {
+        let mut o = options();
+        go_to(&mut o, Item::DeleteAll);
+        let shown = words(&o, 100);
+        assert!(
+            shown.contains("Your settings and podcasts stay."),
+            "{shown}"
+        );
+    }
+
+    impl Left {
+        fn asks(self) -> Asks {
+            match self {
+                Left::Done(_, asks) | Left::Quit(_, asks) => asks,
+            }
+        }
     }
 
     fn press(o: &mut Options, code: KeyCode) -> Option<Left> {
@@ -919,6 +1142,7 @@ mod tests {
                 delete_copies: true,
                 delete_model: true,
                 tidy: false,
+                forget_used: false,
             }
         );
     }

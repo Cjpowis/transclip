@@ -1,7 +1,10 @@
 [package]
 name = "transclip"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
+# What releases are built with (.github/workflows/release.yml), so that Clippy
+# refuses anything newer.
+rust-version = "1.100"
 description = "YouTube, Facebook and Apple Podcasts transcripts straight to your clipboard: the video's own captions, then the site's automatic transcript, then NVIDIA Parakeet on your Mac"
 license = "MIT"
 repository = "https://github.com/Cjpowis/transclip"

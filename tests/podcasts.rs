@@ -124,14 +124,16 @@ struct Ran {
 
 /// A piped run on the episode, after `set_up`, with these variables too.
 fn run_with(args: &[&str], env: &[(&str, &str)], set_up: impl FnOnce(&Web)) -> Ran {
-    let (bin, home, temp) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
-    stand_ins(bin.path());
+    let home = tempfile::tempdir().unwrap();
     common::pretend_model(home.path());
     set_up(&Web { home: home.path() });
+    run_in(home, args, env)
+}
+
+/// The same, with what's in `home` already.
+fn run_in(home: TempDir, args: &[&str], env: &[(&str, &str)]) -> Ran {
+    let (bin, temp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    stand_ins(bin.path());
     let mut command = Command::new(env!("CARGO_BIN_EXE_transclip"));
     command
         .args(["--print", "--no-copy"])
@@ -380,6 +382,818 @@ fn forced_local_transcription_asks_nobody_new() {
     assert!(web.asked().is_empty(), "{:?}", web.asked());
 }
 
+/// Where podcasts are remembered, in a run's home.
+fn remembered(home: &Path) -> std::path::PathBuf {
+    home.join(APP).join("podcasts.db")
+}
+
+/// What Options says of remembering podcasts.
+fn remember(web: &Web, options: &str) {
+    let folder = web.home.join(APP);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("options"), options).unwrap();
+}
+
+#[test]
+fn a_second_episode_of_a_remembered_podcast_does_not_ask_apple() {
+    let first = run(&[], |web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    assert_eq!(first.web().asked(), [LOOKUP, FEED, VTT]);
+    let printed = first.printed.clone();
+    let second = run_in(first.home, &[], &[]);
+    assert_eq!(second.printed, printed);
+    assert_eq!(second.web().asked()[3..], [FEED, VTT]);
+    // Nothing of the episode, its transcript or its sound is kept with it.
+    let kept = everything_kept(&second.home.path().join(APP));
+    assert!(kept.contains(FEED));
+    for not in ["Lighthouse Keeper", VTT, "audio.site.com"] {
+        assert!(!kept.contains(not), "{not}");
+    }
+    // Eight days on, Apple's asked.
+    let db = Connection::open(remembered(second.home.path())).unwrap();
+    db.execute("UPDATE addresses SET asked_at = asked_at - 8 * 86400", [])
+        .unwrap();
+    drop(db);
+    let third = run_in(second.home, &[], &[]);
+    assert_eq!(third.web().asked()[5..], [LOOKUP, FEED, VTT]);
+}
+
+#[test]
+fn without_remembering_no_file_is_made() {
+    for options in ["", "remember_podcasts = off\n", "remember_podcasts = ask\n"] {
+        let ran = run(&[], |web| {
+            remember(web, options);
+            publish_a_good_one(web);
+        });
+        assert_eq!(ran.web().asked(), [LOOKUP, FEED, VTT]);
+        assert!(!remembered(ran.home.path()).exists());
+    }
+    // Nor with local transcription forced, whatever's been said.
+    let ran = run(&["-t"], |web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    assert!(ran.transcribed());
+    assert!(!remembered(ran.home.path()).exists());
+}
+
+/// Into Options, to the row called `name`.
+fn to_option(run: &mut Run, name: &str) {
+    run.send("o");
+    run.shows("OPTIONS");
+    down_to(run, name);
+}
+
+/// The episode's transcript, once it's open, and home again. How it went is on
+/// the screen a moment before that, when Esc would come too soon.
+fn get_it_and_go_home(run: &mut Run) {
+    run.go(LINK);
+    run.shows("TRANSCRIPTION TAKEN FROM");
+    run.shows("Published by the podcast.");
+    run.send("\x1b");
+    run.home_again();
+}
+
+/// Out of Options, and what was chosen there is kept. Its preview has the home
+/// screen's words in it, so it has to be gone.
+fn leave_options(run: &mut Run) {
+    run.send("\x1b");
+    run.until("the home screen", |_, now| {
+        now.contains("Paste a link") && !now.contains("─ OPTIONS ─")
+    });
+}
+
+/// The row that's chosen, as it's drawn. (In Options' preview one is too.)
+fn chosen(now: &str) -> String {
+    let rows = now
+        .lines()
+        .filter(|l| l.contains("▌   ") || l.contains("▌  ›"));
+    rows.collect()
+}
+
+/// Down to the row called `name`, waiting for each move to be seen: a busy Mac
+/// can take a while.
+fn down_to(run: &mut Run, name: &str) {
+    run.until("a chosen row", |_, now| !chosen(now).is_empty());
+    for _ in 0..30 {
+        let before = chosen(&now(run));
+        if before.contains(&format!("▌   {name}")) {
+            return;
+        }
+        run.send("\x1b[B");
+        run.until("the next row", |_, now| chosen(now) != before);
+    }
+    panic!("no {name}: {}", now(run));
+}
+
+/// The first time, it asks. Then what's used is there, with a page of its own,
+/// where it can be turned off and forgotten.
+#[test]
+fn podcast_sources_opens_from_options_and_comes_back_there() {
+    let mut run = on_screen(publish_a_good_one);
+    run.begin(&[], &[]);
+    run.welcome("2");
+    to_option(&mut run, "Podcast sources");
+    run.shows("Where Transclip looks for transcripts that podcasts publish");
+    run.send("\r");
+    run.shows("Remember the podcasts you use?");
+    std::thread::sleep(common::run::SETTLE);
+    run.send("1");
+    run.shows("No podcasts yet.");
+    run.shows("They'll be listed here as you use them.");
+    run.send("\x1b");
+    run.shows("▌   Podcast sources");
+    leave_options(&mut run);
+    get_it_and_go_home(&mut run);
+    to_option(&mut run, "Podcast sources");
+    run.shows("1 podcast  ⏎ Open");
+    run.send("\r");
+    run.shows("1 listed");
+    run.shows("Harbour Lights Radio");
+    run.send("\r");
+    run.shows("1 of 2 episodes list one");
+    run.shows("Passed its checks, today");
+    // Off means Parakeet, and nobody's asked.
+    down_to(&mut run, "Use its transcripts");
+    run.send("\x1b[C");
+    run.shows("‹  Off  ›");
+    let before = asked(&run).len();
+    for back in ["Turned off", "▌   Podcast sources"] {
+        run.send("\x1b");
+        run.shows(back);
+    }
+    leave_options(&mut run);
+    common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
+    run.go(LINK);
+    run.shows("Downloading audio");
+    let s = now(&run);
+    for want in [
+        "turned off",
+        "Turned off for this podcast, in Podcast sources.",
+        "Transcribing locally with Parakeet",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+    }
+    assert_eq!(asked(&run).len(), before);
+    leave_options(&mut run);
+    // Forgotten, it's as new.
+    to_option(&mut run, "Podcast sources");
+    run.send("\r");
+    run.shows("PODCAST SOURCES");
+    run.send("\r");
+    run.shows("Use its transcripts");
+    run.send("\x1b[F");
+    run.send("\r");
+    run.shows("Forget Harbour Lights Radio?");
+    run.send("\r");
+    run.shows("No podcasts yet.");
+    run.send("\x03");
+    run.ends();
+}
+
+/// The podcast, with an address someone has set before Apple's.
+fn with_yours(web: &Web, url: &str, confirmed: bool) {
+    remember(web, "remember_podcasts = on\n");
+    let (bin, temp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    stand_ins(bin.path());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_transclip"));
+    command.args(["--print", "--no-copy", LINK]);
+    common::surroundings(&mut command, bin.path(), web.home, temp.path());
+    assert!(command.output().unwrap().status.success());
+    let db = Connection::open(remembered(web.home)).unwrap();
+    db.execute_batch("UPDATE addresses SET place = 2; UPDATE podcasts SET yours = 1;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO addresses (show, url, whose, place, confirmed, since)
+         VALUES (77, ?1, 'you', 1, ?2, 0)",
+        rusqlite::params![url, confirmed],
+    )
+    .unwrap();
+    std::fs::remove_file(web.home.join("requests")).unwrap();
+}
+
+const MINE: &str = "https://mine.site.com/feed?token=SECRETCODE";
+
+/// On screen, in what's piped, and nowhere else.
+#[test]
+fn which_address_was_used_is_said_and_the_address_is_not() {
+    let line = "Your address didn't answer, so Apple's was used.";
+    let ran = run(&[], |web| {
+        publish_a_good_one(web);
+        with_yours(web, MINE, false);
+        web.put(MINE, "<html>Not a feed</html>");
+    });
+    assert_eq!(ran.code, Some(0), "{}", ran.said);
+    assert!(ran.said.contains(line), "{}", ran.said);
+    // In case it only came cut short, it's asked for twice.
+    assert_eq!(ran.web().asked(), [MINE, MINE, FEED, VTT]);
+    let mut screen = on_screen(|web| {
+        publish_a_good_one(web);
+        with_yours(web, MINE, false);
+    });
+    screen.begin(&[], &[LINK]);
+    screen.shows("TRANSCRIPTION TAKEN FROM");
+    screen.shows(line);
+    screen.send("q");
+    screen.ends();
+    assert!(!String::from_utf8_lossy(&screen.written).contains("SECRETCODE"));
+}
+
+/// Anyone could have written it, so it isn't said to be the podcast's.
+#[test]
+fn a_transcript_from_an_address_that_is_not_confirmed_says_so() {
+    const MINES: &str = "https://mine.site.com/12.vtt?token=SECRETCODE";
+    let line = "From the address you set, which isn't confirmed.";
+    for confirmed in [false, true] {
+        let set_up = |web: &Web| {
+            publish_a_good_one(web);
+            with_yours(web, MINE, confirmed);
+            // Apple's lists none.
+            publish(web, ENGLISH, "");
+            web.put(MINE, &feed(ENGLISH, &listed(MINES, "text/vtt")));
+            web.put(MINES, &captions(10));
+        };
+        let ran = run(&[], set_up);
+        assert_eq!(ran.code, Some(0), "{}", ran.said);
+        assert_eq!(ran.said.contains(line), !confirmed, "{}", ran.said);
+        let mut screen = on_screen(set_up);
+        screen.begin(&[], &[LINK]);
+        screen.shows("TRANSCRIPTION TAKEN FROM");
+        let s = now(&screen);
+        assert_eq!(s.contains(line), !confirmed, "{s}");
+        assert_eq!(s.contains("Published by the podcast."), confirmed, "{s}");
+        screen.send("q");
+        screen.ends();
+    }
+}
+
+/// One that never answers takes a share of the time, and not all of it.
+#[test]
+fn a_dead_address_leaves_time_for_the_next() {
+    let mut started = Instant::now();
+    let ran = run(&[], |web| {
+        publish_a_good_one(web);
+        with_yours(web, MINE, true);
+        web.hangs(MINE);
+        started = Instant::now();
+    });
+    let took = started.elapsed();
+    assert!(ran.said.contains("so Apple's was used."), "{}", ran.said);
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(!ran.transcribed());
+}
+
+/// To the page of the one podcast that's been used, and the row called `name`.
+fn to_its_page(run: &mut Run, name: &str) {
+    run.begin(&[], &[]);
+    run.welcome("2");
+    get_it_and_go_home(run);
+    to_option(run, "Podcast sources");
+    run.send("\r");
+    run.shows("1 listed");
+    run.send("\r");
+    run.shows("Use its transcripts");
+    down_to(run, name);
+}
+
+#[test]
+fn a_podcast_is_tested_and_its_new_address_found() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    to_its_page(&mut run, "Test it now");
+    run.send("\r");
+    run.shows("TEST FINISHED");
+    run.shows("passed its checks");
+    run.shows("Working. Nothing needed changing.");
+    run.send("\x1b");
+    run.shows("Working, checked today");
+    // It moves.
+    const MOVED: &str = "https://new.site.com/feed?token=SECRETCODE";
+    let web = Web {
+        home: run.home.path(),
+    };
+    web.put(
+        LOOKUP,
+        &format!(r#"{{"results":[{{"feedUrl":"{MOVED}"}}]}}"#),
+    );
+    web.put(MOVED, &feed(ENGLISH, &listed(VTT, "text/vtt")));
+    run.send("\r");
+    run.shows("Apple has a new address for it. Look for the address again to use it.");
+    let file = remembered(run.home.path());
+    let at = || -> String {
+        let db = Connection::open(&file).unwrap();
+        let sql = "SELECT group_concat(url, ' ') FROM addresses WHERE place IS NOT NULL";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(at(), FEED);
+    run.send("\x1b");
+    run.shows("▌   Test it now");
+    run.send("\x1b[B");
+    run.shows("▌   Look for the address again");
+    run.send("\r");
+    run.shows("Found a new address. It's used from now on.");
+    assert_eq!(at(), MOVED);
+    // Not the code in it.
+    assert!(!String::from_utf8_lossy(&run.written).contains("SECRETCODE"));
+    run.send("\x03");
+    run.ends();
+}
+
+/// Where the podcast is said to be, in the order it's looked for; and where it
+/// was. Yours are marked, and one that isn't confirmed.
+fn order(home: &Path) -> (String, String) {
+    let db = Connection::open(remembered(home)).unwrap();
+    let said = |which: &str| -> String {
+        let sql = format!(
+            "SELECT group_concat(url || CASE whose WHEN 'you' THEN '*' ELSE '' END
+                || CASE confirmed WHEN 0 THEN '?' ELSE '' END, ' ')
+             FROM (SELECT * FROM addresses WHERE place IS {which} ORDER BY place, until DESC, id)"
+        );
+        db.query_row(&sql, [], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .unwrap_or_default()
+    };
+    (said("NOT NULL"), said("NULL"))
+}
+
+/// Six episodes, as its feed has them wherever it is.
+fn six(name: &str, site: &str) -> String {
+    let items: String = (1..=6)
+        .map(|n| {
+            format!(
+                "<item><title>{n}</title><pubDate>{n} Dec 2026 08:00:00 GMT</pubDate>\
+                 <enclosure url=\"https://{site}/{n}.mp3\"/></item>"
+            )
+        })
+        .collect();
+    let episodes = feed(ENGLISH, &listed(VTT, "text/vtt"));
+    episodes
+        .replace(
+            "<title>Harbour Lights Radio</title>",
+            &format!("<title>{name}</title>"),
+        )
+        .replace("</channel>", &format!("{items}</channel>"))
+}
+
+#[test]
+fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+        web.put(FEED, &six("Harbour Lights Radio", "audio.site.com"));
+        web.put(MINE, &six("Harbour Lights Radio", "audio.site.com"));
+        web.put(
+            "https://news.site.com/feed",
+            &six("Harbour News", "news.site.com"),
+        );
+    });
+    to_its_page(&mut run, "Feed address");
+    let home = run.home.path().to_path_buf();
+    let settle = || std::thread::sleep(common::run::SETTLE);
+    let unchanged = (FEED.to_string(), String::new());
+    run.send("\r");
+    run.shows("Paste the new feed address.");
+    // Somewhere at home isn't asked for anything.
+    let before = asked(&run).len();
+    run.paste("http://192.168.1.1/feed");
+    run.send("\r");
+    run.shows("Transclip only opens feeds on public websites.");
+    assert_eq!(asked(&run).len(), before);
+    for _ in 0.."http://192.168.1.1/feed".len() {
+        run.send("\x7f");
+    }
+    // Another podcast's: Return doesn't take it.
+    run.paste("https://news.site.com/feed");
+    run.send("\r");
+    run.shows("This looks like a different podcast.");
+    run.shows("Harbour News");
+    settle();
+    run.send("\r");
+    settle();
+    run.shows("e  Edit it   u  Use anyway");
+    assert_eq!(order(&home), unchanged);
+    run.send("e");
+    run.shows("Paste the new feed address.");
+    // What was there makes way for the right one: its site isn't sent the code.
+    run.paste(MINE);
+    run.send("\r");
+    run.shows("This looks like the same podcast.");
+    assert!(asked(&run).contains(&MINE.to_string()));
+    let to_news = |at: &String| at.starts_with("https://news.site.com");
+    assert_eq!(asked(&run).iter().filter(|at| to_news(at)).count(), 1);
+    settle();
+    run.send("\x1b");
+    run.shows("▌   Feed address");
+    assert_eq!(order(&home), unchanged);
+    // Its own, from an app that writes it another way.
+    run.send("\r");
+    run.shows("Paste the new feed address.");
+    run.paste(&MINE.replace("https://", " feed://"));
+    run.send("\r");
+    run.shows("This looks like the same podcast.");
+    let s = now(&run);
+    for want in [
+        "8 episodes",
+        "8 of 8",
+        "1 listed",
+        "will show as not confirmed.",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+    }
+    settle();
+    run.send("\x1b");
+    run.shows("▌   Feed address");
+    assert_eq!(order(&home), unchanged);
+    run.send("\r");
+    run.shows("Paste the new feed address.");
+    run.paste(MINE);
+    run.send("\r");
+    run.shows("This looks like the same podcast.");
+    settle();
+    run.send("\r");
+    run.shows("Set by you, not confirmed");
+    let mine = (format!("{MINE}*? {FEED}"), String::new());
+    assert_eq!(order(&home), mine);
+    // An episode is looked for there first, and Apple's has the last word.
+    let mut again = Command::new(env!("CARGO_BIN_EXE_transclip"));
+    let temp = tempfile::tempdir().unwrap();
+    again.args(["--print", "--no-copy", LINK]);
+    common::surroundings(&mut again, run.bin.path(), &home, temp.path());
+    let before = asked(&run).len();
+    assert!(again.output().unwrap().status.success());
+    assert_eq!(asked(&run)[before..], [MINE, VTT, FEED, VTT]);
+    assert_eq!(order(&home), mine);
+    // Apple's alone again, and then yours back, once it's been checked.
+    down_to(&mut run, "Other addresses");
+    run.send("\r");
+    run.shows("Tried in this order");
+    run.send("x");
+    run.shows("It's in Earlier addresses, if you want it back.");
+    assert_eq!(order(&home), (FEED.to_string(), format!("{MINE}*?")));
+    run.send("\x1b");
+    down_to(&mut run, "Earlier addresses");
+    run.send("\r");
+    run.shows("mine.site.com/feed?…");
+    let before = asked(&run).len();
+    run.send("\r");
+    run.shows("This looks like the same podcast.");
+    assert!(asked(&run)[before..].contains(&MINE.to_string()));
+    settle();
+    run.send("\r");
+    run.shows("It's tried first from now on.");
+    assert_eq!(order(&home), mine);
+    run.send("\x03");
+    run.ends();
+}
+
+/// From a link to it or to an episode, whatever's remembered.
+#[test]
+fn a_podcast_is_added_by_its_link() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = off\n");
+        publish_a_good_one(web);
+        // Apple doesn't say where this one is.
+        let bare = r#"{"results":[{"collectionName":"Bare Bones"}]}"#;
+        web.put(&LOOKUP.replace("77", "78"), bare);
+        web.put(MINE, &six("Bare Bones", "bare.site.com"));
+    });
+    let home = run.home.path().to_path_buf();
+    let settle = || std::thread::sleep(common::run::SETTLE);
+    run.begin(&[], &[]);
+    run.welcome("2");
+    to_option(&mut run, "Podcast sources");
+    run.send("\r");
+    run.shows("No podcasts yet.");
+    run.send("a");
+    run.shows("Paste the podcast's link from Apple Podcasts.");
+    run.paste("https://good.com/x");
+    run.send("\r");
+    run.shows("That isn't a podcast's link from Apple Podcasts.");
+    for _ in 0.."https://good.com/x".len() {
+        run.send("\x7f");
+    }
+    run.paste(LINK);
+    run.send("\r");
+    run.shows("It stays in this list whether or not podcasts are remembered.");
+    // Not until it's said yes to.
+    settle();
+    run.send("\x1b");
+    run.shows("No podcasts yet.");
+    assert!(!remembered(&home).exists());
+    run.send("a");
+    run.shows("Paste the podcast's link");
+    run.paste(LINK);
+    run.send("\r");
+    run.shows("It stays in this list");
+    settle();
+    run.send("\r");
+    run.shows("1 podcast ");
+    run.shows("Harbour Lights Radio");
+    assert_eq!(order(&home), (FEED.to_string(), String::new()));
+    // Again, it's the page of the one there is.
+    run.send("a");
+    run.shows("Paste the podcast's link");
+    run.paste("https://podcasts.apple.com/gb/podcast/id77");
+    run.send("\r");
+    run.shows("Confirmed by Apple Podcasts");
+    run.shows("Not used yet");
+    run.send("\x1b");
+    run.shows("1 podcast ");
+    // One that needs its address from you.
+    run.send("a");
+    run.shows("Paste the podcast's link");
+    run.paste("https://podcasts.apple.com/gb/podcast/id78");
+    run.send("\r");
+    run.shows("Apple doesn't say where this podcast's feed is.");
+    settle();
+    run.send("\r");
+    run.shows("Paste the new feed address.");
+    run.paste(MINE);
+    run.send("\r");
+    run.shows("This may be the same podcast.");
+    settle();
+    run.send("\r");
+    run.shows("2 podcasts ");
+    run.shows("· set by you");
+    // Each the first of its own podcast.
+    assert_eq!(order(&home).0, format!("{FEED} {MINE}*?"));
+    run.send("\x03");
+    run.ends();
+}
+
+/// Yours stops answering, and it's yours until you say otherwise.
+#[test]
+fn switching_to_apples_is_offered_and_not_done() {
+    let mut run = on_screen(|web| {
+        publish_a_good_one(web);
+        with_yours(web, MINE, false);
+        web.put(MINE, "<html>Gone</html>");
+        let db = Connection::open(remembered(web.home)).unwrap();
+        db.execute("UPDATE addresses SET failures = 2 WHERE whose = 'you'", [])
+            .unwrap();
+    });
+    let home = run.home.path().to_path_buf();
+    let settle = || std::thread::sleep(common::run::SETTLE);
+    let mine = format!("{MINE}*? {FEED}");
+    run.begin(&[], &[]);
+    run.welcome("2");
+    to_option(&mut run, "Podcast sources");
+    run.send("\r");
+    run.shows("1 podcast ");
+    for key in ["\x1b", "\r"] {
+        run.send("\r");
+        run.shows("▌   Look for the address again");
+        run.shows("Apple's works.");
+        run.send("\r");
+        run.shows("The address you set has stopped answering.");
+        run.shows("works, 1 transcript listed");
+        assert_eq!(order(&home).0, mine);
+        settle();
+        run.send(key);
+        run.shows("▌   Look for the address again");
+        if key == "\x1b" {
+            assert_eq!(order(&home).0, mine);
+            run.send("\x1b");
+            run.shows("1 podcast ");
+        }
+    }
+    run.shows("Confirmed by Apple Podcasts");
+    assert_eq!(order(&home), (FEED.to_string(), format!("{MINE}*?")));
+    assert!(!String::from_utf8_lossy(&run.written).contains("SECRETCODE"));
+    run.send("\x03");
+    run.ends();
+}
+
+#[test]
+fn a_test_stops_within_a_second() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    to_its_page(&mut run, "Test it now");
+    let web = Web {
+        home: run.home.path(),
+    };
+    web.hangs(FEED);
+    let _ = std::fs::remove_file(run.home.path().join("pids"));
+    run.send("\r");
+    let pids = run.pids();
+    run.shows("▸ Read the feed");
+    let asked = std::time::Instant::now();
+    run.send("\x1b");
+    run.shows("▌   Test it now");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+    // Nothing's held against an address that wasn't given time.
+    run.shows("Working, checked today");
+    run.nothing_left(&pids);
+    // And Ctrl-C leaves, from there too.
+    let _ = std::fs::remove_file(run.home.path().join("pids"));
+    run.send("\r");
+    let pids = run.pids();
+    run.send("\x03");
+    assert_eq!(run.ends().0, Some(0));
+    run.nothing_left(&pids);
+}
+
+/// What's been chosen in Options so far goes with it to Podcast sources: a "no"
+/// there is a "no" there too, and what's to be forgotten is.
+#[test]
+fn a_no_said_in_options_holds_when_podcast_sources_is_opened() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    run.begin(&[], &[]);
+    run.welcome("2");
+    get_it_and_go_home(&mut run);
+    to_option(&mut run, "Remember podcasts");
+    run.send("\x1b[C");
+    run.shows("Forget the podcast you've used?");
+    run.send("\r");
+    run.shows("will be forgotten as you leave Options.");
+    // Past Keep history.
+    for row in ["Keep history", "Podcast sources"] {
+        run.send("\x1b[A");
+        run.shows(&format!("▌   {row}"));
+    }
+    run.send("\r");
+    run.shows("No podcasts yet.");
+    run.shows("Turn on Remember podcasts");
+    run.send("\x1b");
+    run.shows("▌   Podcast sources");
+    leave_options(&mut run);
+    let options = |run: &Run| {
+        let kept = run.home.path().join(APP).join("options");
+        std::fs::read_to_string(kept).unwrap()
+    };
+    let kept = options(&run);
+    assert!(kept.contains("remember_podcasts = off"), "{kept}");
+    let db = Connection::open(remembered(run.home.path())).unwrap();
+    let left: i64 = db
+        .query_row("SELECT count(*) FROM podcasts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+    // The last thing said is what counts, on either side of that page: on, off,
+    // there and back, and on again.
+    to_option(&mut run, "Remember podcasts");
+    run.send("\x1b[C");
+    leave_options(&mut run);
+    assert!(options(&run).contains("remember_podcasts = on"));
+    to_option(&mut run, "Podcast sources");
+    down_to(&mut run, "Remember podcasts");
+    run.send("\x1b[C");
+    for row in ["Keep history", "Podcast sources"] {
+        run.send("\x1b[A");
+        run.shows(&format!("▌   {row}"));
+    }
+    run.send("\r");
+    run.shows("No podcasts yet.");
+    assert!(options(&run).contains("remember_podcasts = off"));
+    run.send("\x1b");
+    run.shows("▌   Podcast sources");
+    down_to(&mut run, "Remember podcasts");
+    run.send("\x1b[C");
+    leave_options(&mut run);
+    assert!(
+        options(&run).contains("remember_podcasts = on"),
+        "{}",
+        options(&run)
+    );
+    run.send("\x03");
+    run.ends();
+}
+
+/// From Options, all the way: on, used, and then off and forgotten.
+#[test]
+fn podcasts_are_remembered_and_forgotten_from_options() {
+    const RIGHT: &str = "\x1b[C";
+    let to_it = |run: &mut Run| to_option(run, "Remember podcasts");
+    let mut run = on_screen(publish_a_good_one);
+    run.begin(&[], &[]);
+    run.welcome("1");
+    to_it(&mut run);
+    run.send(RIGHT);
+    leave_options(&mut run);
+    get_it_and_go_home(&mut run);
+    let file = remembered(run.home.path());
+    let kept = |sql: &str| -> i64 {
+        let db = Connection::open(&file).unwrap();
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(kept("SELECT count(*) FROM podcasts"), 1);
+    // It says how many, and Esc keeps them.
+    to_it(&mut run);
+    run.send(RIGHT);
+    run.shows("Forget the podcast you've used?");
+    run.send("\x1b");
+    run.shows("Keep a list of the podcasts you use");
+    run.send("\x1b");
+    run.home_again();
+    assert_eq!(kept("SELECT count(*) FROM podcasts"), 1);
+    to_it(&mut run);
+    run.send(RIGHT);
+    run.send(RIGHT);
+    run.shows("Forget the podcast you've used?");
+    run.send("\r");
+    run.shows("will be forgotten as you leave Options.");
+    run.send("\x1b");
+    run.shows("Forgot 1 podcast.");
+    assert_eq!(kept("SELECT count(*) FROM podcasts"), 0);
+    assert_eq!(kept("SELECT count(*) FROM addresses"), 0);
+    // The history isn't part of it.
+    let history = Connection::open(run.home.path().join(APP).join("transclip.db")).unwrap();
+    let transcripts: i64 = history
+        .query_row("SELECT count(*) FROM transcripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(transcripts, 1);
+    run.send("\x03");
+    run.ends();
+}
+
+/// Two of them open. One's told not to remember podcasts, and to forget them;
+/// the other neither goes on nor turns it on again with its own settings.
+#[test]
+fn a_no_said_in_one_transclip_is_heard_in_another() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    run.begin(&[], &[]);
+    run.welcome("2");
+    get_it_and_go_home(&mut run);
+    // As another does it.
+    let app = run.home.path().join(APP);
+    let options = std::fs::read_to_string(app.join("options")).unwrap();
+    assert!(options.contains("remember_podcasts = on"), "{options}");
+    let options = options.replace("remember_podcasts = on", "remember_podcasts = off");
+    std::fs::write(app.join("options"), options).unwrap();
+    std::fs::remove_file(remembered(run.home.path())).unwrap();
+    // Another episode, and another setting changed.
+    get_it_and_go_home(&mut run);
+    run.send("o");
+    run.shows("OPTIONS");
+    run.send("\x1b[C");
+    leave_options(&mut run);
+    let options = std::fs::read_to_string(app.join("options")).unwrap();
+    assert!(options.contains("space_between = off"), "{options}");
+    assert!(options.contains("remember_podcasts = off"), "{options}");
+    assert!(!remembered(run.home.path()).exists());
+    run.send("\x03");
+    run.ends();
+}
+
+/// The settings can't be written down. That's said as well as what was done,
+/// and the no is gone by here all the same.
+#[test]
+fn a_no_that_cannot_be_kept_is_said_and_stands() {
+    let mut run = on_screen(|web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+    });
+    run.begin(&[], &[]);
+    run.welcome("2");
+    get_it_and_go_home(&mut run);
+    to_option(&mut run, "Remember podcasts");
+    let options = run.home.path().join(APP).join("options");
+    let before = std::fs::read(&options).unwrap();
+    std::fs::write(&options, [&before[..], b"\nodd = \xff\n"].concat()).unwrap();
+    run.send("\x1b[C");
+    run.shows("Forget the podcast you've used?");
+    run.send("\r");
+    run.send("\x1b");
+    run.shows("Couldn't keep that for next time");
+    run.shows("Forgot 1 podcast.");
+    // The file can be read again, and still says yes.
+    std::fs::write(&options, before).unwrap();
+    run.go(LINK);
+    run.shows("Published by the podcast.");
+    run.send("\x03");
+    run.ends();
+    let db = Connection::open(remembered(run.home.path())).unwrap();
+    let kept: i64 = db
+        .query_row("SELECT count(*) FROM podcasts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+#[test]
+fn a_damaged_file_does_not_stop_a_transcript() {
+    let noise = vec![b'?'; 5000];
+    let ran = run(&[], |web| {
+        remember(web, "remember_podcasts = on\n");
+        publish_a_good_one(web);
+        std::fs::write(remembered(web.home), &noise).unwrap();
+    });
+    assert_eq!(ran.code, Some(0), "{}", ran.said);
+    assert!(ran.said.contains("Using the publisher's transcript"));
+    let after = std::fs::read(remembered(ran.home.path())).unwrap();
+    assert_eq!(after, noise);
+}
+
 /// A link needn't say which show it's from. Then nobody can be asked, and that
 /// isn't Apple not knowing.
 #[test]
@@ -395,6 +1209,7 @@ fn a_link_without_its_show_and_a_length_of_nothing_are_no_trouble() {
     // Some say it's 0 long when they don't know.
     let mut run = on_screen(|web| without(web, "\"duration\":600", "\"duration\":0"));
     run.begin(&[], &[LINK]);
+    run.shows("TRANSCRIPTION TAKEN FROM");
     run.shows("Published by the podcast. Runs to 10:00. ");
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
@@ -720,6 +1535,8 @@ fn leaving_ends_the_looking_for_a_video() {
         run.welcome("2");
         run.go(LINK);
         let pids = run.pids();
+        // That's said just before the transcript opens, too.
+        run.shows("TRANSCRIPTION TAKEN FROM");
         run.shows("Runs to 10:00 of 10:00.");
         let asked = Instant::now();
         run.send(leave);
@@ -746,6 +1563,7 @@ fn nothing_is_left_looking_for_a_video_in_a_shell() {
     let shell = r#""$0" "$@"; echo > "$HOME/ended"; exec sleep 30"#;
     run.begin(&["/bin/sh", "-c", shell], &[LINK]);
     let pids = run.pids();
+    run.shows("TRANSCRIPTION TAKEN FROM");
     run.shows("Runs to 10:00 of 10:00.");
     run.send("q");
     let ended = run.home.path().join("ended");
@@ -930,6 +1748,7 @@ fn it_is_kept_and_can_be_done_again_either_way() {
     run.begin(&[], &[]);
     run.welcome("1");
     run.go(LINK);
+    run.shows("TRANSCRIPTION TAKEN FROM");
     run.shows("Runs to 10:00 of 10:00.");
     run.send(ESC);
     run.home_again();

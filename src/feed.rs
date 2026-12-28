@@ -17,7 +17,10 @@ const MOST_LISTED: usize = 50;
 /// What a feed says, of what's needed here.
 #[derive(Debug, Default)]
 pub struct Feed {
+    pub name: Option<String>,
     pub language: Option<String>,
+    /// The addresses it says it's at itself.
+    pub own: Vec<String>,
     pub episodes: Vec<Episode>,
 }
 
@@ -45,6 +48,14 @@ pub struct Listed {
     pub language: Option<String>,
 }
 
+impl Feed {
+    /// How many of its episodes list a transcript.
+    pub fn listed(&self) -> usize {
+        let listing = self.episodes.iter().filter(|e| !e.transcripts.is_empty());
+        listing.count()
+    }
+}
+
 /// It isn't a feed, or not all of one: what's missing can't be known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Broken;
@@ -57,6 +68,7 @@ enum Space {
     /// Podcasting 2.0's, by either of its two names.
     Podcast,
     Itunes,
+    Atom,
     Other,
 }
 
@@ -74,6 +86,7 @@ impl Space {
             {
                 Space::Itunes
             }
+            ResolveResult::Bound(Namespace("http://www.w3.org/2005/Atom")) => Space::Atom,
             _ => Space::Other,
         }
     }
@@ -117,6 +130,12 @@ pub fn read(xml: &[u8], stop: &dyn Fn() -> bool) -> Result<Feed, Broken> {
                     episode = Some(Episode::default());
                 } else if let Some(episode) = &mut episode {
                     start(episode, &tag, space, &name, &inside);
+                } else if (space, name.as_str()) == (Space::Atom, "link")
+                    && within(&inside, Space::Rss, "channel")
+                    && attribute(&tag, "rel").as_deref() == Some("self")
+                    && feed.own.len() < MOST_LISTED
+                {
+                    feed.own.extend(attribute(&tag, "href"));
                 }
                 words.clear();
                 if has_end {
@@ -145,6 +164,14 @@ pub fn read(xml: &[u8], stop: &dyn Fn() -> bool) -> Result<Feed, Broken> {
                     ("channel", Space::Rss, "language", None) if !said.is_empty() => {
                         feed.language = Some(said.to_string());
                     }
+                    ("channel", Space::Rss, "title", None) if !said.is_empty() => {
+                        feed.name = Some(said.to_string());
+                    }
+                    ("channel", Space::Itunes, "new-feed-url", None)
+                        if !said.is_empty() && feed.own.len() < MOST_LISTED =>
+                    {
+                        feed.own.push(said.to_string());
+                    }
                     ("item", Space::Rss, "title", Some(e)) => e.title = said.to_string(),
                     ("item", Space::Rss, "pubDate", Some(e)) => e.released = released(said),
                     ("item", Space::Itunes, "duration", Some(e)) => e.length = length(said),
@@ -166,6 +193,23 @@ pub fn read(xml: &[u8], stop: &dyn Fn() -> bool) -> Result<Feed, Broken> {
     if whole { Ok(feed) } else { Err(Broken) }
 }
 
+/// What a tag says of something.
+fn attribute(tag: &BytesStart, of: &str) -> Option<String> {
+    let mut all = tag.attributes();
+    let mut all = all.with_checks(false).flatten();
+    let found = all.find(|a| a.key.as_ref() == of)?;
+    // One with a plain "&" can't be read as it should be.
+    let value = found.normalized_value(XmlVersion::Implicit1_0);
+    let value = value.unwrap_or_else(|_| plain_ampersands(&found.value).into());
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Whether the innermost of the tags it's `inside` is this one.
+fn within(inside: &[(Space, String)], space: Space, name: &str) -> bool {
+    inside.last().is_some_and(|(s, n)| *s == space && n == name)
+}
+
 /// What an episode's own tags say as they start.
 fn start(
     episode: &mut Episode,
@@ -174,18 +218,8 @@ fn start(
     name: &str,
     inside: &[(Space, String)],
 ) {
-    let said = |of: &str| {
-        let mut all = tag.attributes();
-        let mut all = all.with_checks(false).flatten();
-        let found = all.find(|a| a.key.as_ref() == of)?;
-        // One with a plain "&" can't be read as it should be.
-        let value = found.normalized_value(XmlVersion::Implicit1_0);
-        let value = value.unwrap_or_else(|_| plain_ampersands(&found.value).into());
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_string())
-    };
-    let within =
-        |space: Space, name: &str| inside.last().is_some_and(|(s, n)| *s == space && n == name);
+    let said = |of: &str| attribute(tag, of);
+    let within = |space: Space, name: &str| within(inside, space, name);
     match (space, name) {
         (Space::Rss, "enclosure") if within(Space::Rss, "item") && episode.sound.is_none() => {
             episode.sound = said("url");
@@ -323,6 +357,16 @@ pub enum Match {
 /// Tried on 5,003 real episodes and in 459 feeds (27 December 2026): no other
 /// episode was ever found for one, there or not.
 pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
+    find_by(episodes, wanted, false)
+}
+
+/// The same in a feed that may not be the podcast's own, which has to have its
+/// sound, its time and its title all right.
+pub fn find_strictly(episodes: &[Episode], wanted: &Wanted) -> Match {
+    find_by(episodes, wanted, true)
+}
+
+fn find_by(episodes: &[Episode], wanted: &Wanted, strictly: bool) -> Match {
     let ends_like = |e: &Episode| ends_with(e.sound.as_deref(), wanted.sound.as_deref());
     // Not one of a video podcast's streams, which no feed has.
     let own_file = wanted.sound.as_deref().is_some_and(|s| {
@@ -371,12 +415,14 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
         let lengths = episode.length.zip(wanted.length);
         let length = lengths.map(|(a, b)| (a - b).abs() <= SAME_LENGTH);
         let same_length = length == Some(true);
-        if (time && address && numbers)
-            // With no length to go by, "Part A" is nearly "Part B".
-            || (time && title && (same_length || length.is_none() && whole_title()))
-            || (hours_out && title && same_length)
-            || (address && title && same_length)
-        {
+        let loosely = || {
+            (time && address && numbers)
+                // With no length to go by, "Part A" is nearly "Part B".
+                || (time && title && (same_length || length.is_none() && whole_title()))
+                || (hours_out && title && same_length)
+                || (address && title && same_length)
+        };
+        if (time && address && title) || (!strictly && loosely()) {
             fit.push((i, time && address && title && same_length));
         }
     }
@@ -409,7 +455,7 @@ pub fn find(episodes: &[Episode], wanted: &Wanted) -> Match {
 /// of `given`. What's in front is where podcasts put services that count
 /// listeners. Everything else has to be the same: any of it might tell one
 /// episode from another, and nobody can say which.
-fn ends_with(feeds: Option<&str>, given: Option<&str>) -> bool {
+pub fn ends_with(feeds: Option<&str>, given: Option<&str>) -> bool {
     /// Its pieces (the site first), and what's after the "?".
     fn pieces(address: &str) -> Option<(Vec<&str>, &str)> {
         let (_, rest) = address.split_once("://")?;
@@ -457,6 +503,13 @@ fn same_title(a: &str, b: &str) -> bool {
     let shared = a.intersection(&b).count();
     let shorter = a.len().min(b.len());
     shorter >= 3 && shared * 10 >= shorter * 8
+}
+
+/// Whether two names are the same, but for capitals and punctuation. "Harbour
+/// Lights Fans" isn't Harbour Lights.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (words(a), words(b));
+    !a.is_empty() && a == b
 }
 
 /// Whether the numbers in two titles could be the same episode's: all of
@@ -574,6 +627,46 @@ mod tests {
     }
 
     const NEW: &str = r#"xmlns:podcast="https://podcastindex.org/namespace/1.0""#;
+
+    #[test]
+    fn its_own_name_is_told_from_a_pictures_and_an_episodes() {
+        let xml = "<rss><channel><image><title>A picture</title></image>
+            <title>Harbour &amp; Lights</title><item><title>One</title></item>
+            <image><title>Another</title></image></channel></rss>";
+        let feed = read(xml.as_bytes()).unwrap();
+        assert_eq!(feed.name.as_deref(), Some("Harbour & Lights"));
+        assert_eq!(feed.episodes[0].title, "One");
+    }
+
+    #[test]
+    fn a_feeds_own_address_is_read_from_both_tags() {
+        let names = r#"xmlns:atom="http://www.w3.org/2005/Atom"
+            xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd""#;
+        let own = |inside: &str| {
+            let xml = format!("<rss {names}><channel><title>One</title>{inside}</channel></rss>");
+            read(xml.as_bytes()).unwrap().own
+        };
+        let link = r#"<atom:link href="https://a.com/feed?a=1&amp;b=2" rel="self" type="application/rss+xml"/>"#;
+        let moved = "<itunes:new-feed-url> https://b.com/feed </itunes:new-feed-url>";
+        assert_eq!(
+            own(&format!("{link}{moved}")),
+            ["https://a.com/feed?a=1&b=2", "https://b.com/feed"]
+        );
+        // What an episode says, or a picture, or what isn't said to be itself.
+        for not in [
+            format!("<item>{link}{moved}</item>"),
+            format!("<image>{link}{moved}</image>"),
+            link.replace("self", "next"),
+            link.replace(r#" rel="self""#, ""),
+            link.replace("atom:", ""),
+            moved.replace("itunes:", ""),
+            r#"<atom:link rel="self"/>"#.into(),
+        ] {
+            assert!(own(&not).is_empty(), "{not}");
+        }
+        // Nor any number of them.
+        assert!(own(&link.repeat(5000)).len() <= MOST_LISTED);
+    }
 
     #[test]
     fn an_episode_is_read_with_its_transcripts() {
@@ -748,6 +841,49 @@ mod tests {
     const A: &str = "https://a.com/12.mp3";
     const B: &str = "https://a.com/other.mp3";
     const HOUR: i64 = 3600;
+
+    /// Any two of them would do in the podcast's own.
+    #[test]
+    fn strictly_all_three_have_to_match() {
+        const NOW: i64 = 1_797_321_600;
+        const A: &str = "https://audio.site.com/12.mp3";
+        let there = |title: &str, released, sound: &str| Episode {
+            title: title.into(),
+            released: Some(released),
+            sound: Some(sound.into()),
+            length: Some(2101.0),
+            ..Episode::default()
+        };
+        let whole = "12: The Lighthouse Keeper";
+        let want = wanted(whole, NOW, A, 2101.0);
+        let counted = "https://count.com/r/audio.site.com/12.mp3";
+        let right = there("12. The lighthouse keeper", NOW + 60, counted);
+        assert_eq!(find_strictly(&[right], &want), Match::One(0));
+        for (loosely, episode) in [
+            (Match::One(0), there("A day at the harbour", NOW, A)),
+            (Match::One(0), there(whole, NOW + 86_400, A)),
+            (
+                Match::One(0),
+                there(whole, NOW, "https://audio.site.com/x.mp3"),
+            ),
+        ] {
+            let all = [episode];
+            assert_eq!(find(&all, &want), loosely, "{all:?}");
+            assert_eq!(find_strictly(&all, &want), Match::Unsure, "{all:?}");
+        }
+        let other = there("3: Bread", 0, "https://audio.site.com/3.mp3");
+        assert_eq!(find_strictly(&[other], &want), Match::NotThere);
+        // Nor when nobody knows where the sound is, or only of its stream.
+        let list = "https://play.site.com/12.m3u8";
+        for sound in [None, Some(list.to_string())] {
+            let want = Wanted {
+                sound,
+                ..wanted(whole, NOW, A, 2101.0)
+            };
+            let all = [there(whole, NOW, A)];
+            assert_eq!(find_strictly(&all, &want), Match::Unsure);
+        }
+    }
 
     #[test]
     fn an_episode_is_found_by_two_facts_that_include_its_title_or_address() {

@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, params};
 
+pub use crate::database::Trouble;
+use crate::database::{self, Result};
 use crate::dates::{Day, When};
 use crate::platform::{Platform, Site};
 use crate::text::{self, Block};
@@ -71,43 +72,8 @@ CREATE VIRTUAL TABLE look USING fts5(
 /// paragraphs, so that words either side of a break aren't next to each other.
 const BREAK: &str = " \u{e000} ";
 
-/// Another copy of Transclip may be saving, which takes a moment. Nothing on
-/// the screen waits for this more than once.
-const WAIT: Duration = Duration::from_secs(1);
-
 /// No more of what's typed is searched for than this, in letters.
 const LONGEST_SEARCH: usize = 200;
-
-/// Why the history couldn't be used, in a few words.
-#[derive(Debug)]
-pub struct Trouble(String);
-
-impl std::fmt::Display for Trouble {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<rusqlite::Error> for Trouble {
-    fn from(e: rusqlite::Error) -> Trouble {
-        Trouble(match e.sqlite_error_code() {
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-                "another program is using it".into()
-            }
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
-                "its file is damaged".into()
-            }
-            Some(ErrorCode::DiskFull) => "the disk is full".into(),
-            Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied) => {
-                "its file can't be changed".into()
-            }
-            Some(ErrorCode::CannotOpen) => "its file can't be opened".into(),
-            _ => e.to_string(),
-        })
-    }
-}
-
-type Result<T> = std::result::Result<T, Trouble>;
 
 /// When a transcript that's saved late was made: the time, in seconds since
 /// 1970, and the copy of its video chosen as the one to use then, if any.
@@ -1194,25 +1160,7 @@ impl History {
 
 impl Open {
     fn new(path: &Path) -> Result<Open> {
-        make_private(path);
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(WAIT)?;
-        // Before anything is changed: a newer one is left as it is.
-        not_newer(version(&db)?)?;
-        // Not being able to doesn't matter (a file that can't be changed can
-        // still be read), unless it's that another program has it.
-        if let Err(e) = db.pragma_update(None, "journal_mode", "WAL") {
-            let code = e.sqlite_error_code();
-            if matches!(
-                code,
-                Some(ErrorCode::DatabaseBusy | ErrorCode::NotADatabase)
-            ) {
-                return Err(e.into());
-            }
-        }
-        // What's deleted is written over.
-        db.pragma_update(None, "secure_delete", "ON")?;
-        bring_up_to_date(&mut db)?;
+        let db = database::open(path, &STEPS)?;
         let look = Connection::open_in_memory()?;
         look.execute_batch(LOOK)?;
         Ok(Open {
@@ -1266,61 +1214,10 @@ fn which(path: &Path) -> Option<(u64, u64)> {
     Some((file.dev(), file.ino()))
 }
 
-/// Only for this computer's user to read, as far as that can be said. The
-/// files SQLite puts beside it are made the same.
-fn make_private(path: &Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path);
-        // One that was there already, from a backup maybe.
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(file) = std::fs::metadata(path) {
-            let mode = file.permissions().mode();
-            if mode & 0o077 != 0 {
-                let only_mine = std::fs::Permissions::from_mode(mode & 0o700);
-                let _ = std::fs::set_permissions(path, only_mine);
-            }
-        }
-    }
-}
-
-/// How many of the steps it has had.
-fn version(db: &Connection) -> Result<usize> {
-    let n: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    Ok(n.max(0) as usize)
-}
-
-fn not_newer(has: usize) -> Result<()> {
-    if has > STEPS.len() {
-        return Err(Trouble("a newer version of Transclip made it".into()));
-    }
-    Ok(())
-}
-
+/// As it's opened, for a test of what happens in between.
+#[cfg(test)]
 fn bring_up_to_date(db: &mut Connection) -> Result<()> {
-    if version(db)? == STEPS.len() {
-        return Ok(());
-    }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // Another copy of Transclip, maybe a newer one, may have done it meanwhile.
-    let has = version(&tx)?;
-    not_newer(has)?;
-    for step in STEPS.iter().skip(has) {
-        tx.execute_batch(step)?;
-    }
-    if has < STEPS.len() {
-        tx.pragma_update(None, "user_version", STEPS.len() as i64)?;
-    }
-    tx.commit()?;
-    Ok(())
+    database::bring_up_to_date(db, &STEPS)
 }
 
 /// Whether it's because there's one like it already.
@@ -1421,7 +1318,7 @@ fn marked_parts(marked: &str, text: &str) -> Vec<Range<usize>> {
 }
 
 impl Search {
-    fn phrase(typed: &str) -> Option<Search> {
+    pub fn phrase(typed: &str) -> Option<Search> {
         let typed = Search::kept(typed);
         typed
             .contains(char::is_alphanumeric)
@@ -1436,7 +1333,7 @@ impl Search {
     }
 
     /// None if it's only one word.
-    fn words(typed: &str) -> Option<Search> {
+    pub fn words(typed: &str) -> Option<Search> {
         // As the index splits them: "red-blue" is two.
         let joins = |c: char| c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c);
         let words: Vec<String> = Search::kept(typed)
@@ -1449,7 +1346,7 @@ impl Search {
 
     /// As the index is asked for it. Everything typed is inside quotes, so
     /// none of it is taken for instructions.
-    fn query(&self, join: &str) -> String {
+    pub fn query(&self, join: &str) -> String {
         let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\"").replace('\0', " "));
         let words = match self {
             Search::Phrase(words) => vec![quoted(words)],
@@ -1525,6 +1422,7 @@ fn unpin_gone(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     /// 14:00 on the 26th of November 2026, in milliseconds since 1970.

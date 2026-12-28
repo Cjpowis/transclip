@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 
 use crate::platform::{self, Platform, Site};
+use crate::text;
+use crate::web::Address;
 
 /// The plain answer when there's no link to use.
 pub const NO_LINK: &str =
@@ -14,6 +16,58 @@ pub const UNSUPPORTED_SITE: &str =
 pub const WHOLE_SHOW: &str = "That's a whole show, not an episode. Open an episode and share that.";
 pub const NOT_AN_EPISODE: &str =
     "That's an Apple Podcasts page, not an episode. Open an episode and share that.";
+
+/// And to what isn't a feed's address, or is one that isn't opened.
+pub const NOT_A_FEED: &str = "That isn't a feed's address. It starts with https://.";
+pub const NOT_PUBLIC: &str = "Transclip only opens feeds on public websites.";
+
+/// And to what isn't a link to a podcast.
+pub const NOT_A_PODCAST: &str = "That isn't a podcast's link from Apple Podcasts.";
+
+/// The podcast in what was pasted, by its own link or one of its episodes': its
+/// number, and the country.
+pub fn podcast(pasted: &str) -> Result<(u64, String), &'static str> {
+    // A channel has a number too.
+    let is_one = |link: &&str| Parts::of(link).is_some_and(|p| p.path().contains(&"podcast"));
+    let mut links = pasted.split_whitespace().filter(is_one);
+    links.find_map(show_of).ok_or(NOT_A_PODCAST)
+}
+
+/// The feed's address in what was pasted. Podcast apps write one their own way.
+pub fn feed_address(pasted: &str) -> Result<Address, &'static str> {
+    const THEIRS: [&str; 4] = ["feed:", "podcast:", "pcast:", "itpc:"];
+    const WEB: [&str; 2] = ["https://", "http://"];
+    let round = |c: char| c.is_whitespace() || "<>\"'".contains(c);
+    let pasted = pasted.trim_matches(round);
+    let after = |start: &str| {
+        let has = pasted.get(..start.len())?.eq_ignore_ascii_case(start);
+        has.then(|| &pasted[start.len()..])
+    };
+    let theirs = THEIRS.into_iter().find_map(after);
+    let address = theirs.unwrap_or(pasted);
+    let lower = address.to_ascii_lowercase();
+    let on_web = WEB.into_iter().find_map(|start| lower.strip_prefix(start));
+    let bare = match theirs {
+        Some(address) => address.trim_start_matches('/'),
+        None => address,
+    };
+    let site = on_web.unwrap_or(bare).split(['/', '?', '#']).next();
+    let site = site.unwrap_or_default();
+    // Without "https://" it has to look like a site's name, and not like
+    // another kind of address.
+    let named = site.contains('.') && !site.contains(':');
+    if site.is_empty()
+        || address.contains(char::is_whitespace)
+        || (on_web.is_none() && theirs.is_none() && !named)
+    {
+        return Err(NOT_A_FEED);
+    }
+    let whole = match on_web {
+        Some(_) => address.to_string(),
+        None => format!("https://{bare}"),
+    };
+    Address::read(&whole).ok_or(NOT_PUBLIC)
+}
 
 /// Check the actual link authority, not a substring or a nested URL.
 pub fn supported_link(link: &str) -> bool {
@@ -388,6 +442,34 @@ pub fn only_sites(said: &str) -> String {
     out
 }
 
+/// An address as it's shown to the person it's about, without what may be a
+/// private code in it: anything after a "?", and in one that's `yours` any long
+/// piece with a number in it. Apple's are public.
+pub fn shown(url: &str, yours: bool) -> String {
+    let address = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let address = address.split('#').next().unwrap_or_default();
+    let (path, query) = match address.split_once('?') {
+        Some((path, _)) => (path, "?…"),
+        None => (address, ""),
+    };
+    let code =
+        |piece: &str| piece.chars().count() >= 12 && piece.contains(|c: char| c.is_ascii_digit());
+    let pieces: Vec<&str> = path
+        .trim_end_matches('/')
+        .split('/')
+        .enumerate()
+        // The site is said whole.
+        .map(|(i, piece)| {
+            if i > 0 && yours && code(piece) {
+                "…"
+            } else {
+                piece
+            }
+        })
+        .collect();
+    text::strip_controls(&(pieces.join("/") + query))
+}
+
 /// The YouTube video a link is to, where the link says so.
 pub fn video_id(link: &str) -> Option<&str> {
     let mut parts = Parts::of(link).filter(|p| p.site == Some(Platform::YouTube))?;
@@ -465,6 +547,131 @@ mod tests {
     use super::*;
 
     const ID: &str = "abc123XYZ_0";
+
+    #[test]
+    fn a_podcast_is_read_from_its_own_link_or_an_episodes() {
+        for (pasted, country) in [
+            (
+                "https://podcasts.apple.com/gb/podcast/harbour-lights/id77",
+                "gb",
+            ),
+            (
+                "https://podcasts.apple.com/gb/podcast/harbour-lights/id77?i=9000000000012",
+                "gb",
+            ),
+            ("podcasts.apple.com/podcast/id77", "us"),
+            (
+                "Listen: https://podcasts.apple.com/DE/podcast/x/id77?l=en \n",
+                "de",
+            ),
+        ] {
+            assert_eq!(podcast(pasted), Ok((77, country.to_string())), "{pasted}");
+        }
+        for not in [
+            "",
+            "Harbour Lights",
+            "77",
+            "https://podcasts.apple.com/us/browse",
+            "https://podcasts.apple.com/us/channel/wondery/id77",
+            "https://music.apple.com/us/album/x/id77",
+            "https://good.com/gb/podcast/x/id77",
+            "https://good.com/?u=https://podcasts.apple.com.evil.com/gb/podcast/x/id77",
+            "https://feeds.good.com/harbour.xml",
+        ] {
+            assert_eq!(podcast(not), Err(NOT_A_PODCAST), "{not}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_read_however_it_is_pasted() {
+        let good = "https://good.com/a?b=1";
+        for pasted in [
+            good,
+            "good.com/a?b=1",
+            "http://good.com/a?b=1",
+            "feed://good.com/a?b=1",
+            "FEED://good.com/a?b=1",
+            "podcast://good.com/a?b=1",
+            "pcast://good.com/a?b=1",
+            "itpc://good.com/a?b=1",
+            "feed:https://good.com/a?b=1",
+            "pcast:http://good.com/a?b=1",
+            " \n https://good.com/a?b=1 \r\n",
+            "<https://good.com/a?b=1>",
+            "\"https://good.com/a?b=1\"",
+        ] {
+            let read = feed_address(pasted).map(|at| at.url());
+            assert_eq!(read.as_deref(), Ok(good), "{pasted:?}");
+        }
+        for not in [
+            "",
+            "Harbour Lights",
+            "harbour",
+            "https://",
+            "https://good.com/a https://good.com/b",
+            "ftp://good.com/a",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(feed_address(not), Err(NOT_A_FEED), "{not:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_at_home_is_refused_before_anyone_is_asked() {
+        for at in [
+            "http://192.168.1.1/feed",
+            "https://nas.local/feed",
+            "nas.local/feed",
+            "https://localhost/feed",
+            "feed://10.0.0.1/feed",
+            "https://[::1]/feed",
+            "https://me@good.com/a",
+            "https://good.com:8443/a",
+        ] {
+            assert_eq!(feed_address(at), Err(NOT_PUBLIC), "{at}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_shown_without_its_codes() {
+        for (url, yours, is) in [
+            (
+                "https://feeds.good.com/harbour-lights.xml",
+                true,
+                "feeds.good.com/harbour-lights.xml",
+            ),
+            (
+                "https://good.com/feed?token=SECRETCODE",
+                true,
+                "good.com/feed?…",
+            ),
+            (
+                "https://good.com/feed?token=SECRETCODE",
+                false,
+                "good.com/feed?…",
+            ),
+            (
+                "https://good.com/private/8f3k2j5h6g7d/show.xml#x",
+                true,
+                "good.com/private/…/show.xml",
+            ),
+            (
+                "https://good.com/550e8400-e29b-41d4-a716-446655440000",
+                true,
+                "good.com/…",
+            ),
+            (
+                "https://files.good.com/b006qykl0001.rss",
+                false,
+                "files.good.com/b006qykl0001.rss",
+            ),
+            ("https://podcast.good.com/", false, "podcast.good.com"),
+            ("https://site1234567890.com/a", true, "site1234567890.com/a"),
+        ] {
+            assert_eq!(shown(url, yours), is);
+        }
+    }
 
     #[test]
     fn words_round_one_link_just_use_the_link() {

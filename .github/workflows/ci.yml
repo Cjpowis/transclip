@@ -1,17 +1,17 @@
-# Checks every pull request and push to main on GitHub's own Apple Silicon
-# Mac runner: format, Clippy, tests and a release build.
+# Checks other people's pull requests on GitHub's own Apple Silicon Mac runner:
+# format, Clippy, tests and a release build. A branch of this repository is a
+# new version that has passed all of this already, so it isn't checked again.
+# release.yml tests every release as it builds it.
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
@@ -20,6 +20,11 @@ env:
 jobs:
   check:
     name: Format, Clippy, tests and build
+    # Only here, and only from a fork. Main needs this check, and GitHub counts
+    # it as passed when it's skipped like this.
+    if: >-
+      github.repository == 'Cjpowis/transclip' &&
+      github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-latest
     timeout-minutes: 45 # the end-to-end tests in tests/
     steps:
@@ -28,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable 2026-10-16
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Format
         run: cargo fmt --all -- --check
@@ -43,7 +48,8 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          cargo --version | grep -q '^cargo 1\.99\.1 '
+          said="$(cargo --version)"
+          grep -q '^cargo 1\.100\.1 ' <<< "$said"
           cargo test --locked --all-targets
       - name: Release build, run once
         env:

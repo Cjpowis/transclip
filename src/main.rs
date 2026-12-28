@@ -69,12 +69,16 @@ macro_rules! eprint {
     };
 }
 
+mod addresses;
 mod again;
 mod browse;
 mod captions;
+mod checking;
 mod cleanup;
 mod clipboard;
+mod commands;
 mod cooldown;
+mod database;
 mod dates;
 mod feed;
 mod field;
@@ -87,14 +91,18 @@ mod locale;
 mod look;
 mod options;
 mod platform;
+mod podcasts;
 mod program;
 mod progress;
 mod publisher;
 mod question;
 mod report;
+mod same;
 mod save;
 mod settings;
 mod show;
+mod source;
+mod sources;
 mod text;
 mod tools;
 mod transcribe;
@@ -123,6 +131,7 @@ use crate::browse::Browse;
 use crate::history::{Place, Search, Video, VideoKey};
 use crate::keep::Keep;
 use crate::platform::{Platform, Site, capitalised};
+use crate::podcasts::Podcasts;
 use crate::progress::{AMBER, CROSS, GREEN, MUTED, RED, RESET, TICK};
 use crate::question::Answer;
 use crate::show::{Said, Show, Stage, Which};
@@ -154,11 +163,17 @@ pub(crate) fn say(message: String) {
 /// shown in a scrollable viewer. Finished transcripts are kept in a history
 /// on this computer once you say yes to that, which is asked the first time
 /// `transclip` is run on its own. Nothing else is kept on disk but the
-/// speech model, what's chosen in Options (O on the home screen), the last
+/// speech model, what's chosen in Options (O on the home screen), the
+/// podcasts you've used if you say yes to that there, the last
 /// error message, and a note of when to try captions again if YouTube says
 /// they were asked for too often.
 #[derive(Parser, Debug)]
 #[command(name = "transclip", version, about, long_about)]
+#[command(after_help = if cfg!(windows) {
+    ""
+} else {
+    "To see and look after the podcasts Transclip remembers: transclip podcasts --help"
+})]
 struct Args {
     /// Link to the video or episode (leave it off and you'll be asked to paste it)
     url: Option<String>,
@@ -377,7 +392,8 @@ fn main() {
     let _ = ratatui::crossterm::ansi_support::supports_ansi();
     // --help, --version and a mistyped option end the program here, so this
     // comes before anything that has to be tidied up.
-    let args = Args::parse();
+    let podcasts = commands::given();
+    let args = podcasts.is_none().then(Args::parse);
     // The colours and clock everywhere; the rest only on screen (see `run`).
     settings::Settings::kept().apply_look();
     #[cfg(windows)]
@@ -386,7 +402,10 @@ fn main() {
         windows::find_helper_programs();
         windows::name_own_window();
     }
-    let result = run(args);
+    let result = match args {
+        Some(args) => run(args),
+        None => look_after_podcasts(podcasts.flatten().as_ref()),
+    };
     cleanup::wait_if_stopping();
     cleanup::finish();
     if let Err(e) = result {
@@ -500,10 +519,12 @@ fn run(args: Args) -> Result<()> {
         return one_link(&args, &link, save_dir.as_deref());
     }
     let show = Show::lines();
+    let podcasts = Podcasts::here();
     let job = Job {
         link: &link,
         only: None,
         looked: None,
+        podcasts: &podcasts,
     };
     let mut got = fetch(&args, job, save_dir.as_deref(), &show)?;
     got.copied = copy_transcript(&args, &got.t, &show);
@@ -599,10 +620,12 @@ fn after_looking(
 ) -> Result<()> {
     match already_have(terminal, args, keep, link, looked.as_ref(), None, false) {
         Next::Work(only) => {
+            let podcasts = Podcasts::here();
             let job = Job {
                 link,
                 only,
                 looked: looked.as_ref(),
+                podcasts: &podcasts,
             };
             let start = Start::default();
             let ended = one_video(terminal, args, job, save_dir, live, start, keep);
@@ -728,6 +751,7 @@ fn options_folder(settings: &settings::Settings) -> Option<PathBuf> {
 fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     let mut terminal = open_screen()?;
     let mut keep = Keep::open();
+    let mut podcasts = Podcasts::here();
     let mut home = home::Home::new();
     let mut settings = settings::Settings::kept();
     home.set_settings(settings.clone());
@@ -810,8 +834,15 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 }
                 continue;
             }
-            Ok(home::Asked::History) => {
-                let left = browse(&mut terminal, args, &keep, save_here.as_deref(), &mut after);
+            Ok(asked @ (home::Asked::History | home::Asked::HistoryList)) => {
+                let in_list = asked == home::Asked::HistoryList;
+                let save_here = save_here.as_deref();
+                let mut link = None;
+                let after = (&mut after, &mut link);
+                let left = browse(&mut terminal, args, &keep, in_list, save_here, after);
+                if let Some(link) = link {
+                    home.paste(&link);
+                }
                 // History keeps the sort chosen there itself, so Options
                 // doesn't put back the one from before.
                 settings.sort = settings::Settings::kept().sort;
@@ -827,17 +858,54 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 // not what another Transclip has saved since.
                 let before = keep.kept_so_far();
                 let copies = keep.other_copies();
+                // Another Transclip may have been told otherwise since.
+                let remember = || settings::Settings::kept().remember;
+                settings.remember = remember();
+                let known = how_podcasts_are(&podcasts);
                 let info = options::Info {
                     keep_on: keep.on().is_some(),
                     copies: copies.len(),
                     model: transcribe::model_size().map(|(bytes, _)| bytes),
                     older: [30, 90, 365].map(|days| keep.older_than(days)),
+                    podcasts: known.used,
+                    sources: known.all,
+                };
+                // Whether to remember them, as it was when Options was opened
+                // or came back to.
+                let was = std::cell::Cell::new(settings.remember);
+                let mut sources = |terminal: &mut DefaultTerminal, chosen: options::Pending| {
+                    let mut pending = options::Pending::default();
+                    if let Some(on) = chosen.remember {
+                        podcasts.said_to_remember(on);
+                        if cleanup::deliver(|| settings::Settings::keep_remember(on)).is_err() {
+                            pending.remember = Some(on);
+                        }
+                    }
+                    if chosen.forget_used {
+                        pending.forget_used = cleanup::deliver(|| podcasts.forget_used()).is_err();
+                    }
+                    let left = sources::Page::new(&podcasts).ask(terminal, &mut podcasts)?;
+                    let known = how_podcasts_are(&podcasts);
+                    was.set(known.remember);
+                    Ok((left, known, pending))
                 };
                 let left = options::Options::new(settings.clone(), keep.recent(), info.clone())
-                    .ask(&mut terminal);
+                    .ask(&mut terminal, &mut sources);
+                settings.remember = was.get();
                 let quit = matches!(left, Ok(options::Left::Quit(..)));
                 match left {
-                    Ok(options::Left::Done(chosen, asks) | options::Left::Quit(chosen, asks)) => {
+                    Ok(
+                        options::Left::Done(mut chosen, asks)
+                        | options::Left::Quit(mut chosen, asks),
+                    ) => {
+                        match chosen.remember {
+                            Some(on) if chosen.remember != settings.remember => {
+                                podcasts.said_to_remember(on);
+                            }
+                            // Not changed here, so as it is now.
+                            _ => (chosen.remember, settings.remember) = (remember(), remember()),
+                        }
+                        let mut said = Vec::new();
                         chosen.apply();
                         home.set_settings(chosen.clone());
                         if chosen != settings {
@@ -845,11 +913,17 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                             let kept =
                                 icons::path().map(|path| cleanup::deliver(|| chosen.write(&path)));
                             if let Some(Err(e)) = kept {
-                                home.answer(&format!("Couldn't keep that for next time: {e:#}"));
+                                said.push(format!("Couldn't keep that for next time: {e:#}."));
                             }
                         }
                         settings = chosen;
-                        let mut said = Vec::new();
+                        if asks.forget_used {
+                            said.push(match cleanup::deliver(|| podcasts.forget_used()) {
+                                Ok(1) => "Forgot 1 podcast.".to_string(),
+                                Ok(n) => format!("Forgot {n} podcasts."),
+                                Err(e) => format!("Couldn't forget your podcasts: {e}."),
+                            });
+                        }
                         if let Some(on) = asks.keep_on.filter(|on| *on != info.keep_on) {
                             keep.turn(on);
                             said.push(
@@ -999,6 +1073,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             link: &link,
             only,
             looked: looked.as_ref(),
+            podcasts: &podcasts,
         };
         match one_video(
             &mut terminal,
@@ -1037,6 +1112,40 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     problem.map_or(Ok(()), Err)
 }
 
+/// `transclip podcasts`: the page, or without a screen, the list.
+fn look_after_podcasts(what: Option<&commands::What>) -> Result<()> {
+    cleanup::install();
+    if cfg!(windows) {
+        return Err(plain(
+            "Transclip doesn't look for podcasts' own transcripts on Windows yet.",
+        ));
+    }
+    let mut podcasts = Podcasts::here();
+    if let Some(what) = what {
+        return commands::run(what, &podcasts);
+    }
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return commands::run(&commands::What::List { json: false }, &podcasts);
+    }
+    settings::Settings::kept().apply();
+    let mut terminal = open_screen()?;
+    let left = sources::Page::new(&podcasts).ask(&mut terminal, &mut podcasts);
+    cleanup::close_screen();
+    left.map(|_| ())
+}
+
+/// For Options: how things are with podcasts, as they're kept now.
+fn how_podcasts_are(podcasts: &Podcasts) -> options::Known {
+    let kept = podcasts.kept().ok();
+    options::Known {
+        remember: settings::Settings::kept().remember,
+        used: kept
+            .as_ref()
+            .map(|all| all.iter().filter(|p| !p.yours).count()),
+        all: kept.map(|all| all.len()),
+    }
+}
+
 /// What the home screen says once the work on `link` is stopped.
 fn stopped(link: &str) -> String {
     let noun = show::site_of(link).noun();
@@ -1064,20 +1173,30 @@ fn failed_from_home(
 }
 
 /// The History screen, and each transcript opened from it, until it's left.
+/// `after`: what stays in the terminal. `link`: one that was started there, and
+/// is for the home screen.
 fn browse(
     terminal: &mut DefaultTerminal,
     args: &Args,
     keep: &Keep,
+    in_list: bool,
     save_dir: Option<&Path>,
-    after: &mut String,
+    (after, link): (&mut String, &mut Option<String>),
 ) -> Result<viewer::Left> {
     let Some(history) = keep.kept() else {
         return Ok(viewer::Left::Back);
     };
     let mut browse = Browse::new(history).map_err(cannot_open)?;
+    if in_list {
+        browse.start_in_list();
+    }
     loop {
         let (id, search) = match browse.ask(terminal, history) {
             Ok(browse::Asked::Open(id, search)) => (id, search),
+            Ok(browse::Asked::Link(started)) => {
+                *link = Some(started);
+                return Ok(viewer::Left::Back);
+            }
             Ok(browse::Asked::Back) => return Ok(viewer::Left::Back),
             Ok(browse::Asked::Quit) => return Ok(viewer::Left::Quit),
             Err(e) => terminal_gone(e),
@@ -1306,6 +1425,8 @@ struct Job<'a> {
     only: Option<Place>,
     /// The video, if it's been looked up already.
     looked: Option<&'a Looked>,
+    /// What's known of podcasts.
+    podcasts: &'a Podcasts,
 }
 
 /// A video yt-dlp has looked up: what it said of it, and its answer itself,
@@ -1538,7 +1659,12 @@ struct Got {
 /// then save the transcript (copying comes after). `show` says what's happening, as
 /// lines or on the live screen.
 fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<Got> {
-    let Job { link, only, looked } = job;
+    let Job {
+        link,
+        only,
+        looked,
+        podcasts,
+    } = job;
     let fresh;
     let looked = match looked {
         Some(looked) => looked,
@@ -1617,7 +1743,7 @@ fn fetch(args: &Args, job: Job, save_dir: Option<&Path>, show: &Show) -> Result<
     // As yt-dlp says, or else a podcast's feed.
     let mut language = info.language.clone();
     if podcast && !here {
-        let published = publishers(args, looked, only.is_some(), &mut trail, show)?;
+        let published = publishers(args, looked, only.is_some(), podcasts, &mut trail, show)?;
         found = published.words;
         under = Some(published.under);
         listed = published.video;
@@ -1885,6 +2011,7 @@ fn publishers(
     args: &Args,
     looked: &Looked,
     only: bool,
+    podcasts: &Podcasts,
     trail: &mut viewer::Trail,
     show: &Show,
 ) -> Result<Published> {
@@ -1906,17 +2033,19 @@ fn publishers(
         sound,
         length,
     };
-    let answer = links::show_of(&looked.url)
-        .ok_or(publisher::Why::FeedUnread)
-        .and_then(|(id, country)| publisher::apples_feed(id, &country, &ask))
-        .map_or_else(
-            |why| publisher::Answer {
-                words: Err(why),
-                language: None,
-                video: None,
-            },
-            |feed| publisher::look(&feed, &wanted, args.lang.as_deref(), &ask),
-        );
+    let answer = match links::show_of(&looked.url) {
+        Some((id, country)) => {
+            let look = publisher::Look {
+                show: id,
+                country: &country,
+                wanted: &wanted,
+                lang: args.lang.as_deref(),
+                anyway: only,
+            };
+            publisher::go_through(&look, podcasts, &ask)
+        }
+        None => publisher::Answer::without(publisher::Why::FeedUnread),
+    };
     show.carry_on()?;
     let (words, under, outcome, said) = match answer.words {
         Ok(words) => {
@@ -1924,11 +2053,33 @@ fn publishers(
             let of = length.map_or(String::new(), |l| format!(" of {}", text::clock(l)));
             let language = words.language.unwrap_or_default();
             let runs = format!("Runs to {runs_to}{of}.");
-            let under = Under {
-                forms: vec![format!("Published by the podcast. {runs}"), runs],
-                warns: false,
+            let using = format!("Using {}", with_language(name, &language));
+            // That it's not from where it was meant to be, or may not be the
+            // podcast's own, is what matters most.
+            let instead = answer.instead.map(publisher::Instead::line);
+            let about = match (instead, answer.confirmed) {
+                (instead, true) => instead,
+                (Some(line), false) => Some(format!("{line} It isn't confirmed.")),
+                (None, false) => {
+                    Some("From the address you set, which isn't confirmed.".to_string())
+                }
             };
-            let said = Said::Done(format!("Using {}", with_language(name, &language)));
+            let warns = about.is_some();
+            let (under, said) = match about {
+                Some(line) => (
+                    vec![format!("{line} {runs}"), line.clone()],
+                    format!("{using}. {line}"),
+                ),
+                None => (
+                    vec![format!("Published by the podcast. {runs}"), runs],
+                    using,
+                ),
+            };
+            let under = Under {
+                forms: under,
+                warns,
+            };
+            let said = Said::Done(said);
             let words = (Source::Captions(language), words.items);
             (Some(words), under, Outcome::Used, said)
         }
@@ -1938,8 +2089,9 @@ fn publishers(
         Err(why) => {
             let (right, line) = (why.right(), why.line());
             let said = format!("Publisher's transcript: {right}. {line}");
-            // Most don't have one, which is nothing to notice.
-            let warns = why != publisher::Why::NotListed;
+            // Most don't have one, which is nothing to notice. Nor is what was
+            // asked for.
+            let warns = !matches!(why, publisher::Why::NotListed | publisher::Why::TurnedOff);
             let said = if warns {
                 Said::Warn(said)
             } else {

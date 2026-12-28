@@ -1015,6 +1015,50 @@ fn keys_right_behind_enter_are_for_what_it_opens() {
     }
 }
 
+/// H goes to History's list, where s sorts at once. A link that's pasted there
+/// or on the home screen is never taken for it.
+#[test]
+fn h_opens_history_ready_to_sort() {
+    let mut run = Run::keeping(&[]);
+    run.finish(QUICK);
+    run.shows("O  Options");
+    run.send("h");
+    run.shows("HISTORY");
+    run.shows("s  Sort");
+    run.send("s");
+    run.shows("SORT BY");
+    run.send(ESC);
+    run.shows("/  Search");
+    run.send(ESC);
+    run.home_again();
+    // From the search, it says where sorting is.
+    run.send("/");
+    run.shows("↓  List and sort");
+    run.send(ESC);
+    run.home_again();
+    // A link's first letter is an h too. When the rest of it comes, however
+    // late, it's all in the box.
+    run.send("h");
+    run.shows("s  Sort");
+    run.send("ttps://youtu.be/");
+    run.shows("https://youtu.be/");
+    run.shows("TRANSCLIP");
+    run.send("abc");
+    run.shows("https://youtu.be/abc ");
+    run.send(ESC);
+    run.home_again();
+    // Typed by hand.
+    run.send("h");
+    run.shows("s  Sort");
+    for c in ["t", "t", "p", "s", ":", "/", "/", "x"] {
+        run.send(c);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    run.shows("https://x ");
+    run.send("\x03");
+    assert_eq!(run.ends().0, Some(0));
+}
+
 /// Gone by the time it's opened, and it was the only one.
 #[test]
 fn one_deleted_elsewhere_says_so_on_the_home_screen() {

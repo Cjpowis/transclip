@@ -45,6 +45,8 @@ pub fn gap() -> Said {
 }
 
 pub struct Question {
+    /// The page it's on.
+    pub label: &'static str,
     /// The first thing on the page. A short screen leaves it out.
     pub top: Vec<Said>,
     /// At the right of its first line, if there's room: the icons beside the
@@ -198,7 +200,7 @@ impl Question {
         let all = [all.as_slice(), way_back].concat();
         let some = [some.as_slice(), way_back].concat();
         let keys = keys_on_edge_to_fit(&[&all, &some, way_back], area.width);
-        fitted(f, area, boxed("TRANSCLIP", None).title_bottom(keys), lines);
+        fitted(f, area, boxed(self.label, None).title_bottom(keys), lines);
     }
 
     /// As much as there's room for: the answers, then what's asked, what's
@@ -269,6 +271,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// The first time the home screen opens.
 pub fn first_run() -> Question {
     Question {
+        label: "TRANSCLIP",
         top: vec![plain("Welcome to Transclip"), gap()],
         top_right: Vec::new(),
         field: None,
@@ -300,6 +303,37 @@ pub fn first_run() -> Question {
     }
 }
 
+/// The first time Podcast sources is opened, and until it's answered.
+pub fn remember_podcasts() -> Question {
+    Question {
+        label: "PODCAST SOURCES",
+        top: Vec::new(),
+        top_right: Vec::new(),
+        field: None,
+        asks: vec![
+            bold("Remember the podcasts you use?"),
+            gap(),
+            plain(
+                "Transclip can keep a list of them, with where each one publishes its transcripts. Then you can see them here and change them.",
+            ),
+            gap(),
+            muted(
+                "It's a record of what you listen to, so it's your choice, and it's separate from History. Transcripts are found either way.",
+            ),
+            gap(),
+        ],
+        answers: vec![
+            ("Yes, remember them".into(), String::new()),
+            ("No, don't".into(), String::new()),
+        ],
+        under: vec![gap(), muted("You can change this in Options.")],
+        chosen: None,
+        back: true,
+        drawn: Cell::new((0, usize::MAX)),
+        settle: SETTLE,
+    }
+}
+
 /// After "No thanks", if `n` transcripts were kept before it was asked. Keeping
 /// them is the first answer, highlighted, and is what quitting does: 1 was
 /// Yes a moment ago, and a quick correction mustn't delete them.
@@ -318,6 +352,7 @@ pub fn kept_before(n: usize) -> Question {
         )
     };
     Question {
+        label: "TRANSCLIP",
         top: vec![plain("Welcome to Transclip"), gap()],
         top_right: Vec::new(),
         field: None,
