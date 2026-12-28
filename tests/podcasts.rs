@@ -493,7 +493,7 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     all.sort();
     assert_eq!(addresses, all);
     run.send("v");
-    run.shows("Copying puts the link on your clipboard.");
+    run.shows("Copy a link, or tap it if your terminal opens links.");
     let s = now(&run);
     for want in [
         " VIDEO ",

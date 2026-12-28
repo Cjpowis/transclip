@@ -1259,6 +1259,7 @@ fn draw_videos(f: &mut Frame, app: &App, chosen: usize) {
     let width = area.width.saturating_sub(4).max(10) as usize;
     let room = area.height.saturating_sub(2) as usize;
     let all = &app.opts.videos;
+    // Each line, and the link it's part of.
     let mut lines = videos_lines(app, chosen, 0..all.len(), width, false);
     if lines.len() > room {
         lines = videos_lines(app, chosen, 0..all.len(), width, true);
@@ -1284,23 +1285,39 @@ fn draw_videos(f: &mut Frame, app: &App, chosen: usize) {
         frame = frame.title_bottom(does);
     }
     let frame = frame.title_bottom(back.right_aligned());
+    let inside = frame.inner(area);
+    let (lines, links): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
+    let marks: Vec<(u16, u16, usize)> = (inside.y..inside.bottom())
+        .zip(lines.iter().zip(&links))
+        .filter_map(|(y, (line, link))| Some((y, line.width() as u16, (*link)?)))
+        .collect();
     look::fitted(f, area, frame, lines);
+    let indent = VIDEO_INDENT.len() as u16;
+    for (y, width, link) in marks {
+        let at = (inside.x + indent, y);
+        look::link(f.buffer_mut(), at, width - indent, &all[link].url);
+    }
 }
 
-/// The lines for the videos in `which`, saying less where it's `compact`.
+/// How far in what's said of a video is.
+const VIDEO_INDENT: &str = "   ";
+
+/// The lines for the videos in `which`, saying less where it's `compact`, each
+/// with which one's link it's part of, if it is.
 fn videos_lines(
     app: &App,
     chosen: usize,
     which: Range<usize>,
     width: usize,
     compact: bool,
-) -> Vec<Line<'static>> {
-    const INDENT: &str = "   ";
+) -> Vec<(Line<'static>, Option<usize>)> {
+    const INDENT: &str = VIDEO_INDENT;
     let room = width.saturating_sub(INDENT.len() + 1).max(1);
-    let gap = || (!compact).then(Line::default);
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let gap = || (!compact).then(|| (Line::default(), None));
+    let mut out: Vec<(Line<'static>, Option<usize>)> = Vec::new();
     out.extend(gap());
-    out.push(Line::from(format!("  {}", cut(&app.t.title, width.saturating_sub(2)))).bold());
+    let title = format!("  {}", cut(&app.t.title, width.saturating_sub(2)));
+    out.push((Line::from(title).bold(), None));
     out.extend(gap());
     for (i, link) in app.opts.videos.iter().enumerate() {
         if !which.contains(&i) {
@@ -1318,30 +1335,31 @@ fn videos_lines(
                 "Listed by the podcast. It may be shorter or edited.",
             ),
         };
-        out.push(video_row(link.site, &tag, colour, width, i == chosen));
+        let row = video_row(link.site, &tag, colour, width, i == chosen);
+        out.push((row, None));
         if !compact {
             out.extend(
                 textwrap::wrap(about, room)
                     .into_iter()
-                    .map(|l| Line::from(format!("{INDENT}{l}")).fg(MUTED)),
+                    .map(|l| (Line::from(format!("{INDENT}{l}")).fg(MUTED), None)),
             );
         }
         // All of it, so that it can be read, on as many lines as it takes.
         let url: Vec<char> = link.url.chars().collect();
         out.extend(url.chunks(room).map(|part| {
             let part: String = part.iter().collect();
-            Line::from(format!("{INDENT}{part}")).fg(LINK)
+            (Line::from(format!("{INDENT}{part}")).fg(LINK), Some(i))
         }));
         out.extend(gap());
     }
     let (said, colour) = app.link_copied.clone().unwrap_or_else(|| {
-        let where_to = "Copying puts the link on your clipboard.";
-        (where_to.to_string(), MUTED)
+        let how = "Copy a link, or tap it if your terminal opens links.";
+        (how.to_string(), MUTED)
     });
     out.extend(
         textwrap::wrap(&said, width.saturating_sub(2).max(1))
             .into_iter()
-            .map(|l| Line::from(format!("  {l}")).fg(colour)),
+            .map(|l| (Line::from(format!("  {l}")).fg(colour), None)),
     );
     out
 }
@@ -1631,7 +1649,12 @@ mod tests {
         (0..a.height)
             .map(|y| {
                 (0..a.width)
-                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .map(|x| {
+                        // Without the mark that makes it part of a link.
+                        let symbol = buf[(x, y)].symbol();
+                        let plain = symbol.split("\x1b\\").nth(1).unwrap_or(symbol);
+                        plain.split('\x1b').next().unwrap_or(plain).to_string()
+                    })
                     .collect()
             })
             .collect::<Vec<String>>()
@@ -1922,6 +1945,29 @@ mod tests {
                 assert!(s.contains("Back"), "{w}x{h}:\n{s}");
             }
         }
+    }
+
+    /// Both rows of one that's in two.
+    #[test]
+    fn each_piece_of_a_link_opens_all_of_it() {
+        let link = on_apple();
+        let term = watching(vec![link.clone()], Some(0), 59, 40);
+        let buf = term.backend().buffer();
+        let mark = format!("\x1b]8;;{}\x1b\\", link.url);
+        let mut opened = String::new();
+        let mut rows = Vec::new();
+        for (x, y) in (0..40).flat_map(|y| (0..59).map(move |x| (x, y))) {
+            if let Some(letter) = buf[(x, y)].symbol().strip_prefix(&mark) {
+                opened.push_str(letter.split('\x1b').next().unwrap());
+                rows.push(y);
+            }
+        }
+        assert_eq!(opened, link.url);
+        rows.dedup();
+        assert_eq!(rows.len(), 2);
+        // The words are where they'd be without.
+        let s = as_text(&term);
+        assert!(s.lines().all(|l| l.chars().count() == 59), "{s}");
     }
 
     #[test]

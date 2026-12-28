@@ -516,9 +516,12 @@ pub fn screen(written: &[u8]) -> Vec<String> {
                         _ => {}
                     }
                 }
-                // Copying, which ends in a bell.
+                // Copying, which ends in a bell, or a link, in "\x1b\\".
                 Some(']') => {
-                    chars.by_ref().find(|c| *c == '\u{7}');
+                    let end = chars.by_ref().find(|c| ['\u{7}', '\u{1b}'].contains(c));
+                    if end == Some('\u{1b}') {
+                        chars.next();
+                    }
                 }
                 _ => {}
             },
