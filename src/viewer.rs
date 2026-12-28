@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::history::Place;
 use crate::look::{
     AMBER, BAR_REST, DIM, INK, MUTED, RED, boxed, boxed_warning, capped, cut, green, keys_to_fit,
     label_style,
@@ -52,9 +53,18 @@ fn unknown_language(site: &Site) -> [String; 2] {
     ]
 }
 
+/// And when a podcast says it's in another.
+fn other_language(language: &str) -> [String; 2] {
+    [
+        format!("! The podcast says it's in '{language}'; the model only understands English"),
+        format!("! It's in '{language}'; English-only model"),
+    ]
+}
+
 /// The same, on the TRANSCRIPT box's edge, when a short screen leaves the
 /// model out.
 const UNKNOWN_LANGUAGE_SHORT: &str = "! language unknown";
+const OTHER_LANGUAGE_SHORT: &str = "! not in English";
 
 /// How one of the places the words can come from went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +85,20 @@ pub struct Trail {
     pub mac: Outcome,
 }
 
+/// More about how a podcast's own transcript went, for the line under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Under {
+    /// The longest first. The first that fits is shown.
+    pub forms: Vec<String>,
+    /// Whether it's something to notice.
+    pub warns: bool,
+}
+
 pub struct Options {
     pub text_only: bool,
     pub timestamps: bool,
     pub trail: Trail,
+    pub under: Option<Under>,
     /// How many seconds transcribing on this Mac took, when it did.
     pub transcribed_in: Option<f64>,
     /// Where `s` saves: the `--save` folder, or Downloads when that's None.
@@ -88,6 +108,9 @@ pub struct Options {
     /// It was made by listening on this Mac to a video the site doesn't say
     /// the language of, so it may not be English, the only one the model knows.
     pub unknown_language: bool,
+    /// The language a podcast says it's in, when it was transcribed here and
+    /// that isn't English.
+    pub other_language: Option<String>,
 }
 
 /// A saved transcript, rather than one that's just been made.
@@ -849,27 +872,28 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         SourceState::Done(Outcome::Used) => Tense::Done,
         _ => Tense::Ahead,
     });
-    let names = ["The video's own captions", auto.as_str(), here];
-    // An episode's words only ever come from listening to it.
-    let first = if live.site.gives_text() { 0 } else { 2 };
-    let places = names.iter().zip(&live.sources).enumerate();
-    for (i, (name, state)) in places.skip(first) {
-        let n = (i - first) as u8 + 1;
+    let own = capitalised(live.site.own_words());
+    for (n, place) in (1..).zip(live.site.places()) {
+        let name = match place {
+            Place::Captions => &own,
+            Place::Auto => &auto,
+            Place::Here => here,
+        };
+        let state = &live.sources[*place as usize];
         out.extend(match state {
             SourceState::Done(outcome) => source_row(n, name, *outcome, width, RESULT_ROOM),
             SourceState::Waiting => spread(
                 format!("{n} ○ {name}"),
-                Span::raw(if i < 2 || first > 0 {
-                    "waiting"
-                } else {
-                    "if needed"
+                Span::raw(match place {
+                    Place::Here => "if needed",
+                    _ => "waiting",
                 }),
                 Style::new().fg(DIM),
                 width,
                 RESULT_ROOM,
             ),
             SourceState::Checking => {
-                let right = if i == 2 && total > 0 {
+                let right = if *place == Place::Here && total > 0 {
                     format!("step {step} of {total}")
                 } else {
                     "checking…".to_string()
@@ -883,6 +907,9 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
                 )
             }
         });
+        if *place == Place::Captions && matches!(state, SourceState::Done(_)) && !compact {
+            out.extend(under_lines(live.under.as_ref(), width));
+        }
     }
     if !live.stages.is_empty() {
         if !compact {
@@ -904,6 +931,16 @@ fn indented(forms: &[&str], width: usize) -> Vec<Line<'static>> {
         .into_iter()
         .map(|l| Line::from(format!("{INDENT}{l}")).fg(MUTED))
         .collect()
+}
+
+/// The line under a podcast's own transcript.
+fn under_lines(under: Option<&Under>, width: usize) -> Vec<Line<'static>> {
+    under.map_or_else(Vec::new, |under| {
+        let colour = if under.warns { AMBER } else { MUTED };
+        let forms: Vec<&str> = under.forms.iter().map(String::as_str).collect();
+        let lines = indented(&forms, width);
+        lines.into_iter().map(|l| l.fg(colour)).collect()
+    })
 }
 
 /// What the box about it is headed: "VIDEO" or "EPISODE".
@@ -1011,29 +1048,33 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     let lang = match &t.source {
         Source::Captions(l) | Source::AutoCaptions(l) => Some(l.trim_end_matches("-orig")),
         Source::Parakeet => None,
-    };
+    }
+    // Not every podcast says.
+    .filter(|l| !l.is_empty());
+    let own = capitalised(site.own_words());
     let auto = capitalised(&site.automatic_transcript());
     let here = match trail.mac {
         Outcome::Used => transcribe::made_locally(history.and_then(|h| h.model.as_deref())),
         _ => transcribe::locally(Tense::Ahead).to_string(),
     };
-    let rows = [
-        (1, "The video's own captions", trail.captions),
-        (2, auto.as_str(), trail.auto),
-        (3, here.as_str(), trail.mac),
-    ];
-    // An episode's words only ever come from listening to it.
-    let first = if site.gives_text() { 0 } else { 2 };
-    for (at, name, outcome) in rows.into_iter().skip(first) {
+    for (n, place) in (1..).zip(site.places()) {
+        let (name, outcome) = match place {
+            Place::Captions => (&own, trail.captions),
+            Place::Auto => (&auto, trail.auto),
+            Place::Here => (&here, trail.mac),
+        };
         // How the others went isn't kept in the history.
         if (compact || history.is_some()) && outcome != Outcome::Used {
             continue;
         }
         let name = match (outcome, lang) {
-            (Outcome::Used, Some(l)) if at < 3 => format!("{name} ({l})"),
+            (Outcome::Used, Some(l)) if *place != Place::Here => format!("{name} ({l})"),
             _ => name.to_string(),
         };
-        out.extend(source_row(at - first as u8, &name, outcome, width, 0));
+        out.extend(source_row(n, &name, outcome, width, 0));
+        if *place == Place::Captions && !compact {
+            out.extend(under_lines(app.opts.under.as_ref(), width));
+        }
     }
     if trail.mac == Outcome::Used && !compact {
         match history.and_then(|h| h.model.as_deref()) {
@@ -1044,8 +1085,11 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
             }
             _ => out.extend(indented(&MODEL, width)),
         }
-        if app.opts.unknown_language {
-            let [long, short] = unknown_language(&site);
+        let warning = match &app.opts.other_language {
+            Some(language) => Some(other_language(language)),
+            None => app.opts.unknown_language.then(|| unknown_language(&site)),
+        };
+        if let Some([long, short]) = warning {
             let warning = indented(&[long.as_str(), short.as_str()], width);
             out.extend(warning.into_iter().map(|l| l.fg(AMBER)));
         }
@@ -1212,7 +1256,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     // words, which may not make sense.
     let room = width.saturating_sub(14);
     let wide = textwrap::core::display_width;
-    let warning = (compact && app.opts.unknown_language).then_some(UNKNOWN_LANGUAGE_SHORT);
+    let warning = match &app.opts.other_language {
+        Some(_) => Some(OTHER_LANGUAGE_SHORT),
+        None => app.opts.unknown_language.then_some(UNKNOWN_LANGUAGE_SHORT),
+    }
+    .filter(|_| compact);
     let body = match warning {
         Some(w) if wide(&note) + wide(" · ") + wide(w) <= room => {
             boxed_warning("TRANSCRIPT", Some(note), Some(w))
@@ -1340,7 +1388,36 @@ mod tests {
             save_dir: None,
             saved: None,
             unknown_language: false,
+            other_language: None,
+            under: None,
         };
+        screen_of(t, opts, w, h, has_home)
+    }
+
+    /// The same for an episode, with what's said under its first row, and the
+    /// language the podcast says it's in.
+    fn screen_with(
+        t: &Transcript,
+        trail: Trail,
+        under: Option<Under>,
+        other_language: Option<&str>,
+        w: u16,
+    ) -> String {
+        let opts = Options {
+            text_only: false,
+            timestamps: false,
+            trail,
+            transcribed_in: None,
+            save_dir: None,
+            saved: None,
+            unknown_language: false,
+            other_language: other_language.map(str::to_string),
+            under,
+        };
+        screen_of(t, opts, w, 40, false)
+    }
+
+    fn screen_of(t: &Transcript, opts: Options, w: u16, h: u16, has_home: bool) -> String {
         let mut app = App {
             t,
             opts,
@@ -1422,7 +1499,150 @@ mod tests {
                 (Stage::Copy, StageState::Waiting),
             ],
             notes: Vec::new(),
+            under: None,
         }
+    }
+
+    fn podcast(source: Source) -> Transcript {
+        Transcript {
+            url: "https://podcasts.apple.com/gb/podcast/x/id77?i=12".into(),
+            duration: Some(3452.0),
+            ..transcript(source)
+        }
+    }
+
+    fn incomplete() -> Under {
+        Under {
+            forms: vec!["It stops at 8:54 of 57:32, so it wasn't used.".into()],
+            warns: true,
+        }
+    }
+
+    /// Two rows, and more about the first under it, while it's worked on.
+    #[test]
+    fn an_episodes_two_places_fit_a_phone() {
+        let mut live = Live {
+            site: Site::Known(crate::platform::Platform::ApplePodcasts),
+            sources: [
+                SourceState::Checking,
+                SourceState::Waiting,
+                SourceState::Waiting,
+            ],
+            stages: Vec::new(),
+            ..listening()
+        };
+        let row = |s: &str, starts: &str, ends: &str| {
+            let row = s.lines().find(|l| l.contains(starts));
+            let row = row.unwrap_or_else(|| panic!("no {starts:?} in:\n{s}"));
+            assert!(row.trim_end_matches([' ', '│']).ends_with(ends), "{row}");
+        };
+        let s = working_screen(&live, 59, 40);
+        row(&s, " The publisher's transcript", "checking…");
+        row(&s, "2 ○ Transcribe locally with Parakeet", "if needed");
+        // What's under it isn't said before it's been looked at.
+        live.under = Some(incomplete());
+        assert_eq!(working_screen(&live, 59, 40), s);
+        live.sources[0] = SourceState::Done(Outcome::Nothing("incomplete"));
+        live.sources[2] = SourceState::Checking;
+        live.stages = listening().stages;
+        let s = working_screen(&live, 59, 40);
+        row(
+            &s,
+            concat!("1 ", cross!(), " The publisher's transcript"),
+            "incomplete",
+        );
+        row(
+            &s,
+            "    It stops at 8:54 of 57:32, so it wasn't used.",
+            "used.",
+        );
+        row(&s, " Transcribing locally with Parakeet", "step 3 of 5");
+        // Left out with the model on a short screen, but not the stages.
+        let s = working_screen(&live, 59, 13);
+        assert!(!s.contains("It stops") && !s.contains("Model:"), "{s}");
+        assert!(s.contains("○ Copy to your clipboard"), "{s}");
+    }
+
+    #[test]
+    fn a_publishers_transcript_says_how_far_it_runs() {
+        let t = podcast(Source::Captions("en".into()));
+        let trail = Trail {
+            captions: Outcome::Used,
+            auto: Outcome::NotNeeded,
+            mac: Outcome::NotNeeded,
+        };
+        let runs = Under {
+            forms: vec![
+                "Published by the podcast. Runs to 1:57:12 of 1:57:32.".into(),
+                "Runs to 1:57:12 of 1:57:32.".into(),
+            ],
+            warns: false,
+        };
+        for (width, language) in [(59, "en"), (120, "en"), (59, "")] {
+            let t = Transcript {
+                source: Source::Captions(language.into()),
+                ..t.clone()
+            };
+            let s = screen_with(&t, trail, Some(runs.clone()), None, width);
+            let name = match language {
+                "" => "The publisher's transcript  ",
+                _ => "The publisher's transcript (en)  ",
+            };
+            for want in [
+                "EPISODE",
+                "TRANSCRIPTION TAKEN FROM",
+                &format!("1 {TICK} {name}"),
+                match width {
+                    59 => "    Runs to 1:57:12 of 1:57:32. ",
+                    _ => "    Published by the podcast. Runs to 1:57:12 of 1:57:32. ",
+                },
+                "2 – Transcribe locally with Parakeet ",
+            ] {
+                assert!(s.contains(want), "missing {want:?} in:\n{s}");
+            }
+            for not in ["captions", "automatic", "Model:", "()"] {
+                assert!(!s.contains(not), "{not:?} in:\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn why_a_publishers_transcript_was_not_used_stays_on_the_screen() {
+        let t = podcast(Source::Parakeet);
+        let trail = Trail {
+            captions: Outcome::Nothing("incomplete"),
+            auto: Outcome::NotNeeded,
+            mac: Outcome::Used,
+        };
+        let s = screen_with(&t, trail, Some(incomplete()), None, 59);
+        for want in [
+            concat!("1 ", cross!(), " The publisher's transcript "),
+            "    It stops at 8:54 of 57:32, so it wasn't used.",
+            concat!("2 ", tick!(), " Transcribed locally by Parakeet"),
+        ] {
+            assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        }
+        // The podcast says it isn't in English, which the model needs.
+        let s = screen_with(&t, trail, None, Some("de"), 80);
+        let long = "! The podcast says it's in 'de'; the model only understands English";
+        assert!(s.contains(long), "{s}");
+        let s = screen_with(&t, trail, None, Some("de"), 59);
+        assert!(s.contains("! It's in 'de'; English-only model"), "{s}");
+        // On the edge of the transcript's box, on a short screen.
+        let opts = Options {
+            text_only: false,
+            timestamps: false,
+            trail,
+            transcribed_in: None,
+            save_dir: None,
+            saved: None,
+            unknown_language: false,
+            other_language: Some("de".into()),
+            under: None,
+        };
+        let s = screen_of(&t, opts, 80, 12, false);
+        assert!(s.contains("! not in English"), "{s}");
+        assert!(!s.contains("The podcast says"), "{s}");
     }
 
     #[test]
@@ -1821,6 +2041,8 @@ mod tests {
                     save_dir: None,
                     saved: None,
                     unknown_language: false,
+                    other_language: None,
+                    under: None,
                 },
                 from_history: Some(FromHistory {
                     when: "Mon 23rd November 2026, 15:02".into(),
@@ -2405,6 +2627,8 @@ mod tests {
                 save_dir: None,
                 saved: None,
                 unknown_language: false,
+                other_language: None,
+                under: None,
             };
             let mut app = App {
                 t: &t,
@@ -2474,6 +2698,8 @@ mod tests {
                     save_dir: None,
                     saved: None,
                     unknown_language: false,
+                    other_language: None,
+                    under: None,
                 },
                 scroll: 0,
                 wrapped_for: 0,

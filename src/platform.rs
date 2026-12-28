@@ -3,6 +3,8 @@
 //! that yt-dlp can read work too; they're named by their address instead.
 //! A few sites Transclip doesn't get videos from at all, by choice.
 
+use crate::history::Place;
+
 /// A site Transclip names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -231,11 +233,25 @@ impl Site {
         }
     }
 
-    /// Whether captions or an automatic transcript can be had from it. Not
-    /// from Apple Podcasts: yt-dlp gets only the sound of an episode, so
-    /// that's always listened to here.
-    pub fn gives_text(&self) -> bool {
-        *self != Site::Known(Platform::ApplePodcasts)
+    pub fn is_podcasts(&self) -> bool {
+        *self == Site::Known(Platform::ApplePodcasts)
+    }
+
+    /// The places its words can come from, in the order they're tried.
+    pub fn places(&self) -> &'static [Place] {
+        match self.is_podcasts() {
+            true => &[Place::Captions, Place::Here],
+            false => &[Place::Captions, Place::Auto, Place::Here],
+        }
+    }
+
+    /// What the words published with it are called, in the middle of a
+    /// sentence.
+    pub fn own_words(&self) -> &'static str {
+        match self.is_podcasts() {
+            true => "the publisher's transcript",
+            false => "the video's own captions",
+        }
     }
 
     /// "TikTok", or "the site", in the middle of a sentence.

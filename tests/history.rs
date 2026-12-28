@@ -44,13 +44,6 @@ fn kept(run: &Run) -> (i64, i64) {
 }
 
 impl Run {
-    /// Paste a link and go.
-    fn go(&mut self, link: &str) {
-        self.paste(link);
-        self.shows(link);
-        self.send(ENTER);
-    }
-
     /// Do a video, and come back to the home screen.
     fn finish(&mut self, link: &str) {
         self.go(link);

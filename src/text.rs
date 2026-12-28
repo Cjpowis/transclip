@@ -3,11 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 /// A piece of text with its position in the video, in seconds.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Timed {
     pub start: f32,
     pub end: f32,
     pub text: String,
+    /// Someone else starts speaking here, where that's known.
+    pub turn: bool,
 }
 
 /// Drop control characters (terminal escape codes and the like) from text
@@ -224,14 +226,15 @@ fn part_way(it: &Timed, byte: usize) -> f32 {
 /// The two parts of an item, with any space between them left out.
 fn split(it: &Timed, byte: usize) -> (Timed, Timed) {
     let middle = part_way(it, byte);
-    let part = |start, end, text: &str| Timed {
+    let part = |start, end, text: &str, turn| Timed {
         start,
         end,
         text: text.trim().to_string(),
+        turn,
     };
     (
-        part(it.start, middle, &it.text[..byte]),
-        part(middle, it.end, &it.text[byte..]),
+        part(it.start, middle, &it.text[..byte], it.turn),
+        part(middle, it.end, &it.text[byte..], false),
     )
 }
 
@@ -272,8 +275,9 @@ fn sentence_break(before: &str, after: &str) -> bool {
     !initials
 }
 
-/// Join snippets into paragraphs, breaking at pauses and at sentence ends
-/// once a paragraph gets long. Each comes with where it starts, in seconds.
+/// Join snippets into paragraphs, breaking where someone else starts to speak,
+/// at pauses, and at sentence ends once a paragraph gets long. Each comes with
+/// where it starts, in seconds.
 pub fn paragraphs(items: &[Timed]) -> Vec<(f32, String)> {
     const PAUSE: f32 = 1.5;
     const SOFT_MAX: usize = 600;
@@ -292,7 +296,8 @@ pub fn paragraphs(items: &[Timed]) -> Vec<(f32, String)> {
         if !cur.is_empty() {
             let gap = last_end.map_or(0.0, |e| it.start - e);
             let sentence_done = cur.ends_with(['.', '?', '!', '…', '"', ')', ']']);
-            let brk = gap >= LONG_PAUSE
+            let brk = it.turn
+                || gap >= LONG_PAUSE
                 || (sentence_done && (gap >= PAUSE || cur.len() >= SOFT_MAX))
                 || cur.len() >= HARD_MAX;
             if brk {
@@ -365,7 +370,8 @@ mod tests {
         Timed {
             start,
             end,
-            text: text.into(),
+            text: text.to_string(),
+            turn: false,
         }
     }
 
