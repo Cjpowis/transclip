@@ -49,6 +49,9 @@ pub fn opens_home(args: &[&str]) -> bool {
 /// before it takes an answer.
 pub const SETTLE: Duration = Duration::from_millis(600);
 
+/// What a terminal says when it's asked what kind it is.
+pub const KIND: &str = "\x1b[?62;22c";
+
 pub const ESC: &str = "\x1b";
 pub const ENTER: &str = "\r";
 
@@ -67,6 +70,9 @@ pub struct Run {
     /// Watch it leave to the end, rather than type something, which cuts the
     /// rain short.
     pub watches: bool,
+    /// The row the cursor's on, counted from 1, if this terminal answers what
+    /// it's asked.
+    pub row: Option<u16>,
     /// The time zone it's in, if not this computer's.
     pub zone: Option<&'static str>,
 }
@@ -126,6 +132,7 @@ impl Run {
             copies: false,
             over_ssh: false,
             watches: false,
+            row: Some(1),
             zone: None,
         }
     }
@@ -194,10 +201,15 @@ impl Run {
         {
             // Asked what kind of terminal this is, which every terminal
             // answers (Transclip asks, with whether it's dark, which this one
-            // doesn't say): answer as one would, so it needn't wait.
-            let asks = some[..n].windows(3).filter(|w| *w == b"\x1b[c").count();
-            for _ in 0..asks {
-                let _ = terminal.write_all(b"\x1b[?62;22c");
+            // doesn't say), or which row the cursor's on: answer as one would,
+            // so it needn't wait.
+            for i in 0..n {
+                let Some(row) = self.row else { break };
+                if some[i..n].starts_with(b"\x1b[c") {
+                    let _ = terminal.write_all(KIND.as_bytes());
+                } else if some[i..n].starts_with(b"\x1b[6n") {
+                    let _ = write!(terminal, "\x1b[{row};1R");
+                }
             }
             self.written.extend_from_slice(&some[..n]);
         }
@@ -206,6 +218,20 @@ impl Run {
     pub fn send(&mut self, keys: &str) {
         let terminal = self.terminal.as_mut().unwrap();
         terminal.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Make its window this many columns and rows.
+    pub fn resize(&self, columns: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let terminal = self.terminal.as_ref().unwrap().as_raw_fd();
+        // SAFETY: it's given the size it reads.
+        let done = unsafe { libc::ioctl(terminal, libc::TIOCSWINSZ, &raw const size) };
+        assert_eq!(done, 0);
     }
 
     /// As a terminal pastes it, in one piece with marks round it.

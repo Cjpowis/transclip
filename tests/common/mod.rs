@@ -512,6 +512,10 @@ pub fn screen(written: &[u8]) -> Vec<String> {
                             column = numbers.next().unwrap_or(1) - 1;
                         }
                         'J' => cells = blank(),
+                        'K' => {
+                            let rest = cells.get_mut(row).and_then(|r| r.get_mut(column..));
+                            rest.into_iter().for_each(|rest| rest.fill(' '));
+                        }
                         _ => {}
                     }
                 }

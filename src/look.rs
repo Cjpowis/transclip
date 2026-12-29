@@ -4,6 +4,7 @@
 use std::num::NonZeroU16;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
@@ -44,27 +45,41 @@ const FAINT: Color = Color::Rgb(95, 103, 121);
 /// The way on to the rest of something.
 pub const LINK: Color = Color::Rgb(111, 150, 144);
 
-/// Whether the terminal is dark, for the colours that only read well on one.
-/// None if it didn't say.
-static DARK: OnceLock<Option<bool>> = OnceLock::new();
+/// What came of asking the terminal whether it's dark, for the colours that
+/// only read well on one.
+struct Asked {
+    /// None if it didn't say.
+    dark: Option<bool>,
+    /// It answered, and soon enough to be asked something else.
+    quick: bool,
+}
+
+static ASKED: OnceLock<Asked> = OnceLock::new();
 
 /// Ask the terminal, once, whether it's dark. Its answer comes back as if
 /// typed, and is read past anything typed before it, which would be lost:
 /// so the caller asks only with nothing typed waiting. One that doesn't say
 /// is taken as not. Not under GNU screen, which can answer late, when the
-/// answer would be typed into the box.
-pub fn find_out_if_dark() {
-    DARK.get_or_init(|| {
+/// answer would be typed into the box. Returns whether it was quick to answer.
+pub fn find_out_if_dark() -> bool {
+    let asked = ASKED.get_or_init(|| {
         let term = std::env::var("TERM").unwrap_or_default();
         let screen = std::env::var_os("STY").is_some()
             || (term.starts_with("screen") && std::env::var_os("TMUX").is_none());
-        let ask = terminal_colorsaurus::QueryOptions::default();
-        if screen {
-            return None;
+        // It isn't asked, and nor are these.
+        if screen || matches!(term.as_str(), "" | "dumb") {
+            let (dark, quick) = (None, false);
+            return Asked { dark, quick };
         }
-        let theme = terminal_colorsaurus::theme_mode(ask).ok()?;
-        Some(theme == terminal_colorsaurus::ThemeMode::Dark)
+        let ask = terminal_colorsaurus::QueryOptions::default();
+        let began = Instant::now();
+        let theme = terminal_colorsaurus::theme_mode(ask).ok();
+        Asked {
+            dark: theme.map(|theme| theme == terminal_colorsaurus::ThemeMode::Dark),
+            quick: began.elapsed() < Duration::from_millis(250),
+        }
     });
+    asked.quick
 }
 
 /// What Options says about the terminal's colours: 0 ask it, 1 dark, 2 light.
@@ -89,7 +104,7 @@ fn is_dark() -> Option<bool> {
     match COLOURS.load(Ordering::Relaxed) {
         1 => Some(true),
         2 => Some(false),
-        _ => DARK.get().copied().flatten(),
+        _ => ASKED.get()?.dark,
     }
 }
 
