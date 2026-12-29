@@ -148,7 +148,7 @@ impl Options {
     pub fn ask(&mut self, terminal: &mut DefaultTerminal, sources: Sources) -> Result<Left> {
         let mut waiting: VecDeque<(Event, bool)> = VecDeque::new();
         loop {
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f)))?;
+            cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
                 if event::poll(Duration::from_millis(250))? {
                     let first = event::read()?;

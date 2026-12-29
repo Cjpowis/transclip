@@ -94,7 +94,7 @@ impl Question {
         // How long it has listened and heard no key.
         let mut quiet = Duration::ZERO;
         loop {
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f)))?;
+            cleanup::draw(terminal, |f| self.draw(f))?;
             let (event, alone) = match waiting.pop_front() {
                 Some(event) => event,
                 None => {

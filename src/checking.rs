@@ -136,7 +136,7 @@ impl Checking<'_> {
         let went = went.into_inner().unwrap_or_else(PoisonError::into_inner);
         let mut heard = Instant::now();
         loop {
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f, &went, Some(&ending), 0)))?;
+            cleanup::draw(terminal, |f| self.draw(f, &went, Some(&ending), 0))?;
             if !event::poll(Duration::from_millis(500))? {
                 continue;
             }
@@ -183,7 +183,7 @@ impl Checking<'_> {
             while !worker.is_finished() {
                 let so_far = went.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let tick = (started.elapsed().as_millis() / 100) as usize;
-                let _ = cleanup::on_screen(|| terminal.draw(|f| self.draw(f, &so_far, None, tick)));
+                let _ = cleanup::draw(terminal, |f| self.draw(f, &so_far, None, tick));
                 if !event::poll(Duration::from_millis(100)).unwrap_or(false) {
                     continue;
                 }

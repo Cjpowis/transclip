@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1 (unreleased)
+
+- **Transclip rains away when you quit.** Green Japanese characters fall down
+  the screen, the app turns into green symbols and is washed away, and you're
+  back at your prompt. It takes a second and a quarter or so, and pressing any
+  key skips it: what you type goes to your shell.
+  - In tmux, what's under Transclip is written out down the screen as it rains,
+    with your prompt as the last line. Other terminals don't let an app see
+    what's under it, so there it comes back all at once when the rain stops.
+  - Not when something went wrong, or when you stop a video that's still being
+    worked on: those close at once, as before. Not on Windows yet.
+
 ## 0.7.0 (28 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as

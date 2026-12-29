@@ -483,7 +483,7 @@ pub fn work<T: Send>(
         let frame = |terminal: &mut DefaultTerminal| {
             let now = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let tick = (started.elapsed().as_millis() / 100) as usize;
-            let _ = cleanup::on_screen(|| terminal.draw(|f| draw_working(f, &now, tick, has_home)));
+            let _ = cleanup::draw(terminal, |f| draw_working(f, &now, tick, has_home));
         };
         let mut stopping: Option<Instant> = None;
         let mut seen = started;
@@ -675,7 +675,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
     let mut waiting = VecDeque::new();
     loop {
         app.see_video();
-        cleanup::on_screen(|| terminal.draw(|f| draw(f, app)))?;
+        cleanup::draw(terminal, |f| draw(f, app))?;
         let (event, alone) = match waiting.pop_front() {
             Some(event) => event,
             None if event::poll(Duration::from_millis(500))? => {

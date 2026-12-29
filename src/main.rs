@@ -86,6 +86,7 @@ mod history;
 mod home;
 mod icons;
 mod keep;
+mod leaving;
 mod links;
 mod locale;
 mod look;
@@ -419,6 +420,7 @@ fn main() {
         windows::pause_before_closing();
         std::process::exit(1);
     }
+    leaving::leave_prompt();
 }
 
 fn run(args: Args) -> Result<()> {
@@ -589,8 +591,7 @@ fn one_link(args: &Args, link: &str, save_dir: Option<&Path>) -> Result<()> {
         ),
         Ok(None) => after_looking(&mut terminal, args, &keep, link, None, save_dir, &live),
         Ok(Some(viewer::Worked::Failed(e))) => {
-            cleanup::close_screen();
-            after_one(Ok(Ended::Failed(e)), &live)
+            after_one(&mut terminal, Ok(Ended::Failed(e)), &live)
         }
         Ok(Some(viewer::Worked::Stopped)) => {
             cleanup::close_screen();
@@ -629,34 +630,39 @@ fn after_looking(
             };
             let start = Start::default();
             let ended = one_video(terminal, args, job, save_dir, live, start, keep);
-            cleanup::close_screen();
-            after_one(ended, live)
+            after_one(terminal, ended, live)
         }
         Next::Open(open) => {
             let opened = open_saved(terminal, args, keep, open, save_dir);
-            cleanup::close_screen();
-            opened.and_then(|opened| {
-                eprint!("{}", opened.lines);
-                opened.problem.map_or(Ok(()), Err)
-            })
+            let opened = opened.inspect_err(|_| cleanup::close_screen())?;
+            leaving::close_screen(terminal, &opened.lines);
+            eprint!("{}", opened.lines);
+            opened.problem.map_or(Ok(()), Err)
         }
         Next::Back | Next::Quit => {
-            cleanup::close_screen();
+            leaving::close_screen(terminal, "");
             Ok(())
         }
     }
 }
 
-/// What stays in the terminal after the one video of `transclip <link>`, and
-/// how the run ends.
-fn after_one(ended: Result<Ended>, live: &Mutex<show::Live>) -> Result<()> {
+/// Close the screen after the one video of `transclip <link>`: what stays in
+/// the terminal, and how the run ends.
+fn after_one(
+    terminal: &mut DefaultTerminal,
+    ended: Result<Ended>,
+    live: &Mutex<show::Live>,
+) -> Result<()> {
+    if let Ok(Ended::Left { got, saved, .. }) = ended {
+        let mut after = summary(&got, &notes(live));
+        let (lines, problem) = copied_and_saved(*got, saved);
+        after.push_str(&lines);
+        leaving::close_screen(terminal, &after);
+        eprint!("{after}");
+        return problem.map_or(Ok(()), Err);
+    }
+    cleanup::close_screen();
     match ended? {
-        Ended::Left { got, saved, .. } => {
-            eprint!("{}", summary(&got, &notes(live)));
-            let (lines, problem) = copied_and_saved(*got, saved);
-            eprint!("{lines}");
-            problem.map_or(Ok(()), Err)
-        }
         Ended::Failed(e) => {
             for note in notes(live) {
                 eprintln!("{note}");
@@ -664,7 +670,7 @@ fn after_one(ended: Result<Ended>, live: &Mutex<show::Live>) -> Result<()> {
             Err(e)
         }
         // With no home screen to go back to, stopping ends the program.
-        Ended::Stopped => Ok(()),
+        Ended::Left { .. } | Ended::Stopped => Ok(()),
     }
 }
 
@@ -781,7 +787,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                         Ok(Answer::Picked(1)) => keep.delete_up_to(&last),
                         Ok(Answer::Picked(_)) => {}
                         Ok(Answer::Back | Answer::Quit) => {
-                            cleanup::close_screen();
+                            leaving::close_screen(&mut terminal, "");
                             cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
                             eprint!("{}", keep.trouble());
                             return Ok(());
@@ -791,7 +797,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 }
             }
             Ok(Answer::Back | Answer::Quit) => {
-                cleanup::close_screen();
+                leaving::close_screen(&mut terminal, "");
                 return Ok(());
             }
             Err(e) => terminal_gone(e),
@@ -1102,7 +1108,10 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
             Err(e) => break Err(e),
         }
     };
-    cleanup::close_screen();
+    match &ended {
+        Ok(()) => leaving::close_screen(&mut terminal, &after),
+        Err(_) => cleanup::close_screen(),
+    }
     eprint!("{after}");
     // This may wait a moment, for another program to have done with the file.
     // Not once the run is being stopped (see `cleanup::deliver`).
@@ -1130,7 +1139,10 @@ fn look_after_podcasts(what: Option<&commands::What>) -> Result<()> {
     settings::Settings::kept().apply();
     let mut terminal = open_screen()?;
     let left = sources::Page::new(&podcasts).ask(&mut terminal, &mut podcasts);
-    cleanup::close_screen();
+    match &left {
+        Ok(_) => leaving::close_screen(&mut terminal, ""),
+        Err(_) => cleanup::close_screen(),
+    }
     left.map(|_| ())
 }
 
