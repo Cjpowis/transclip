@@ -6,12 +6,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::run::{ESC, KIND, Run, restored};
+use common::run::{ESC, Run, restored};
 use common::screen;
 
 const CLOSED: &str = "\x1b[?1049l";
-/// Which row is the cursor on?
-const WHICH_ROW: &str = "\x1b[6n";
 const HIDDEN: &str = "\x1b[?25l";
 /// Every row emptied, from the first.
 const WIPED: &str = "\x1b[1;1H\x1b[K";
@@ -53,63 +51,6 @@ fn it_rains_the_app_away_and_leaves_the_row_for_the_prompt() {
         !moves.into_iter().any(|to| "ABHJ".contains(to)),
         "{after:?}"
     );
-}
-
-#[test]
-fn code_stands_for_what_is_above_the_prompt_and_none_is_below_it() {
-    // It doesn't ask where the prompt is if the terminal, or this machine, is
-    // slow just then.
-    let asked = (0..10).any(|_| {
-        let mut run = Run::new();
-        run.watches = true;
-        run.row = Some(6);
-        run.begin(&[], &[]);
-        run.welcome("2");
-        run.send(ESC);
-        let (code, written) = run.ends();
-        assert_eq!(code, Some(0));
-        restored(&written);
-        let (before, _) = written.rsplit_once(CLOSED).unwrap();
-        // Once it's on the full screen, that's not where the prompt is.
-        let (main, _) = before.split_once("\x1b[?1049h").unwrap();
-        if !main.contains(WHICH_ROW) {
-            return false;
-        }
-        let (closing, _) = before.rsplit_once(WIPED).expect("left as it was");
-        let closing = screen(closing.as_bytes());
-        assert!(closing[..5].iter().all(|row| row.len() > 5), "{closing:?}");
-        assert_eq!(closing[5].chars().count(), 12, "{closing:?}");
-        assert!(closing[6..].iter().all(String::is_empty), "{closing:?}");
-        // Not every terminal has another screen to go back to: mosh doesn't.
-        let left = screen(before.as_bytes());
-        assert!(left.iter().all(String::is_empty), "{left:?}");
-        assert!(before.contains("\x1b[1;1H\x1b[?2004l"), "not from the top");
-        true
-    });
-    assert!(asked, "never asked");
-}
-
-#[test]
-fn a_slow_terminal_is_not_asked_where_the_prompt_is() {
-    let mut run = Run::new();
-    run.watches = true;
-    run.row = None;
-    run.begin(&[], &[]);
-    run.until("what kind of terminal is it", |run, _| {
-        run.written.windows(3).any(|w| w == b"\x1b[c")
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    run.row = Some(6);
-    run.send(KIND);
-    run.welcome("2");
-    run.send(ESC);
-    let (code, written) = run.ends();
-    assert_eq!(code, Some(0));
-    restored(&written);
-    assert!(!written.contains(WHICH_ROW));
-    let (before, _) = written.rsplit_once(CLOSED).unwrap();
-    let closing = screen(before.as_bytes());
-    assert!(closing.iter().all(String::is_empty), "{closing:?}");
 }
 
 #[test]
@@ -220,8 +161,6 @@ printf '2\nme@mac ~ %% whoami\n\033[35mme@mac\033[39m ~ %% transclip --no-copy\n
         let (code, written) = run.ends();
         assert_eq!(code, Some(0));
         restored(&written);
-        // It can say when it's wanted, with what's there.
-        assert!(!written.contains(WHICH_ROW));
         let (before, after) = written.rsplit_once(CLOSED).unwrap();
         // Closes on just what it goes back to, with nothing emptied first.
         let closing = screen(before.as_bytes());

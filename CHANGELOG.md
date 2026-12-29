@@ -2,14 +2,15 @@
 
 ## 0.7.1 (unreleased)
 
-- **Transclip rains away when you quit.** The app turns green, then to green
-  blocks that fade as Japanese characters rain down the screen. The lines of
-  your terminal come up behind them as random characters, and the further down
-  the rain gets, the more they look like themselves. It takes a second and a
-  half or so, and pressing any key skips it: what you type goes to your shell.
-  - In tmux they turn into your real lines, with your prompt as the last. Other
-    terminals only let an app know which row the prompt was on. So there they
-    stay random, and your real ones are back all at once when the rain stops.
+- **Transclip rains away when you quit.** Green Japanese characters fall down
+  the screen, the app turns into green symbols and is washed away, and you're
+  back at your prompt. It takes a second and a half or so, and pressing any
+  key skips it: what you type goes to your shell.
+  - In tmux, what's under Transclip is written out down the screen as it rains.
+    A white focus runs along each line, leaving a few more symbols that settle
+    into your own text, with your prompt as the last line. Other terminals
+    don't let an app see what's under it, so there it comes back all at once
+    when the rain stops.
   - Not when something went wrong, or when you stop a video that's still being
     worked on: those close at once, as before. Not on Windows yet.
 

@@ -1,16 +1,13 @@
-//! Leaving: green code rains down the full screen. The app turns green, then
-//! to green blocks just ahead of it, which fade as it comes down.
+//! Leaving: green code rains down the full screen. The app turns into green
+//! symbols just behind it, from the top, and is washed away.
 //!
-//! What's under the full screen comes up behind it. A line of that starts as
-//! code, and is more and more like itself until it is, so the further down the
-//! rain has got, the more of what's above can be read. The prompt is the last
-//! line of it.
-//!
-//! tmux can say what's there. Other terminals say no more than which row the
-//! prompt is on, and that only before the full screen opens. So there it's
-//! code down to that row, which never does turn into anything, and what's
-//! under it is back all at once when the full screen closes, with a moment of
-//! code where the prompt is about to be.
+//! In tmux, which can say what's under the full screen, that's written out
+//! down the screen as it rains, and the shell's prompt is the last line of it.
+//! A white focus goes along each line from the left, and what it passes is a
+//! few more symbols before it comes to rest on the letter.
+//! Other terminals keep what's under it to themselves, so there the rain
+//! leaves nothing, and it's back all at once when the full screen closes, with
+//! a moment of code where the prompt is about to be.
 //!
 //! It goes by the clock, so a slow connection gets fewer frames, not a longer
 //! wait. Only what changes is written, and nothing is ever cleared to be drawn
@@ -18,7 +15,6 @@
 
 use std::ffi::OsStr;
 use std::io::{Write, stdout};
-use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -36,42 +32,36 @@ use ratatui::text::Span;
 
 use crate::{cleanup, look};
 
-/// In milliseconds: the last column of code starts, and the code reaches the
-/// bottom.
+/// In milliseconds: the last column of code starts, the code reaches the
+/// bottom, the last line under it is written, and it closes. With nothing to
+/// write, it closes sooner.
 const LATEST: f32 = 400.0;
 const FALL: f32 = 950.0;
-/// The last line under it is itself, or sooner if the lines are guesses, which
-/// never are. This long after that it closes. With nothing to write, it closes
-/// at `BARE`.
-const WRITTEN: f32 = 1400.0;
-const GUESSED: f32 = 1200.0;
-const HOLD: f32 = 100.0;
+const WRITTEN: f32 = 1380.0;
+const RAIN: f32 = 1540.0;
 const BARE: f32 = 1120.0;
-/// The app is all green in this long. It turns into blocks no sooner than
-/// this before the code gets to it, and they've faded this long after.
-const GREEN: f32 = 80.0;
-const BLOCKS: f32 = 300.0;
-const FADE: f32 = 280.0;
-/// A line under it goes from code to itself in this long, and the next no
-/// later than this after it. Meanwhile its code changes this often, is more
-/// like it for the last of that, and each letter's lit up as it settles.
-const SETTLE: f32 = 450.0;
-const APART: f32 = 40.0;
-const CHANGES: f32 = 70.0;
-const LIKE: f32 = 180.0;
-const LIT: f32 = 80.0;
+/// The app is symbols for this long, once the rain gets to it.
+const FADE: f32 = 380.0;
+/// A white focus goes along a line in this long, and the next begins no later
+/// than this after it did. The last waits for the one before.
+const LINE: f32 = 210.0;
+const APART: f32 = 60.0;
+/// The focus is on a letter for this long. Then it's a few more symbols for
+/// this long, and comes to rest.
+const FOCUS: f32 = 26.0;
+const REST: f32 = 120.0;
 /// Code where the prompt is about to be, if it couldn't be written.
-const CODE: f32 = 160.0;
+const CODE: f32 = 300.0;
 
 /// Between frames.
 const FRAME: Duration = Duration::from_millis(16);
 
 /// What it rains, with the half-width katakana from ｱ to ﾝ.
 const MARKS: &[u8] = b"0123456789:=*+<>";
-const KATAKANA: RangeInclusive<u32> = 0xFF71..=0xFF9D;
+const KATAKANA: std::ops::RangeInclusive<u32> = 0xFF71..=0xFF9D;
 
 /// How many columns of code stand for the prompt, where it isn't known.
-const PROMPT: usize = 12;
+const UNKNOWN: usize = 12;
 
 /// Set once the rain has run its course: the prompt, if it was written.
 static FELL: Mutex<Option<Vec<Cell>>> = Mutex::new(None);
@@ -95,17 +85,16 @@ fn rain(terminal: &mut DefaultTerminal, after: &str) -> Option<Vec<Cell>> {
     // Before anything else: a scroll during it would be typed at the shell.
     cleanup::on_screen(cleanup::stop_listening);
     let (width, height) = (size.width.into(), size.height.into());
-    let seed = std::process::id();
     let under = Under::now(width, height, after);
     let told = under.is_some();
-    let under = under.or_else(|| {
-        // Unless the terminal has changed size, which moves what's in it.
-        let row = cleanup::opened_from().filter(|row| row.of == size.into())?;
-        Some(Under::guessed(seed, row.y.into(), after, (width, height)))
-    });
-    let ink = Ink::now();
-    let app = cleanup::last_drawn();
-    let rain = Rain::new(seed, height, app, under, ink);
+    let rain = Rain {
+        seed: std::process::id(),
+        height,
+        ends: if under.is_some() { RAIN } else { BARE },
+        app: cleanup::last_drawn(),
+        under,
+        ink: Ink::now(),
+    };
     let mut shown = vec![None; width * height];
     let whole = each_frame(rain.ends, |ms| {
         let screen = terminal.backend_mut();
@@ -152,7 +141,7 @@ pub fn leave_prompt() {
     }
     if prompt.is_empty() {
         // The last column is left alone, or the terminal may start a new row.
-        let columns = PROMPT.min(usize::from(started.0).saturating_sub(1));
+        let columns = UNKNOWN.min(usize::from(started.0).saturating_sub(1));
         let (seed, ink) = (std::process::id(), Ink::now());
         each_frame(CODE, |ms| {
             write_row(&code_row(seed, &ink, columns, ms))?;
@@ -165,18 +154,43 @@ pub fn leave_prompt() {
     }
 }
 
-/// Letters that go on changing, some of them lit up.
+/// The focus going along a row that it isn't known what to write on, so what
+/// it passes comes to rest on code.
 fn code_row(seed: u32, ink: &Ink, columns: usize, ms: f32) -> Vec<Cell> {
+    let along = CODE - FOCUS - REST;
+    let since = |x| ms - along * x as f32 / columns as f32;
     let cell = |x| {
-        let step = (ms / CHANGES * 2.0) as u32;
-        let mut cell = Cell::default();
-        cell.set_char(like(Some("a"), chance(seed, x, 0, 20 + step)).unwrap_or('a'));
-        if chance(seed, x, 1, 20 + step) < 0.3 {
-            cell.set_fg(ink.lit(1.0)).modifier = Modifier::BOLD;
-        }
-        cell
+        let symbol = |step| letter(seed, x, 0, 20 + step);
+        passed(since(x), ink, symbol).unwrap_or_else(|| {
+            let mut cell = Cell::default();
+            cell.set_char(symbol(1 + STEPS)).set_fg(ink.lit(0.0));
+            cell
+        })
     };
-    (0..columns).map(cell).collect()
+    (0..columns)
+        .take_while(|&x| since(x) >= 0.0)
+        .map(cell)
+        .collect()
+}
+
+/// How many symbols it is after the focus has passed.
+const STEPS: u32 = 3;
+
+/// What's there this long after the focus got to it: a white symbol, then a
+/// few more as it goes, each fainter. None once it has come to rest.
+fn passed(since: f32, ink: &Ink, symbol: impl Fn(u32) -> char) -> Option<Cell> {
+    if since >= FOCUS + REST {
+        return None;
+    }
+    let mut cell = Cell::default();
+    if since < FOCUS {
+        cell.set_char(symbol(0)).set_fg(ink.lit(1.0)).modifier = Modifier::BOLD;
+    } else {
+        let step = ((since - FOCUS) / REST * STEPS as f32) as u32;
+        cell.set_char(symbol(1 + step))
+            .set_fg(ink.lit(0.6 - 0.3 * step as f32));
+    }
+    Some(cell)
 }
 
 /// From the start of the row the cursor's on.
@@ -264,41 +278,25 @@ fn rgb(colour: Color) -> Option<Rgb> {
     }
 }
 
-/// The green the app turns: softer than the accent, as the text of a green
-/// terminal is.
-const SOFT: Rgb = [143.0, 214.0, 189.0];
-
-/// Its colours: the accent, a softer one, the brightest it gets, and what it
-/// fades into.
+/// Its colours: the accent, the brightest it gets, and what it fades into.
 struct Ink {
     accent: Rgb,
-    soft: Rgb,
     bright: Rgb,
     ground: Rgb,
 }
 
 impl Ink {
     fn now() -> Ink {
-        const GREEN: Rgb = [80.0, 200.0, 120.0];
-        let accent = rgb(look::green()).unwrap_or(GREEN);
-        if look::light() {
-            return Ink {
-                accent,
-                soft: accent,
-                bright: [21.0, 24.0, 36.0],
-                ground: [255.0; 3],
-            };
-        }
-        let bright = [242.0, 255.0, 246.0];
+        let accent = rgb(look::green()).unwrap_or([80.0, 200.0, 120.0]);
+        let (bright, ground) = if look::light() {
+            ([21.0, 24.0, 36.0], [255.0; 3])
+        } else {
+            ([242.0, 255.0, 246.0], [15.0, 18.0, 27.0])
+        };
         Ink {
             accent,
-            soft: match accent {
-                GREEN => SOFT,
-                // Options says another colour.
-                _ => mix(accent, bright, 0.36),
-            },
             bright,
-            ground: [15.0, 18.0, 27.0],
+            ground,
         }
     }
 
@@ -309,32 +307,6 @@ impl Ink {
     fn faded(&self, t: f32) -> Color {
         colour(mix(self.accent, self.ground, t))
     }
-
-    /// The app once it has turned green: what's nothing but a dark band is
-    /// left out, and a label is green behind.
-    fn turn(&self, mut app: Buffer) -> Buffer {
-        for cell in &mut app.content {
-            // A link is its letter, with the address round it.
-            let letter = cells(cell.symbol(), usize::MAX).pop().and_then(|mut row| {
-                row.truncate(1);
-                row.pop()
-            });
-            let label = rgb(cell.bg).is_some_and(|bg| {
-                let apart = |i: usize| (bg[i] - self.ground[i]).abs();
-                (0..3).any(|i| apart(i) > 90.0)
-            });
-            let (fg, bg) = match label {
-                true => (colour(self.ground), colour(self.soft)),
-                false => (colour(self.soft), Color::Reset),
-            };
-            let modifier = cell.modifier;
-            *cell = letter.unwrap_or_default();
-            if label || cell.symbol() != " " {
-                cell.set_fg(fg).set_bg(bg).modifier = modifier;
-            }
-        }
-        app
-    }
 }
 
 struct Rain {
@@ -342,7 +314,7 @@ struct Rain {
     height: usize,
     /// How long it lasts.
     ends: f32,
-    /// What's on the screen as it starts, once it has turned green.
+    /// What's on the screen as it starts.
     app: Option<Buffer>,
     /// What it turns into, if that's known.
     under: Option<Under>,
@@ -350,17 +322,6 @@ struct Rain {
 }
 
 impl Rain {
-    fn new(seed: u32, height: usize, app: Option<Buffer>, under: Option<Under>, ink: Ink) -> Rain {
-        Rain {
-            seed,
-            height,
-            ends: under.as_ref().map_or(BARE, |under| under.written + HOLD),
-            app: app.map(|app| ink.turn(app)),
-            under,
-            ink,
-        }
-    }
-
     /// What's changed `ms` into it since it looked like `shown`, `width`
     /// columns wide, which is brought up to date.
     fn changes<'a>(
@@ -392,172 +353,136 @@ impl Rain {
         changed
     }
 
-    fn chance(&self, x: usize, y: usize, what: u32) -> f32 {
-        chance(self.seed, x, y, what)
-    }
-
-    /// When the code gets here, and how long it takes over a row. Each column
-    /// starts when it likes and falls at a speed of its own.
-    fn arrives(&self, x: usize, y: usize) -> (f32, f32) {
-        let from = self.chance(x, 0, 1) * LATEST;
-        let by = FALL * (1.0 - 0.25 * self.chance(x, 0, 2));
-        let row = (by - from) / self.height as f32;
-        (from + y as f32 * row, row)
-    }
-
-    /// What's here `ms` into it. None while the app still shows as it was.
+    /// What's here `ms` into it. None until the code gets here, while the app
+    /// still shows.
     fn cell(&self, x: usize, y: usize, ms: f32) -> Option<Cell> {
-        let (arrives, row) = self.arrives(x, y);
-        let age = ms - arrives;
-        let app = self.app.as_ref().and_then(|app| {
-            let cell = app.cell((x as u16, y as u16));
-            cell.filter(|cell| **cell != Cell::default())
-        });
+        let chance = |x, y, what| chance(self.seed, x, y, what);
+        // Each column starts when it likes and falls at a speed of its own.
+        let from = chance(x, 0, 1) * LATEST;
+        let by = FALL * (1.0 - 0.25 * chance(x, 0, 2));
+        let row = (by - from) / self.height as f32;
+        let got_here = from + y as f32 * row;
+        let age = ms - got_here;
         if age < 0.0 {
-            let turned = ms >= GREEN * y as f32 / self.height as f32;
-            let app = app.filter(|_| turned)?;
-            // How far off the code is, from 1 as this turns into a block.
-            let off = -age / (BLOCKS * (0.3 + 0.7 * self.chance(x, y, 5)));
-            return Some(match off {
-                1.0.. => app.clone(),
-                0.4.. => block(app, 0, colour(mix(self.ink.soft, self.ink.accent, 0.5))),
-                _ => block(app, 1, self.ink.faded(0.0)),
-            });
+            return None;
         }
-
-        // Two columns in three are a stream of code. In the rest the blocks
-        // fade away.
-        let stream = self.chance(x, 0, 4) < 0.66;
         // How long its first letter's the brightest: until the next row's is,
         // but not for long where there are few of them.
         let first = row.min(40.0);
-        if stream && age < first * 2.2 {
-            let (step, lit) = if age < first { (0, 1.0) } else { (1, 0.5) };
-            let mut cell = self.code(x, y, step, None, self.ink.lit(lit));
-            cell.modifier = Modifier::BOLD;
-            return Some(cell);
-        }
-        let under = self.under.as_ref().and_then(|under| under.cell(x, y));
-        // It's all gone before the end.
-        let left = self.ends - 40.0 - arrives;
-        let fade = match under {
-            Some(_) => FADE * (0.2 + 0.3 * self.chance(x, y, 6)),
-            None => FADE.min(left),
-        };
-        if !stream && let Some(app) = app.filter(|_| age < fade) {
-            let faint = if age < fade / 2.0 { 0.25 } else { 0.6 };
-            return Some(block(app, 2, self.ink.faded(faint)));
-        }
-        if let Some(is) = under {
-            return Some(self.settling(is, arrives, (x, y), ms));
-        }
+        // Two columns in three are a stream of code. In the rest the app
+        // turns into symbols, which fade.
+        let stream = chance(x, 0, 4) < 0.66;
+        let letter_at = |what| letter(self.seed, x, y, what);
         // A letter changes only as its colour does: less to send.
-        let trail = (170.0 + 240.0 * self.chance(x, 0, 3)).min(left);
-        Some(if stream && age < trail {
-            let step = (age / trail * 3.0) as u32;
-            self.code(x, y, 2 + step, None, self.ink.faded(0.375 * step as f32))
+        let letter = |step: u32, fg| {
+            let mut cell = Cell::default();
+            cell.set_char(letter_at(10 + step)).set_fg(fg);
+            if step < 2 {
+                cell.modifier = Modifier::BOLD;
+            }
+            cell
+        };
+        // What's washing over it, until `gone`, with its last step this faint.
+        let washing = |gone: f32, faintest: f32| {
+            if !stream {
+                self.app_fading(x, y, age / FADE.min(gone), letter)
+            } else if age < first {
+                letter(0, self.ink.lit(1.0))
+            } else if age < first * 2.2 {
+                letter(1, self.ink.lit(0.5))
+            } else {
+                let step = (age / gone * 3.0).min(2.0) as u32;
+                letter(2 + step, self.ink.faded(faintest * step as f32 / 2.0))
+            }
+        };
+
+        let under = self.under.as_ref();
+        let Some((cell, written)) = under.and_then(|under| under.cell(x, y)) else {
+            let trail = 170.0 + 240.0 * chance(x, 0, 3);
+            let gone = if stream { trail } else { FADE };
+            let gone = gone.min(self.ends - 40.0 - got_here);
+            return Some(if age < gone {
+                washing(gone, 0.75)
+            } else {
+                Cell::default()
+            });
+        };
+        // Not before the code gets here.
+        let settles = (written - got_here).max(first * 2.2);
+        Some(if age < settles {
+            if !stream && age > settles - 90.0 {
+                letter(3, self.ink.faded(0.0))
+            } else {
+                washing(settles, 0.5)
+            }
         } else {
-            Cell::default()
+            passed(age - settles, &self.ink, |step| letter_at(20 + step))
+                .unwrap_or_else(|| cell.clone())
         })
     }
 
-    /// Code that's turning into what's under it: the nearer that is, the more
-    /// like it the code is. A guess gets no nearer than that, and has some
-    /// other code in it to the end, so as not to look finished.
-    fn settling(&self, is: Is, arrives: f32, (x, y): (usize, usize), ms: f32) -> Cell {
-        let from = (is.by - SETTLE).max(arrives + FADE / 2.0 + CHANGES);
-        let settles = from + (is.by - from) * self.chance(x, y, 7);
-        // A whole row changes at once: less to send.
-        let step = 10 + ((ms + y as f32 * 29.0) / CHANGES) as u32;
-        let like = |fg| self.code(x, y, step, Some(is.cell.symbol()), fg);
-        if ms >= settles {
-            let mut cell = match is.known {
-                true => is.cell.clone(),
-                false if self.chance(x, y, 1000 + step) < 0.2 => {
-                    self.code(x, y, step, None, Color::Reset)
-                }
-                false => like(Color::Reset),
-            };
-            // Lit up as it settles.
-            if ms < settles + LIT {
-                cell.set_fg(self.ink.lit(1.0));
-                cell.modifier |= Modifier::BOLD;
+    /// The app's own letter, `t` of the way gone: green, then a symbol, then a
+    /// fainter one. Nothing where it had none.
+    fn app_fading(&self, x: usize, y: usize, t: f32, symbol: impl Fn(u32, Color) -> Cell) -> Cell {
+        let own = self.app.as_ref().and_then(|app| {
+            let area = app.area;
+            let inside = x < area.width.into() && y < area.height.into();
+            inside.then(|| &app[(x as u16, y as u16)])
+        });
+        let step = (t * 4.0) as u32;
+        let Some(own) = own.filter(|_| step < 4) else {
+            return Cell::default();
+        };
+        let mut cell = match (own.symbol(), step) {
+            (" ", _) => Cell::default(),
+            // Half of a wide letter can't be drawn without the other.
+            (letter, 0) if Span::raw(letter).width() == 1 => {
+                let mut cell = own.clone();
+                cell.set_fg(self.ink.lit(0.3));
+                cell
             }
-            cell
-        } else if ms >= settles - LIKE {
-            like(colour(mix(self.ink.soft, self.ink.ground, 0.2)))
-        } else {
-            self.code(x, y, step, None, self.ink.faded(0.3))
+            _ => symbol(
+                1 + step,
+                self.ink.faded([0.0, 0.0, 0.3, 0.65][step as usize]),
+            ),
+        };
+        if let Some(bg) = rgb(own.bg) {
+            let t = (step + 1) as f32 / 4.0;
+            cell.set_bg(colour(mix(bg, self.ink.ground, t)));
+            if step == 0 {
+                cell.set_fg(self.ink.lit(1.0));
+            }
         }
-    }
-
-    /// A letter of code: any, or of the same kind as `is`.
-    fn code(&self, x: usize, y: usize, step: u32, is: Option<&str>, fg: Color) -> Cell {
-        let any = || letter(self.seed, x, y, step);
-        let mut cell = Cell::default();
-        cell.set_char(like(is, self.chance(x, y, step)).unwrap_or_else(any))
-            .set_fg(fg);
         cell
     }
-}
-
-/// The one `n` of the way through those of the same kind as `is`, if it's of a
-/// kind that has any.
-fn like(is: Option<&str>, n: f32) -> Option<char> {
-    let kind: &[u8] = match is?.chars().next()? {
-        'a'..='z' => b"abcdefghijklmnopqrstuvwxyz",
-        'A'..='Z' => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-        '0'..='9' => b"0123456789",
-        '!'..='~' => b"#$%&*+-/:;<=>?@~",
-        _ => return None,
-    };
-    let letter = kind.get((n * kind.len() as f32) as usize)?;
-    Some(char::from(*letter))
-}
-
-/// What `app` has turned into, the later the lighter: the thin lines it draws
-/// are lighter to begin with.
-fn block(app: &Cell, step: usize, fg: Color) -> Cell {
-    let line = app.symbol().starts_with(|c| ('─'..='╿').contains(&c));
-    let shades = if line { "▒░░" } else { "▓▒░" };
-    let mut cell = Cell::default();
-    cell.set_char(shades.chars().nth(step).unwrap_or(' '))
-        .set_fg(fg);
-    cell
 }
 
 /// What's under the full screen once it closes.
 struct Under {
     /// Down to the prompt's, if it's known.
     rows: Vec<Vec<Cell>>,
-    /// Which of them are. The rest are guesses: somewhere to put code.
-    known: Range<usize>,
     /// The prompt that this was typed at, if it can be told, which is what the
     /// shell will put there again.
     prompt: Vec<Cell>,
-    /// When the last of them is itself.
-    written: f32,
-}
-
-/// A letter under it, or a guess at one, and when its line is to be itself.
-struct Is<'a> {
-    cell: &'a Cell,
-    known: bool,
-    by: f32,
 }
 
 impl Under {
-    /// The letter here, if there is one. Lines are themselves one after
-    /// another down the screen.
-    fn cell(&self, x: usize, y: usize) -> Option<Is<'_>> {
-        let cell = self.rows.get(y)?.get(x)?;
+    /// The letter here, if there is one, and when the focus gets to it: along
+    /// each line from the left, one line after another down the screen, so
+    /// that it's at the end of the last at `WRITTEN`.
+    fn cell(&self, x: usize, y: usize) -> Option<(&Cell, f32)> {
+        let row = self.rows.get(y)?;
+        let cell = row.get(x).filter(|cell| cell.symbol() != " ")?;
         let below = (self.rows.len() - 1 - y) as f32;
-        let apart = (self.written - SETTLE - LATEST) / self.rows.len() as f32;
-        (cell.symbol() != " ").then_some(Is {
-            cell,
-            known: self.known.contains(&y),
-            by: self.written - below * apart.min(APART),
-        })
+        let before = WRITTEN - LINE;
+        // The first line begins once the rain's below it.
+        let apart = ((before - LINE - LATEST) / self.rows.len() as f32).min(APART);
+        let done = match below {
+            0.0 => WRITTEN,
+            _ => before - (below - 1.0) * apart,
+        };
+        let left = 1.0 - (x + 1) as f32 / row.len() as f32;
+        Some((cell, done - LINE * left))
     }
 
     /// What tmux says. None outside it.
@@ -580,23 +505,6 @@ impl Under {
             let typed: Vec<_> = std::env::args().collect();
             Under::of(rows, cursor, after, (width, height), &typed)
         })
-    }
-
-    /// Where all that's known is the row this was opened from: words down to
-    /// it, then `after`, then a prompt.
-    fn guessed(seed: u32, row: usize, after: &str, (width, height): (usize, usize)) -> Under {
-        let mut rows: Vec<_> = (0..row).map(|y| words(seed, y, width)).collect();
-        rows.extend(cells(after, width));
-        let up = (rows.len() + 1).saturating_sub(height);
-        rows.drain(..up);
-        let known = row.saturating_sub(up)..rows.len();
-        rows.push(vec![Cell::new("a"); PROMPT.min(width)]);
-        Under {
-            rows,
-            known,
-            prompt: Vec::new(),
-            written: GUESSED,
-        }
     }
 
     /// `rows` as tmux gives them, down to the cursor's, then `after`, moved up
@@ -630,33 +538,8 @@ impl Under {
                 *cell = Cell::default();
             }
         }
-        Under {
-            known: 0..rows.len(),
-            rows,
-            prompt,
-            written: WRITTEN,
-        }
+        Under { rows, prompt }
     }
-}
-
-/// Something as long as a line in a terminal might be: words, and a number
-/// here and there.
-fn words(seed: u32, y: usize, width: usize) -> Vec<Cell> {
-    let long = (width as f32 * (0.2 + 0.7 * chance(seed, 0, y, 8))) as usize;
-    let mut row = Vec::new();
-    while row.len() < long {
-        let x = row.len();
-        let letter = if chance(seed, x, y, 9) < 0.15 {
-            "0"
-        } else {
-            "a"
-        };
-        let word = 2 + (chance(seed, x, y, 8) * 8.0) as usize;
-        row.extend(vec![Cell::new(letter); word]);
-        row.push(Cell::default());
-    }
-    row.truncate(long);
-    row
 }
 
 /// The prompt at the start of this row, which ends with `typed`: the program,
@@ -784,7 +667,6 @@ mod tests {
     fn ink() -> Ink {
         Ink {
             accent: [80.0, 200.0, 120.0],
-            soft: SOFT,
             bright: [242.0, 255.0, 246.0],
             ground: [15.0, 18.0, 27.0],
         }
@@ -806,8 +688,14 @@ mod tests {
     /// On an app that says "a" all over, this many columns and rows of it.
     fn raining(seed: u32, (width, height): (usize, usize), under: Option<Under>) -> Rain {
         let all = ratatui::layout::Rect::new(0, 0, width as u16, height as u16);
-        let app = Buffer::filled(all, Cell::new("a"));
-        Rain::new(seed, height, Some(app), under, ink())
+        Rain {
+            seed,
+            height,
+            ends: if under.is_some() { RAIN } else { BARE },
+            app: Some(Buffer::filled(all, Cell::new("a"))),
+            under,
+            ink: ink(),
+        }
     }
 
     /// Each frame of the rain, for one of these many columns and rows.
@@ -831,36 +719,6 @@ mod tests {
     }
 
     #[test]
-    fn the_app_turns_green_and_then_to_blocks_ahead_of_the_rain() {
-        let soft = Color::Rgb(0x8F, 0xD6, 0xBD);
-        let mut rain = raining(5, (60, 30), None);
-        for y in 0..30 {
-            for x in 0..60 {
-                let gets_here = rain.arrives(x, y).0;
-                let before = |ms: f32| rain.cell(x, y, ms).filter(|_| ms < gets_here);
-                // All of it's green at once, before it's anything else.
-                if gets_here > 600.0 {
-                    let cell = before(100.0).expect("not green yet");
-                    assert_eq!((cell.symbol(), cell.fg), ("a", soft), "{x},{y}");
-                }
-                if gets_here > 100.0 {
-                    let last = before(gets_here - 1.0).expect("the app still");
-                    assert!("▓▒".contains(last.symbol()), "{last:?} at {x},{y}");
-                }
-                // And never goes back to letters.
-                let said = (0..gets_here as u16).filter_map(|ms| before(ms.into()));
-                let blocks: Vec<bool> = said.map(|cell| cell.symbol() != "a").collect();
-                assert!(blocks.is_sorted(), "a letter again at {x},{y}");
-            }
-        }
-        // Where it had nothing, nothing's drawn until the rain gets there.
-        rain.app = Some(Buffer::empty(rain.app.unwrap().area));
-        let gets_here = rain.arrives(9, 20).0;
-        assert_eq!(rain.cell(9, 20, gets_here - 1.0), None);
-        assert!(rain.cell(9, 20, gets_here + 1.0).is_some());
-    }
-
-    #[test]
     fn the_rain_leaves_what_is_under_the_app_and_none_of_the_app() {
         for seed in 0..20 {
             for size in [(1, 1), (3, 40), (50, 30), (120, 4)] {
@@ -872,95 +730,39 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_code_until_it_turns_into_itself_a_letter_at_a_time() {
-        let kind = |letter: &str| {
-            let letter = letter.chars().next().unwrap();
-            [
-                letter.is_ascii_lowercase(),
-                letter.is_ascii_uppercase(),
-                letter.is_ascii_digit(),
-                letter.is_ascii_punctuation(),
-            ]
-        };
-        let line = "me@mac ~ % LS -l /Users/ME 2024 ü";
-        let rows = [&[line; 28][..], &["$ transclip"]].concat().join("\n");
+    fn a_white_focus_goes_along_each_line_and_what_it_passes_comes_to_rest() {
+        let white = ink().lit(1.0);
+        let line = "me@mac:~%ls-l/Users/ME";
+        let rows = [&[line; 28][..], &["me@mac:~% transclip"]]
+            .concat()
+            .join("\n");
         let rain = raining(3, (40, 30), Some(under(&rows, 29, "", (40, 30))));
-        let rows = &rain.under.as_ref().unwrap().rows;
-        assert_eq!((rows.len(), said(&rows[29]).as_str()), (30, "$"));
-        let mut settled = Vec::new();
-        for (y, row) in rows.iter().enumerate() {
-            let mut when = Vec::new();
-            for (x, is) in row.iter().enumerate().filter(|(_, is)| is.symbol() != " ") {
-                let since = (rain.arrives(x, y).0 + FADE / 2.0) as u16;
-                let seen = (since..rain.ends as u16).filter_map(|ms| rain.cell(x, y, ms.into()));
-                let seen: Vec<String> = seen.map(|cell| cell.symbol().into()).collect();
-                assert!(!seen.iter().any(|s| s == " "), "blank at {x},{y}");
-                let wrong = seen.iter().rposition(|s| s != is.symbol());
-                let wrong = wrong.expect("never code");
-                assert!(wrong + 1 < seen.len(), "never itself at {x},{y}");
-                if is.symbol().is_ascii() {
-                    assert_eq!(kind(&seen[wrong]), kind(is.symbol()), "at {x},{y}");
-                }
-                when.push(since as f32 + wrong as f32);
+        let there = rain.under.as_ref().unwrap();
+        assert_eq!(said(&there.rows[29]), "me@mac:~%");
+        for (y, row) in there.rows.iter().enumerate() {
+            let is = said(row);
+            let mut last = 0.0;
+            for (x, is) in is.chars().enumerate().filter(|(_, is)| *is != ' ') {
+                let (_, when) = there.cell(x, y).unwrap();
+                assert!(when > last, "not from the left at {x},{y}");
+                last = when;
+                let at = |ms: f32| rain.cell(x, y, when + ms).unwrap();
+                // White as it gets there, and not just before or after.
+                assert_ne!(at(-1.0).fg, white, "{x},{y}");
+                assert_eq!(at(1.0).fg, white, "{x},{y}");
+                assert_ne!(at(FOCUS + 1.0).fg, white, "{x},{y}");
+                // A few more symbols, then itself for good.
+                let symbols: std::collections::HashSet<_> = (0..(FOCUS + REST) as u16)
+                    .map(|ms| at(ms.into()).symbol().to_string())
+                    .filter(|symbol| *symbol != is.to_string())
+                    .collect();
+                assert!(symbols.len() >= 2, "{symbols:?} at {x},{y}");
+                assert_eq!(at(FOCUS + REST + 1.0), row[x], "{x},{y}");
             }
-            when.sort_by(f32::total_cmp);
-            settled.push(when);
         }
-        // From the top down, each at the same speed, and the prompt last.
-        let right = |rows: std::ops::Range<usize>, ms: f32| {
-            let rows = settled[rows].concat();
-            rows.iter().filter(|when| **when < ms).count() as f32 / rows.len() as f32
-        };
-        for ms in [700.0, 800.0, 900.0, 1000.0, 1100.0] {
-            let (top, middle, foot) = (right(0..8, ms), right(10..18, ms), right(20..28, ms));
-            assert!(top > middle || top == 1.0, "{ms}: {top} {middle}");
-            assert!(middle > foot || middle == 0.0, "{ms}: {middle} {foot}");
-        }
-        assert!(right(0..1, FALL) > 0.9 && right(29..30, FALL) == 0.0);
-        assert!(right(0..29, WRITTEN - 20.0) == 1.0 && right(29..30, WRITTEN) == 1.0);
-        for row in &settled[..29] {
-            let took = row[row.len() - 1] - row[0];
-            // Code can happen to be right a moment early.
-            assert!((250.0..=SETTLE + CHANGES).contains(&took), "took {took}");
-        }
-    }
-
-    #[test]
-    fn where_it_is_not_known_there_is_code_down_to_the_prompt_until_it_closes() {
-        let size = (40, 20);
-        let rain = raining(7, size, Some(Under::guessed(7, 4, "✓ A video\n", size)));
-        let shows = |ms: f32| -> Vec<String> {
-            let row = |y| {
-                (0..40)
-                    .filter_map(|x| rain.cell(x, y, ms))
-                    .collect::<Vec<_>>()
-            };
-            (0..20).map(|y| said(&row(y))).collect()
-        };
-        let last = shows(rain.ends - 1.0);
-        assert!(last[..4].iter().all(|row| row.len() > 5), "{last:?}");
-        // What's about to be printed is known, but not the prompt.
-        assert_eq!(last[4], "✓ A video");
-        assert_eq!(last[5].chars().count(), PROMPT);
-        assert!(last[6..].iter().all(String::is_empty), "{last:?}");
-        assert_eq!(rain.under.as_ref().unwrap().prompt, []);
-        // By then it's mostly letters, but it never looks finished: it goes on
-        // changing, with some code in it.
-        let before = shows(rain.ends - 1.0 - CHANGES);
-        for y in [0, 1, 2, 3, 5] {
-            assert_ne!(last[y], before[y]);
-        }
-        let all = last[..4].concat() + &last[5];
-        let code = all.chars().filter(|c| !c.is_ascii()).count() as f32;
-        let part = code / all.chars().count() as f32;
-        assert!((0.05..0.3).contains(&part), "{part}: {last:?}");
-        // Opened from the last row, what's printed moves it all up.
-        let under = Under::guessed(7, 19, "a\nb\n", size);
-        assert_eq!(under.rows.len(), 20);
-        assert_eq!(
-            (said(&under.rows[17]), said(&under.rows[18])),
-            ("a".into(), "b".into())
-        );
+        // The prompt's is the last, once the line before it is passed.
+        let when = |x, y| there.cell(x, y).unwrap().1;
+        assert!(when(0, 29) >= when(18, 28));
     }
 
     #[test]
@@ -1015,8 +817,8 @@ mod tests {
             .collect();
         assert_eq!(rows, ["$ transclip", "a", "b", "$"]);
         // The prompt is the last of it, written no slower than the rest.
-        let written = |y, x| there.cell(x, y).unwrap().by;
-        assert_eq!(written(3, 0), WRITTEN);
+        let written = |y, x| there.cell(x, y).unwrap().1;
+        assert_eq!(written(3, 0), WRITTEN - LINE / 2.0);
         assert!(written(3, 0) > written(2, 0));
     }
 

@@ -18,12 +18,12 @@ use std::sync::{Mutex, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::cursor::{Hide, MoveToColumn, Show, position};
+use ratatui::crossterm::cursor::{Hide, MoveToColumn, Show};
 #[cfg(not(windows))]
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size};
+use ratatui::crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use ratatui::{DefaultTerminal, Frame};
 
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -39,8 +39,6 @@ static SCREEN_UP: AtomicBool = AtomicBool::new(false);
 /// stopping from then until the exit, so a frame can't land on the
 /// terminal after it's been put back.
 static SCREEN: Mutex<()> = Mutex::new(());
-/// Where the full screen was opened from (see `row_now`).
-static OPENED_FROM: Mutex<Option<Row>> = Mutex::new(None);
 /// What was last drawn on the full screen.
 static DRAWN: Mutex<Option<Buffer>> = Mutex::new(None);
 /// Whether the row the prompt goes on is being drawn on, after the full
@@ -427,7 +425,6 @@ pub fn stop_on(event: &str) {
 pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
     on_screen(|| {
         SCREEN_UP.store(true, Ordering::SeqCst);
-        *OPENED_FROM.lock().unwrap_or_else(PoisonError::into_inner) = row_now();
         let hook = std::panic::take_hook();
         let terminal = ratatui::try_init();
         std::panic::set_hook(Box::new(move |info| {
@@ -456,39 +453,6 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
         }
         terminal.map(ManuallyDrop::new)
     })
-}
-
-/// A row of the terminal, counted from 0, while it's this many columns and
-/// rows.
-#[derive(Clone, Copy)]
-pub struct Row {
-    pub y: u16,
-    pub of: (u16, u16),
-}
-
-/// The row the cursor's on, which is where the shell will put its next prompt,
-/// or what's printed before that will start. It has to be asked before the
-/// full screen opens, which waits for the answer: so only a terminal that's
-/// quick to answer is asked, with nothing typed waiting.
-fn row_now() -> Option<Row> {
-    // tmux says when it's wanted, with what's there. Windows' consoles don't
-    // need to: nothing's drawn there as it closes.
-    if cfg!(windows) || std::env::var_os("TMUX").is_some() {
-        return None;
-    }
-    enable_raw_mode().ok()?;
-    if crossterm_poll_now() || !crate::look::find_out_if_dark() {
-        return None;
-    }
-    let (_, y) = position().ok()?;
-    let of = size().ok()?;
-    Some(Row { y, of })
-}
-
-/// The row the full screen was opened from, if it's known.
-pub fn opened_from() -> Option<Row> {
-    let row = OPENED_FROM.lock().unwrap_or_else(PoisonError::into_inner);
-    *row
 }
 
 /// Close the full screen.
