@@ -339,6 +339,10 @@ impl Falling {
             let written = |row: &Vec<Cell>| row.iter().any(|cell| cell.symbol() != " ");
             let lowest = rows.iter().rposition(written).unwrap_or(0);
             falling.land(lowest, gone);
+        } else {
+            // The last of it is too faint to see, so the terminal is back while
+            // it's still leaving, not after a moment with nothing there.
+            falling.ends = gone - falling.at(Tail) * 0.4;
         }
         falling
     }
@@ -925,6 +929,25 @@ mod tests {
             for letter in [code(7, x, 0, 0), japanese(7, x, 0, 0)] {
                 assert_eq!(Span::raw(letter.to_string()).width(), 1);
             }
+        }
+    }
+
+    /// Else there's a moment with nothing to see before the terminal's back.
+    #[test]
+    fn where_nothing_is_known_it_ends_with_rain_still_at_the_bottom() {
+        for (w, h) in [(59, 55), (59, 30), (84, 26), (200, 60)] {
+            let app = Buffer::with_lines((0..h).map(|_| "x".repeat(w)));
+            let falling = Falling::new((9, Dials::default(), INK), (w, h), Some(app), None);
+            let left = |y| {
+                let seen = |x: &usize| {
+                    let cell = falling.cell(*x, y, falling.ends() - 1.0);
+                    cell.is_none_or(|cell| cell.symbol() != " ")
+                };
+                (0..w).filter(seen).count()
+            };
+            assert!(left(h - 1) > w / 3, "{w}x{h}: {} left", left(h - 1));
+            // It has left the rest.
+            assert_eq!((0..h / 2).map(left).sum::<usize>(), 0, "{w}x{h}");
         }
     }
 }
