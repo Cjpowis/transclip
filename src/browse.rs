@@ -490,7 +490,7 @@ impl Browse {
                 self.finish_deleting(history);
             }
             let cursor = self.field.blink();
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f, history, cursor)))?;
+            cleanup::draw(terminal, |f| self.draw(f, history, cursor))?;
             let event = match self.next.pop_front() {
                 Some(event) => event,
                 None if event::poll(Duration::from_millis(200))? => event::read()?,

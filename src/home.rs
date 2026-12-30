@@ -285,7 +285,7 @@ impl Home {
         self.drop_what_was_for_a_video();
         loop {
             let cursor = self.field.blink();
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f, cursor)))?;
+            cleanup::draw(terminal, |f| self.draw(f, cursor))?;
             let event = match self.next.take() {
                 Some(event) => event,
                 None if event::poll(Duration::from_millis(250))? => event::read()?,

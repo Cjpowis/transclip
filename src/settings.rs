@@ -3,11 +3,13 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::Result;
 
 use crate::icons::{self, Icons};
 use crate::look;
+use crate::rain::{Dial, Dials, Rain};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -46,6 +48,8 @@ pub struct Settings {
     /// Whether to remember the podcasts that are used. None: it hasn't been
     /// asked, so no.
     pub remember: Option<bool>,
+    /// As Transclip is left.
+    pub rain: Rain,
 }
 
 impl Default for Settings {
@@ -70,6 +74,7 @@ impl Default for Settings {
             sort: 0,
             seen: String::new(),
             remember: None,
+            rain: Rain::default(),
         }
     }
 }
@@ -117,6 +122,8 @@ pub enum Item {
     Colours,
     Accent,
     Time,
+    Rain,
+    RainSpeed,
     Copy,
     Stamps,
     SaveTo,
@@ -133,7 +140,7 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; if cfg!(windows) { 21 } else { 23 }] = [
+    pub const ALL: [Item; if cfg!(windows) { 21 } else { 25 }] = [
         Item::SpaceBetween,
         Item::PinLabel,
         Item::PinsMost,
@@ -144,6 +151,11 @@ impl Item {
         Item::Colours,
         Item::Accent,
         Item::Time,
+        // It doesn't rain on Windows (see `leaving`).
+        #[cfg(not(windows))]
+        Item::Rain,
+        #[cfg(not(windows))]
+        Item::RainSpeed,
         Item::Copy,
         Item::Stamps,
         Item::SaveTo,
@@ -170,7 +182,12 @@ impl Item {
             | Item::Shown
             | Item::Gap
             | Item::Overview => Some("Front screen"),
-            Item::Icons | Item::Colours | Item::Accent | Item::Time => Some("Look"),
+            Item::Icons
+            | Item::Colours
+            | Item::Accent
+            | Item::Time
+            | Item::Rain
+            | Item::RainSpeed => Some("Look"),
             Item::Copy | Item::Stamps | Item::SaveTo | Item::Here | Item::Podcasts => {
                 Some("Transcripts")
             }
@@ -197,6 +214,8 @@ impl Item {
             Item::Colours => "Colours",
             Item::Accent => "Accent colour",
             Item::Time => "Time",
+            Item::Rain => "Rain on exit",
+            Item::RainSpeed => "Rain speed",
             Item::Copy => "Copy when done",
             Item::Stamps => "Timestamps",
             Item::SaveTo => "Also save a text file",
@@ -254,6 +273,9 @@ impl Settings {
                 w[..1].to_uppercase() + &w[1..]
             }
             Item::Time => if self.clock24 { "24-hour" } else { "12-hour" }.into(),
+            Item::Rain if !self.rain.on => "Off".into(),
+            Item::Rain => format!("On · {}", self.rain.name().unwrap_or("Not saved")),
+            Item::RainSpeed => self.rain.dials().says(Dial::Speed),
             Item::Copy => on(self.copy),
             Item::Stamps => ["Off", "Paragraphs", "Sentences"][self.stamps.min(2) as usize].into(),
             Item::SaveTo => {
@@ -297,6 +319,8 @@ impl Settings {
             Item::Colours => self.colours = along(&[0, 1, 2], self.colours, forward),
             Item::Accent => self.accent = along(&Accent::ALL, self.accent, forward),
             Item::Time => self.clock24 = !self.clock24,
+            Item::Rain => self.rain.on = !self.rain.on,
+            Item::RainSpeed => self.rain.turn(Dial::Speed, forward),
             Item::Copy => self.copy = !self.copy,
             Item::Stamps => self.stamps = along(&[0, 1, 2], self.stamps, forward),
             Item::SaveTo => self.save_to = along(&[0, 1, 2, 3], self.save_to, forward),
@@ -326,6 +350,8 @@ impl Settings {
             Item::Colours => self.colours = d.colours,
             Item::Accent => self.accent = d.accent,
             Item::Time => self.clock24 = d.clock24,
+            Item::Rain => self.rain.restore(),
+            Item::RainSpeed => self.rain.reset(Dial::Speed),
             Item::Copy => self.copy = d.copy,
             Item::Stamps => self.stamps = d.stamps,
             Item::SaveTo => self.save_to = d.save_to,
@@ -339,12 +365,15 @@ impl Settings {
             | Item::OlderCopies
             | Item::SpeechModel => {}
             // What's been seen, and how History's sorted, aren't settings.
-            // Nor is what's kept, which has its own way to be deleted.
+            // Nor is what's kept, which has its own way to be deleted, as the
+            // rain's profiles do.
             Item::Restore => {
+                self.rain.restore();
                 *self = Settings {
                     sort: self.sort,
                     seen: self.seen.clone(),
                     remember: self.remember,
+                    rain: self.rain.clone(),
                     ..d
                 }
             }
@@ -357,6 +386,8 @@ impl Settings {
         COPY.store(self.copy, Ordering::Relaxed);
         STAMPS.store(self.stamps, Ordering::Relaxed);
         HERE.store(self.here, Ordering::Relaxed);
+        let dials = self.rain.on.then(|| self.rain.dials());
+        *RAIN.lock().unwrap_or_else(PoisonError::into_inner) = dials;
     }
 
     /// Just the colours and the clock: how it looks, and nothing it does.
@@ -383,6 +414,7 @@ impl Settings {
         let Ok(kept) = std::fs::read_to_string(path) else {
             return s;
         };
+        s.rain = Rain::read(&kept);
         for line in kept.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -482,6 +514,7 @@ impl Settings {
                 "remember_podcasts",
             ]
             .contains(&s)
+                || Rain::KEYS.contains(&s)
         };
         // A file that's there but can't be read isn't replaced: what else is
         // in it would be lost.
@@ -526,6 +559,7 @@ impl Settings {
             format!("seen = {}", self.seen),
             format!("remember_podcasts = {}", self.remember.map_or("ask", onoff)),
         ]);
+        lines.extend(self.rain.lines());
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
@@ -544,6 +578,12 @@ pub fn copy_when_done() -> bool {
 
 static STAMPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static HERE: AtomicBool = AtomicBool::new(false);
+static RAIN: Mutex<Option<Dials>> = Mutex::new(None);
+
+/// How it's to rain as Transclip is left, if it is to.
+pub fn rain() -> Option<Dials> {
+    RAIN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// Timestamps in copied text: 0 none, 1 each paragraph, 2 each sentence.
 pub fn stamps() -> u8 {
@@ -581,6 +621,10 @@ mod tests {
 
     /// Every setting changed from how it starts.
     fn changed() -> Settings {
+        let mut rain = Rain::default();
+        rain.turn(crate::rain::Dial::Fall, true);
+        rain.save("Mine").unwrap();
+        rain.on = false;
         Settings {
             icons: Icons::Badges,
             spaced: false,
@@ -601,6 +645,7 @@ mod tests {
             sort: 7,
             seen: "layout-1".into(),
             remember: Some(true),
+            rain,
         }
     }
 
@@ -642,8 +687,12 @@ mod tests {
         assert_eq!(text.matches("icons =").count(), 1, "{text}");
 
         // Written again, nothing doubles up.
-        Settings::default().write(&path).unwrap();
-        assert_eq!(Settings::read(&path), Settings::default());
+        let as_it_starts = Settings {
+            rain: changed().rain,
+            ..Settings::default()
+        };
+        as_it_starts.write(&path).unwrap();
+        assert_eq!(Settings::read(&path), as_it_starts);
         let again = std::fs::read_to_string(&path).unwrap();
         assert_eq!(again.lines().count(), text.lines().count(), "{again}");
     }
@@ -741,6 +790,10 @@ mod tests {
     fn restore_keeps_the_sort_and_whats_new() {
         let mut s = changed();
         s.reset(Item::Restore);
+        // The rain's as it starts, and its profiles are still there.
+        assert!(s.rain.on && s.rain.has("Mine"));
+        assert_eq!(s.rain.dials(), Dials::default());
+        s.rain = Rain::default();
         assert_eq!(
             s,
             Settings {

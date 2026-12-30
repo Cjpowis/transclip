@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.1 (unreleased)
+
+- **Transclip rains away when you quit.** Green Japanese characters fall down
+  the screen, the app turns into green symbols and is washed away, and you're
+  back at your prompt. It takes about two and a quarter seconds, and pressing
+  any key skips it: what you type goes to your shell.
+  - In tmux, the rain leaves faded green blocks of changing Japanese characters
+    where the words under Transclip are. Shots of code run down onto them and
+    land your own text a letter at a time, in no order, with the end of your
+    prompt the last. Other terminals don't let an app see what's under it, so
+    there it comes back all at once when the rain stops.
+  - Not when something went wrong, or when you stop a video that's still being
+    worked on: those close at once, as before. Not on Windows yet.
+- **Rain on exit has a page of its own in Options.** Turn it off or on, change
+  any of 26 things about it, press `p` to play it there, and save what you've
+  made as a profile with a name. Default is always there to go back to. Rain
+  speed is in Options itself.
+
 ## 0.7.0 (28 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as

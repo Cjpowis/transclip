@@ -17,7 +17,7 @@ use crate::look::{self, AMBER, ENTER, INK, LINK, MUTED, boxed, capped, green, ke
 use crate::settings::{Item, Settings};
 use crate::text;
 use crate::typing::{self, typed};
-use crate::{cleanup, platform, sources, viewer};
+use crate::{cleanup, leaving, platform, rain_page, sources, viewer};
 
 /// What's known beside the settings, for Your data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,6 +115,8 @@ pub struct Options {
     done: Option<String>,
     /// Podcast sources is to be opened.
     opening: bool,
+    /// Rain on exit is to be.
+    opening_rain: bool,
 }
 
 /// The preview's height inside its box, at most.
@@ -141,6 +143,7 @@ impl Options {
             step: None,
             done: None,
             opening: false,
+            opening_rain: false,
         }
     }
 
@@ -148,7 +151,7 @@ impl Options {
     pub fn ask(&mut self, terminal: &mut DefaultTerminal, sources: Sources) -> Result<Left> {
         let mut waiting: VecDeque<(Event, bool)> = VecDeque::new();
         loop {
-            cleanup::on_screen(|| terminal.draw(|f| self.draw(f)))?;
+            cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
                 if event::poll(Duration::from_millis(250))? {
                     let first = event::read()?;
@@ -158,6 +161,12 @@ impl Options {
             };
             if let Some(left) = self.take(event, alone) {
                 return Ok(left);
+            }
+            if std::mem::take(&mut self.opening_rain) {
+                let rain = &mut self.settings.rain;
+                if rain_page::Page::new(rain, leaving::sees_under()).ask(terminal)? {
+                    return Ok(self.left(false));
+                }
             }
             if std::mem::take(&mut self.opening) {
                 // What that page shows is what's kept, so a "no" said here comes
@@ -264,6 +273,7 @@ impl Options {
             (KeyCode::Enter, _) => match item {
                 Item::Restore => self.settings.reset(item),
                 Item::Podcasts => self.opening = true,
+                Item::Rain => self.opening_rain = true,
                 Item::DeleteAll if self.count > 0 && !self.asks.delete_all => {
                     self.step = Some(Step::AllSure)
                 }
@@ -430,6 +440,7 @@ impl Options {
             (None, Item::PinLabel) => vec![("↑↓", "Choose"), ("a–z", "Type")],
             (None, Item::Restore) => vec![("↑↓", "Choose"), (ENTER, "Restore")],
             (None, Item::Podcasts) => vec![("↑↓", "Choose"), (ENTER, "Open")],
+            (None, Item::Rain) => vec![("←→", "On/off"), (ENTER, "Open")],
             (None, Item::DeleteAll) => vec![("↑↓", "Choose"), (ENTER, "Delete all…")],
             (None, Item::OlderCopies | Item::SpeechModel) => {
                 vec![("↑↓", "Choose"), (ENTER, "Delete")]
@@ -495,6 +506,7 @@ impl Options {
                 Some("Transcripts") if self.item() != Item::Podcasts => self.copied(width),
                 Some("Transcripts") => self.about(width),
                 Some("Your data") => self.about(width),
+                _ if matches!(self.item(), Item::Rain | Item::RainSpeed) => self.about(width),
                 _ => {
                     let mut home = Home::new();
                     home.set_settings(self.settings.clone());
@@ -726,6 +738,14 @@ impl Options {
                         "Keep a list of the podcasts you use, and where each one publishes its transcripts.".into(),
                         "It's separate from History. Podcasts you add yourself are always kept.",
                     ),
+                    Item::Rain => (
+                        "Green code rains Transclip away as you leave it.".into(),
+                        "Open this to change how it looks, play it, and save profiles of your own.",
+                    ),
+                    Item::RainSpeed => (
+                        "How fast it rains as you leave. Higher is faster.".into(),
+                        "To see it, open Rain on exit and press p.",
+                    ),
                     Item::Undo => (
                         "How long you can bring back what you've just deleted in History.".into(),
                         "Leaving History before then finishes deleting it.",
@@ -829,7 +849,11 @@ impl Options {
             );
         }
         let name_style = if chosen { picked() } else { look::text() };
-        let value = self.value(item);
+        let mut value = self.value(item);
+        if item == Item::Rain {
+            // A profile's name can be long, on a phone.
+            value = look::cut(&value, width.saturating_sub(item.name().len() + 16));
+        }
         let right: Vec<Span<'static>> = match (item, chosen) {
             (Item::PinLabel, true) => vec![
                 Span::styled(value, picked()),
@@ -842,7 +866,7 @@ impl Options {
                 Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
                 Span::styled(format!("{ENTER} Delete"), picked()),
             ],
-            (Item::Podcasts, true) => vec![
+            (Item::Podcasts | Item::Rain, true) => vec![
                 Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
                 Span::styled(format!("{ENTER} Open"), picked()),
             ],
@@ -867,7 +891,7 @@ impl Options {
 }
 
 /// The row's spans, with a soft band right across behind them if chosen.
-fn banded(spans: Vec<Span<'static>>, chosen: bool, width: usize) -> Line<'static> {
+pub fn banded(spans: Vec<Span<'static>>, chosen: bool, width: usize) -> Line<'static> {
     if !chosen {
         return Line::from(spans);
     }
@@ -882,12 +906,12 @@ fn banded(spans: Vec<Span<'static>>, chosen: bool, width: usize) -> Line<'static
     )
 }
 
-fn picked() -> Style {
+pub fn picked() -> Style {
     Style::new().fg(green()).add_modifier(Modifier::BOLD)
 }
 
 /// A section's name, and a line from it to the end.
-fn heading(name: &str, width: usize) -> Line<'static> {
+pub fn heading(name: &str, width: usize) -> Line<'static> {
     let quiet = Style::new().fg(look::quiet());
     Line::from(vec![
         Span::raw("  "),
@@ -1207,6 +1231,43 @@ mod tests {
         assert_eq!(o.step, None);
         go_to(&mut o, Item::KeepHistory);
         assert!(screen(&o, 80, 44).contains("0 transcripts kept"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_rain_is_turned_off_and_its_page_opened() {
+        let mut o = options();
+        go_to(&mut o, Item::Rain);
+        let shown = screen(&o, 80, 45);
+        assert!(shown.contains("On · Default  ⏎ Open"), "{shown}");
+        assert!(shown.contains("Green code rains Transclip away"), "{shown}");
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::Rain), "Off");
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!(o.value(Item::Rain), "On · Default");
+        press(&mut o, KeyCode::Enter);
+        assert!(o.opening_rain);
+        // Said whole on a phone, however long the profile's name.
+        o.settings.rain.turn(crate::rain::Dial::Up, true);
+        o.settings.rain.save("My very long storm of it").unwrap();
+        assert!(screen(&o, 43, 30).contains("…  ⏎ Open"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn how_fast_it_rains_is_changed_here_too() {
+        let mut o = options();
+        go_to(&mut o, Item::RainSpeed);
+        let shown = screen(&o, 43, 30);
+        assert!(shown.contains("‹  105%  ›"), "{shown}");
+        assert!(shown.contains("Higher is faster."), "{shown}");
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::RainSpeed), "110%");
+        let speed = |o: &Options| o.settings.rain.dials().at(crate::rain::Dial::Speed);
+        assert_eq!(speed(&o), 110.0);
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!(speed(&o), 105.0);
+        assert_eq!(o.value(Item::Rain), "On · Default");
     }
 
     /// Letters are typed into the label, r with them; elsewhere r resets.

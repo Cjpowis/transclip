@@ -64,6 +64,9 @@ pub struct Run {
     pub copies: bool,
     /// It's over SSH, so copying is through the terminal.
     pub over_ssh: bool,
+    /// Watch it leave to the end, rather than type something, which cuts the
+    /// rain short.
+    pub watches: bool,
     /// The time zone it's in, if not this computer's.
     pub zone: Option<&'static str>,
 }
@@ -122,6 +125,7 @@ impl Run {
             bin,
             copies: false,
             over_ssh: false,
+            watches: false,
             zone: None,
         }
     }
@@ -202,6 +206,20 @@ impl Run {
     pub fn send(&mut self, keys: &str) {
         let terminal = self.terminal.as_mut().unwrap();
         terminal.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Make its window this many columns and rows.
+    pub fn resize(&self, columns: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let terminal = self.terminal.as_ref().unwrap().as_raw_fd();
+        // SAFETY: it's given the size it reads.
+        let done = unsafe { libc::ioctl(terminal, libc::TIOCSWINSZ, &raw const size) };
+        assert_eq!(done, 0);
     }
 
     /// As a terminal pastes it, in one piece with marks round it.
@@ -298,8 +316,14 @@ impl Run {
     /// Wait for it to end. Returns the code it ended with, and what it wrote.
     pub fn ends(&mut self) -> (Option<i32>, String) {
         let start = Instant::now();
+        let mut typed = self.watches;
         loop {
             self.read();
+            // The first thing it does as it leaves is stop the mouse.
+            if !typed && String::from_utf8_lossy(&self.written).contains("\x1b[?1003l") {
+                typed = true;
+                let _ = self.terminal.as_mut().map(|t| t.write_all(b" "));
+            }
             if let Some(status) = self.program().try_wait().unwrap() {
                 self.read();
                 self.not_raw();

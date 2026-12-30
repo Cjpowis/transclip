@@ -17,12 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::cursor::Show;
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::cursor::{Hide, MoveToColumn, Show};
 #[cfg(not(windows))]
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+use ratatui::{DefaultTerminal, Frame};
 
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Set once stopping has begun.
@@ -37,6 +39,11 @@ static SCREEN_UP: AtomicBool = AtomicBool::new(false);
 /// stopping from then until the exit, so a frame can't land on the
 /// terminal after it's been put back.
 static SCREEN: Mutex<()> = Mutex::new(());
+/// What was last drawn on the full screen.
+static DRAWN: Mutex<Option<Buffer>> = Mutex::new(None);
+/// Whether the row the prompt goes on is being drawn on, after the full
+/// screen has closed, so stopping knows to put that row back.
+static ROW_TAKEN: AtomicBool = AtomicBool::new(false);
 /// What can't be taken back once it's done: a copy, a transcript printed, a
 /// file saved, an entry in the history. None starts once stopping has begun.
 static OUTPUT: Gate = Gate {
@@ -421,7 +428,12 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
         let hook = std::panic::take_hook();
         let terminal = ratatui::try_init();
         std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
+            // Not both: closing the screen again would move the cursor.
+            if ROW_TAKEN.load(Ordering::SeqCst) {
+                put_row_back(false);
+            } else {
+                restore_terminal();
+            }
             hook(info);
         }));
         if terminal.is_ok() {
@@ -430,12 +442,7 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
             if !crossterm_poll_now() {
                 crate::look::find_out_if_dark();
             }
-            let _ = execute!(stdout(), EnableMouseCapture);
-            // So that a pasted block arrives whole, as one thing. Not on
-            // Windows: the marks a terminal puts round it would arrive as key
-            // presses there, Esc first.
-            #[cfg(not(windows))]
-            let _ = execute!(stdout(), EnableBracketedPaste);
+            listen_again();
         } else {
             put_screen_away();
         }
@@ -451,6 +458,54 @@ pub fn close_screen() {
 fn put_screen_away() {
     if SCREEN_UP.swap(false, Ordering::SeqCst) {
         restore_terminal();
+    }
+}
+
+/// Have the terminal stop telling of the mouse, and hide the cursor, while the
+/// screen is still up but nothing's read any more.
+pub fn stop_listening() {
+    #[cfg(not(windows))]
+    let _ = execute!(stdout(), DisableBracketedPaste);
+    let _ = execute!(stdout(), DisableMouseCapture, Hide);
+}
+
+/// Have it tell of the mouse and of pasting again, after `stop_listening`.
+pub fn listen_again() {
+    let _ = execute!(stdout(), EnableMouseCapture);
+    // So that a pasted block arrives whole, as one thing. Not on Windows: the
+    // marks a terminal puts round it would arrive as key presses there, Esc
+    // first.
+    #[cfg(not(windows))]
+    let _ = execute!(stdout(), EnableBracketedPaste);
+}
+
+/// Once the full screen has closed: take the row the cursor's on, to draw on
+/// it. What's typed isn't shown there meanwhile. Whether it could be.
+pub fn take_row() -> bool {
+    on_screen(|| {
+        ROW_TAKEN.store(true, Ordering::SeqCst);
+        let taken = enable_raw_mode().and_then(|()| execute!(stdout(), Hide));
+        if taken.is_err() {
+            put_row_back(false);
+        }
+        taken.is_ok()
+    })
+}
+
+/// Give it back for the shell, with the cursor at its start, emptied unless
+/// what's on it `stays`.
+pub fn give_row_back(stays: bool) {
+    on_screen(|| put_row_back(stays));
+}
+
+fn put_row_back(stays: bool) {
+    if ROW_TAKEN.swap(false, Ordering::SeqCst) {
+        let _ = execute!(stdout(), MoveToColumn(0));
+        if !stays {
+            let _ = execute!(stdout(), Clear(ClearType::UntilNewLine));
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout(), Show);
     }
 }
 
@@ -474,6 +529,21 @@ fn crossterm_poll_now() -> bool {
 pub fn on_screen<R>(f: impl FnOnce() -> R) -> R {
     let _turn = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
     f()
+}
+
+/// Draw on the full screen, keeping a copy of what's drawn for `last_drawn`.
+pub fn draw(terminal: &mut DefaultTerminal, f: impl FnOnce(&mut Frame)) -> std::io::Result<()> {
+    on_screen(|| {
+        let drawn = terminal.draw(f)?.buffer.clone();
+        *DRAWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(drawn);
+        Ok(())
+    })
+}
+
+/// What's on the full screen, once.
+pub fn last_drawn() -> Option<Buffer> {
+    let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    drawn.take()
 }
 
 /// Stop now: put the terminal back if the full screen is up, stop yt-dlp,
@@ -502,6 +572,7 @@ pub fn stop_after(first: impl FnOnce()) -> ! {
     // Wait for a frame being drawn to finish, then draw no more.
     let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
     put_screen_away();
+    put_row_back(false);
     // On the live screen Ctrl-C and q arrive as key presses, and a signal
     // from elsewhere reaches only this program, so pass it on.
     let asked = Instant::now();

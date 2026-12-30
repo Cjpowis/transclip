@@ -236,8 +236,8 @@ make it.
 - **Look:** the site icons (YouTube's and Facebook's logos and a podcast one,
   which need a font with icons such as a Nerd Font; a red ▶, a blue f and a
   purple ♪, the default; or none),
-  colours (ask the terminal, dark or light), the accent colour, and a 24- or
-  12-hour clock.
+  colours (ask the terminal, dark or light), the accent colour, a 24- or
+  12-hour clock, Rain on exit, and Rain speed.
 - **Transcripts:** copy as soon as it's ready or only with `c`, timestamps by
   paragraph or by sentence, also save a text file to Downloads, Desktop or
   Documents, where the words come from (captions first, or always your Mac),
@@ -247,6 +247,16 @@ make it.
   capitals), tidy up transcripts older than 30 days, 3 months or a year
   (pinned ones stay; it asks before deleting any), delete older copies, and
   delete the speech model.
+
+**Rain on exit** is the green code that washes Transclip away as you quit. It's
+green whatever your accent colour, and Rain speed is how fast it goes.
+`←` `→` turn it off or on, and `⏎` opens its own page: how fast it falls, how
+the letters land, how bright it all is, and so on. `p` plays it there. To keep
+what you've made, choose Save as a profile and give it a name; `←` `→` on
+Profile go through the ones you have, and you can rename or delete them.
+Default always stays as it is. Letters only land inside tmux, as other
+terminals don't say what's under Transclip: there it's the rain, and then a
+moment of code where your prompt will be. It isn't on Windows yet.
 
 These are for Transclip on screen only: `--print`, and output to a pipe or a
 file, stay as they were. Whether History is kept and podcasts are remembered

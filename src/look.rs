@@ -44,9 +44,9 @@ const FAINT: Color = Color::Rgb(95, 103, 121);
 /// The way on to the rest of something.
 pub const LINK: Color = Color::Rgb(111, 150, 144);
 
-/// Whether the terminal is known to be dark, for the colours that only read
-/// well on one. Not known means not.
-static DARK: OnceLock<bool> = OnceLock::new();
+/// Whether the terminal is dark, for the colours that only read well on one.
+/// None if it didn't say.
+static DARK: OnceLock<Option<bool>> = OnceLock::new();
 
 /// Ask the terminal, once, whether it's dark. Its answer comes back as if
 /// typed, and is read past anything typed before it, which would be lost:
@@ -59,11 +59,11 @@ pub fn find_out_if_dark() {
         let screen = std::env::var_os("STY").is_some()
             || (term.starts_with("screen") && std::env::var_os("TMUX").is_none());
         let ask = terminal_colorsaurus::QueryOptions::default();
-        !screen
-            && matches!(
-                terminal_colorsaurus::theme_mode(ask),
-                Ok(terminal_colorsaurus::ThemeMode::Dark)
-            )
+        if screen {
+            return None;
+        }
+        let theme = terminal_colorsaurus::theme_mode(ask).ok()?;
+        Some(theme == terminal_colorsaurus::ThemeMode::Dark)
     });
 }
 
@@ -75,11 +75,21 @@ pub fn set_colours(how: u8) {
     COLOURS.store(how, Ordering::Relaxed);
 }
 
+/// Whether it's known to be dark. Not known means not.
 pub fn dark() -> bool {
+    is_dark() == Some(true)
+}
+
+/// Whether it's known to be light. Not known means not.
+pub fn light() -> bool {
+    is_dark() == Some(false)
+}
+
+fn is_dark() -> Option<bool> {
     match COLOURS.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => DARK.get().copied().unwrap_or(false),
+        1 => Some(true),
+        2 => Some(false),
+        _ => DARK.get().copied().flatten(),
     }
 }
 
