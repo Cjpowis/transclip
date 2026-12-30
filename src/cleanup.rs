@@ -442,12 +442,7 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
             if !crossterm_poll_now() {
                 crate::look::find_out_if_dark();
             }
-            let _ = execute!(stdout(), EnableMouseCapture);
-            // So that a pasted block arrives whole, as one thing. Not on
-            // Windows: the marks a terminal puts round it would arrive as key
-            // presses there, Esc first.
-            #[cfg(not(windows))]
-            let _ = execute!(stdout(), EnableBracketedPaste);
+            listen_again();
         } else {
             put_screen_away();
         }
@@ -472,6 +467,16 @@ pub fn stop_listening() {
     #[cfg(not(windows))]
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture, Hide);
+}
+
+/// Have it tell of the mouse and of pasting again, after `stop_listening`.
+pub fn listen_again() {
+    let _ = execute!(stdout(), EnableMouseCapture);
+    // So that a pasted block arrives whole, as one thing. Not on Windows: the
+    // marks a terminal puts round it would arrive as key presses there, Esc
+    // first.
+    #[cfg(not(windows))]
+    let _ = execute!(stdout(), EnableBracketedPaste);
 }
 
 /// Once the full screen has closed: take the row the cursor's on, to draw on

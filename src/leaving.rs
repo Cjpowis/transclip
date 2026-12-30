@@ -1,10 +1,8 @@
-//! Leaving: green code rains down the full screen. The app turns into green
-//! symbols just behind it, from the top, and is washed away.
+//! Leaving: green code rains down the full screen and washes the app away, as
+//! chosen in Options (see `rain`, and `falling` for what's drawn).
 //!
-//! In tmux, which can say what's under the full screen, that's written out
-//! down the screen as it rains, and the shell's prompt is the last line of it.
-//! A white focus goes along each line from the left, and what it passes is a
-//! few more symbols before it comes to rest on the letter.
+//! In tmux, which can say what's under the full screen, that's put together as
+//! it rains, and the shell's prompt is the last of it.
 //! Other terminals keep what's under it to themselves, so there the rain
 //! leaves nothing, and it's back all at once when the full screen closes, with
 //! a moment of code where the prompt is about to be.
@@ -22,43 +20,23 @@ use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::backend::{Backend, IntoCrossterm};
-use ratatui::buffer::{Buffer, Cell};
+use ratatui::buffer::Cell;
 use ratatui::crossterm::cursor::{MoveTo, MoveToColumn};
-use ratatui::crossterm::queue;
 use ratatui::crossterm::style::{ContentStyle, PrintStyledContent};
 use ratatui::crossterm::terminal::{Clear, ClearType, size};
+use ratatui::crossterm::{event, queue};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-use crate::{cleanup, look};
-
-/// In milliseconds: the last column of code starts, the code reaches the
-/// bottom, the last line under it is written, and it closes. With nothing to
-/// write, it closes sooner.
-const LATEST: f32 = 400.0;
-const FALL: f32 = 950.0;
-const WRITTEN: f32 = 1380.0;
-const RAIN: f32 = 1540.0;
-const BARE: f32 = 1120.0;
-/// The app is symbols for this long, once the rain gets to it.
-const FADE: f32 = 380.0;
-/// A white focus goes along a line in this long, and the next begins no later
-/// than this after it did. The last waits for the one before.
-const LINE: f32 = 210.0;
-const APART: f32 = 60.0;
-/// The focus is on a letter for this long. Then it's a few more symbols for
-/// this long, and comes to rest.
-const FOCUS: f32 = 26.0;
-const REST: f32 = 120.0;
-/// Code where the prompt is about to be, if it couldn't be written.
-const CODE: f32 = 300.0;
+use crate::falling::{Code, Falling, Ink};
+use crate::rain::{Dial, Dials};
+use crate::{cleanup, settings};
 
 /// Between frames.
 const FRAME: Duration = Duration::from_millis(16);
 
-/// What it rains, with the half-width katakana from ｱ to ﾝ.
-const MARKS: &[u8] = b"0123456789:=*+<>";
-const KATAKANA: std::ops::RangeInclusive<u32> = 0xFF71..=0xFF9D;
+/// How long a preview stays as it's left.
+const PAUSE: f32 = 700.0;
 
 /// How many columns of code stand for the prompt, where it isn't known.
 const UNKNOWN: usize = 12;
@@ -66,46 +44,71 @@ const UNKNOWN: usize = 12;
 /// Set once the rain has run its course: the prompt, if it was written.
 static FELL: Mutex<Option<Vec<Cell>>> = Mutex::new(None);
 
-/// Close the full screen, raining it away. `after`: what's about to be
-/// printed under it.
+/// Close the full screen, raining it away if that's on. `after`: what's about
+/// to be printed under it.
 pub fn close_screen(terminal: &mut DefaultTerminal, after: &str) {
     // Not tried on Windows' consoles.
     if !cfg!(windows)
-        && let Some(prompt) = rain(terminal, after)
+        && let Some(dials) = settings::rain()
+        && let Some(prompt) = rain(terminal, after, dials)
     {
         *FELL.lock().unwrap_or_else(PoisonError::into_inner) = Some(prompt);
     }
     cleanup::close_screen();
 }
 
+/// Whether what's under the full screen can be told.
+pub fn sees_under() -> bool {
+    std::env::var_os("TMUX").is_some() && std::env::var_os("TMUX_PANE").is_some()
+}
+
+/// Rain as it would on leaving now, and then come back, to be drawn again.
+pub fn preview(terminal: &mut DefaultTerminal, dials: Dials) -> std::io::Result<()> {
+    if let Some(prompt) = rain(terminal, "", dials.clone()) {
+        if prompt.is_empty() && !sees_under() {
+            code_for_prompt(dials);
+        }
+        // A moment to see how it's left.
+        each_frame(PAUSE, 1.0, |_| Ok(true));
+    }
+    // Whatever cut it short was only for that.
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    cleanup::on_screen(|| {
+        cleanup::listen_again();
+        // `Terminal::clear` would ask where the cursor is, and wait to be told.
+        terminal.swap_buffers();
+        terminal.backend_mut().clear()
+    })
+}
+
 /// The prompt that was typed at (empty if it isn't known), once it's all
 /// fallen. None if it was cut short.
-fn rain(terminal: &mut DefaultTerminal, after: &str) -> Option<Vec<Cell>> {
+fn rain(terminal: &mut DefaultTerminal, after: &str, dials: Dials) -> Option<Vec<Cell>> {
     let size = terminal.size().ok()?;
     // Before anything else: a scroll during it would be typed at the shell.
     cleanup::on_screen(cleanup::stop_listening);
     let (width, height) = (size.width.into(), size.height.into());
-    let under = Under::now(width, height, after);
-    let told = under.is_some();
-    let rain = Rain {
-        seed: std::process::id(),
-        height,
-        ends: if under.is_some() { RAIN } else { BARE },
-        app: cleanup::last_drawn(),
-        under,
-        ink: Ink::now(),
+    let (rows, prompt) = match Under::now(width, height, after) {
+        Some(under) => (Some(under.rows), under.prompt),
+        None => (None, Vec::new()),
     };
+    let told = rows.is_some();
+    let speed = dials.at(Dial::Speed) / 100.0;
+    let given = (std::process::id(), dials, Ink::now());
+    let falling = Falling::new(given, (width, height), cleanup::last_drawn(), rows);
     let mut shown = vec![None; width * height];
-    let whole = each_frame(rain.ends, |ms| {
+    let whole = each_frame(falling.ends(), speed, |ms| {
         let screen = terminal.backend_mut();
-        screen.draw(rain.changes(&mut shown, width, ms).into_iter())?;
+        screen.draw(falling.changes(&mut shown, ms).into_iter())?;
         Backend::flush(screen)?;
         Ok(screen.size()? == size)
     });
     if !told {
         let _ = cleanup::on_screen(wipe);
     }
-    whole.then(|| rain.under.map_or(Vec::new(), |under| under.prompt))
+    whole.then_some(prompt)
 }
 
 /// Empty the full screen, as not every terminal has another to go back to:
@@ -128,7 +131,7 @@ fn wipe() -> std::io::Result<()> {
 /// shell's own goes on this row.
 pub fn leave_prompt() {
     let fell = FELL.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let (Some(prompt), Ok(started)) = (fell, size()) else {
+    let Some(prompt) = fell else {
         return;
     };
     // These write over the whole row as they put their prompt there, so it
@@ -140,13 +143,7 @@ pub fn leave_prompt() {
         return;
     }
     if prompt.is_empty() {
-        // The last column is left alone, or the terminal may start a new row.
-        let columns = UNKNOWN.min(usize::from(started.0).saturating_sub(1));
-        let (seed, ink) = (std::process::id(), Ink::now());
-        each_frame(CODE, |ms| {
-            write_row(&code_row(seed, &ink, columns, ms))?;
-            Ok(size()? == started)
-        });
+        code_for_prompt(settings::rain().unwrap_or_default());
         cleanup::give_row_back(false);
     } else {
         let written = cleanup::on_screen(|| write_row(&prompt));
@@ -154,43 +151,17 @@ pub fn leave_prompt() {
     }
 }
 
-/// The focus going along a row that it isn't known what to write on, so what
-/// it passes comes to rest on code.
-fn code_row(seed: u32, ink: &Ink, columns: usize, ms: f32) -> Vec<Cell> {
-    let along = CODE - FOCUS - REST;
-    let since = |x| ms - along * x as f32 / columns as f32;
-    let cell = |x| {
-        let symbol = |step| letter(seed, x, 0, 20 + step);
-        passed(since(x), ink, symbol).unwrap_or_else(|| {
-            let mut cell = Cell::default();
-            cell.set_char(symbol(1 + STEPS)).set_fg(ink.lit(0.0));
-            cell
-        })
-    };
-    (0..columns)
-        .take_while(|&x| since(x) >= 0.0)
-        .map(cell)
-        .collect()
-}
-
-/// How many symbols it is after the focus has passed.
-const STEPS: u32 = 3;
-
-/// What's there this long after the focus got to it: a white symbol, then a
-/// few more as it goes, each fainter. None once it has come to rest.
-fn passed(since: f32, ink: &Ink, symbol: impl Fn(u32) -> char) -> Option<Cell> {
-    if since >= FOCUS + REST {
-        return None;
-    }
-    let mut cell = Cell::default();
-    if since < FOCUS {
-        cell.set_char(symbol(0)).set_fg(ink.lit(1.0)).modifier = Modifier::BOLD;
-    } else {
-        let step = ((since - FOCUS) / REST * STEPS as f32) as u32;
-        cell.set_char(symbol(1 + step))
-            .set_fg(ink.lit(0.6 - 0.3 * step as f32));
-    }
-    Some(cell)
+/// Code on the row the cursor's on, as if the prompt were landing there.
+fn code_for_prompt(dials: Dials) {
+    let Ok(started) = size() else { return };
+    // The last column is left alone, or the terminal may start a new row.
+    let columns = UNKNOWN.min(usize::from(started.0).saturating_sub(1));
+    let speed = dials.at(Dial::Speed) / 100.0;
+    let code = Code::new(std::process::id(), dials, Ink::now(), columns);
+    each_frame(code.ends(), speed, |ms| {
+        write_row(&code.row(ms))?;
+        Ok(size()? == started)
+    });
 }
 
 /// From the start of the row the cursor's on.
@@ -206,19 +177,20 @@ fn write_row(cells: &[Cell]) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Draw each frame, given how far into it this is, until `end`. Whether it got
-/// there: not if something's typed, or it can't be drawn or says to stop.
-fn each_frame(end: f32, mut draw: impl FnMut(f32) -> std::io::Result<bool>) -> bool {
+/// Draw each frame, given how far into it this is at this speed, until `end`
+/// and that too. Whether it got there: not if something's typed, or it can't be
+/// drawn or says to stop.
+fn each_frame(end: f32, speed: f32, mut draw: impl FnMut(f32) -> std::io::Result<bool>) -> bool {
     let began = Instant::now();
     loop {
         let frame = Instant::now();
-        let ms = began.elapsed().as_secs_f32() * 1000.0;
-        if ms >= end {
-            return true;
-        }
+        let ms = (began.elapsed().as_secs_f32() * 1000.0 * speed).min(end);
         // Taking turns with stopping, which puts the terminal back.
         if typed() || !cleanup::on_screen(|| draw(ms)).unwrap_or(false) {
             return false;
+        }
+        if ms >= end {
+            return true;
         }
         std::thread::sleep(FRAME.saturating_sub(frame.elapsed()));
     }
@@ -237,226 +209,6 @@ fn typed() -> bool {
     false
 }
 
-/// A number from 0 up to 1 that looks random, and is the same each time for
-/// the same place and use.
-fn chance(seed: u32, x: usize, y: usize, what: u32) -> f32 {
-    let mut n = seed
-        ^ (x as u32).wrapping_mul(0x9E37_79B1)
-        ^ (y as u32).wrapping_mul(0x85EB_CA77)
-        ^ what.wrapping_mul(0xC2B2_AE3D);
-    for by in [0x2C1B_3C6D, 0x297A_2D39] {
-        n = (n ^ (n >> 15)).wrapping_mul(by);
-    }
-    ((n ^ (n >> 15)) >> 8) as f32 / (1 << 24) as f32
-}
-
-fn letter(seed: u32, x: usize, y: usize, what: u32) -> char {
-    let katakana = KATAKANA.end() - KATAKANA.start() + 1;
-    let all = katakana + MARKS.len() as u32;
-    let n = (chance(seed, x, y, what) * all as f32) as u32;
-    match n.checked_sub(katakana) {
-        Some(mark) => char::from(MARKS[mark as usize]),
-        None => char::from_u32(KATAKANA.start() + n).unwrap_or('0'),
-    }
-}
-
-type Rgb = [f32; 3];
-
-/// `t` of the way from `a` to `b`.
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
-}
-
-fn colour([r, g, b]: Rgb) -> Color {
-    Color::Rgb(r.round() as u8, g.round() as u8, b.round() as u8)
-}
-
-fn rgb(colour: Color) -> Option<Rgb> {
-    match colour {
-        Color::Rgb(r, g, b) => Some([r, g, b].map(f32::from)),
-        _ => None,
-    }
-}
-
-/// Its colours: the accent, the brightest it gets, and what it fades into.
-struct Ink {
-    accent: Rgb,
-    bright: Rgb,
-    ground: Rgb,
-}
-
-impl Ink {
-    fn now() -> Ink {
-        let accent = rgb(look::green()).unwrap_or([80.0, 200.0, 120.0]);
-        let (bright, ground) = if look::light() {
-            ([21.0, 24.0, 36.0], [255.0; 3])
-        } else {
-            ([242.0, 255.0, 246.0], [15.0, 18.0, 27.0])
-        };
-        Ink {
-            accent,
-            bright,
-            ground,
-        }
-    }
-
-    fn lit(&self, t: f32) -> Color {
-        colour(mix(self.accent, self.bright, t))
-    }
-
-    fn faded(&self, t: f32) -> Color {
-        colour(mix(self.accent, self.ground, t))
-    }
-}
-
-struct Rain {
-    seed: u32,
-    height: usize,
-    /// How long it lasts.
-    ends: f32,
-    /// What's on the screen as it starts.
-    app: Option<Buffer>,
-    /// What it turns into, if that's known.
-    under: Option<Under>,
-    ink: Ink,
-}
-
-impl Rain {
-    /// What's changed `ms` into it since it looked like `shown`, `width`
-    /// columns wide, which is brought up to date.
-    fn changes<'a>(
-        &self,
-        shown: &'a mut [Option<Cell>],
-        width: usize,
-        ms: f32,
-    ) -> Vec<(u16, u16, &'a Cell)> {
-        let mut changed = Vec::new();
-        for (i, was) in shown.iter_mut().enumerate() {
-            let (x, y) = (i % width, i / width);
-            let cell = self.cell(x, y, ms);
-            if cell.is_some() && cell != *was {
-                *was = cell;
-                changed.extend(was.as_ref().map(|cell| (x as u16, y as u16, cell)));
-            }
-        }
-        // All of one colour together: it's only sent when it changes, and
-        // it's most of what is.
-        let mut styles = Vec::new();
-        changed.sort_by_cached_key(|(.., cell)| {
-            let style = cell.style();
-            let known = styles.iter().position(|known| *known == style);
-            known.unwrap_or_else(|| {
-                styles.push(style);
-                styles.len() - 1
-            })
-        });
-        changed
-    }
-
-    /// What's here `ms` into it. None until the code gets here, while the app
-    /// still shows.
-    fn cell(&self, x: usize, y: usize, ms: f32) -> Option<Cell> {
-        let chance = |x, y, what| chance(self.seed, x, y, what);
-        // Each column starts when it likes and falls at a speed of its own.
-        let from = chance(x, 0, 1) * LATEST;
-        let by = FALL * (1.0 - 0.25 * chance(x, 0, 2));
-        let row = (by - from) / self.height as f32;
-        let got_here = from + y as f32 * row;
-        let age = ms - got_here;
-        if age < 0.0 {
-            return None;
-        }
-        // How long its first letter's the brightest: until the next row's is,
-        // but not for long where there are few of them.
-        let first = row.min(40.0);
-        // Two columns in three are a stream of code. In the rest the app
-        // turns into symbols, which fade.
-        let stream = chance(x, 0, 4) < 0.66;
-        let letter_at = |what| letter(self.seed, x, y, what);
-        // A letter changes only as its colour does: less to send.
-        let letter = |step: u32, fg| {
-            let mut cell = Cell::default();
-            cell.set_char(letter_at(10 + step)).set_fg(fg);
-            if step < 2 {
-                cell.modifier = Modifier::BOLD;
-            }
-            cell
-        };
-        // What's washing over it, until `gone`, with its last step this faint.
-        let washing = |gone: f32, faintest: f32| {
-            if !stream {
-                self.app_fading(x, y, age / FADE.min(gone), letter)
-            } else if age < first {
-                letter(0, self.ink.lit(1.0))
-            } else if age < first * 2.2 {
-                letter(1, self.ink.lit(0.5))
-            } else {
-                let step = (age / gone * 3.0).min(2.0) as u32;
-                letter(2 + step, self.ink.faded(faintest * step as f32 / 2.0))
-            }
-        };
-
-        let under = self.under.as_ref();
-        let Some((cell, written)) = under.and_then(|under| under.cell(x, y)) else {
-            let trail = 170.0 + 240.0 * chance(x, 0, 3);
-            let gone = if stream { trail } else { FADE };
-            let gone = gone.min(self.ends - 40.0 - got_here);
-            return Some(if age < gone {
-                washing(gone, 0.75)
-            } else {
-                Cell::default()
-            });
-        };
-        // Not before the code gets here.
-        let settles = (written - got_here).max(first * 2.2);
-        Some(if age < settles {
-            if !stream && age > settles - 90.0 {
-                letter(3, self.ink.faded(0.0))
-            } else {
-                washing(settles, 0.5)
-            }
-        } else {
-            passed(age - settles, &self.ink, |step| letter_at(20 + step))
-                .unwrap_or_else(|| cell.clone())
-        })
-    }
-
-    /// The app's own letter, `t` of the way gone: green, then a symbol, then a
-    /// fainter one. Nothing where it had none.
-    fn app_fading(&self, x: usize, y: usize, t: f32, symbol: impl Fn(u32, Color) -> Cell) -> Cell {
-        let own = self.app.as_ref().and_then(|app| {
-            let area = app.area;
-            let inside = x < area.width.into() && y < area.height.into();
-            inside.then(|| &app[(x as u16, y as u16)])
-        });
-        let step = (t * 4.0) as u32;
-        let Some(own) = own.filter(|_| step < 4) else {
-            return Cell::default();
-        };
-        let mut cell = match (own.symbol(), step) {
-            (" ", _) => Cell::default(),
-            // Half of a wide letter can't be drawn without the other.
-            (letter, 0) if Span::raw(letter).width() == 1 => {
-                let mut cell = own.clone();
-                cell.set_fg(self.ink.lit(0.3));
-                cell
-            }
-            _ => symbol(
-                1 + step,
-                self.ink.faded([0.0, 0.0, 0.3, 0.65][step as usize]),
-            ),
-        };
-        if let Some(bg) = rgb(own.bg) {
-            let t = (step + 1) as f32 / 4.0;
-            cell.set_bg(colour(mix(bg, self.ink.ground, t)));
-            if step == 0 {
-                cell.set_fg(self.ink.lit(1.0));
-            }
-        }
-        cell
-    }
-}
-
 /// What's under the full screen once it closes.
 struct Under {
     /// Down to the prompt's, if it's known.
@@ -467,24 +219,6 @@ struct Under {
 }
 
 impl Under {
-    /// The letter here, if there is one, and when the focus gets to it: along
-    /// each line from the left, one line after another down the screen, so
-    /// that it's at the end of the last at `WRITTEN`.
-    fn cell(&self, x: usize, y: usize) -> Option<(&Cell, f32)> {
-        let row = self.rows.get(y)?;
-        let cell = row.get(x).filter(|cell| cell.symbol() != " ")?;
-        let below = (self.rows.len() - 1 - y) as f32;
-        let before = WRITTEN - LINE;
-        // The first line begins once the rain's below it.
-        let apart = ((before - LINE - LATEST) / self.rows.len() as f32).min(APART);
-        let done = match below {
-            0.0 => WRITTEN,
-            _ => before - (below - 1.0) * apart,
-        };
-        let left = 1.0 - (x + 1) as f32 / row.len() as f32;
-        Some((cell, done - LINE * left))
-    }
-
     /// What tmux says. None outside it.
     fn now(width: usize, height: usize, after: &str) -> Option<Under> {
         std::env::var_os("TMUX")?;
@@ -664,14 +398,6 @@ fn restyle(style: &mut Style, codes: &str) {
 mod tests {
     use super::*;
 
-    fn ink() -> Ink {
-        Ink {
-            accent: [80.0, 200.0, 120.0],
-            bright: [242.0, 255.0, 246.0],
-            ground: [15.0, 18.0, 27.0],
-        }
-    }
-
     fn said(row: &[Cell]) -> String {
         let row: String = row.iter().map(Cell::symbol).collect();
         row.trim_end().to_string()
@@ -683,111 +409,6 @@ mod tests {
 
     fn under(rows: &str, cursor: usize, after: &str, size: (usize, usize)) -> Under {
         Under::of(rows, cursor, after, size, &typed("transclip"))
-    }
-
-    /// On an app that says "a" all over, this many columns and rows of it.
-    fn raining(seed: u32, (width, height): (usize, usize), under: Option<Under>) -> Rain {
-        let all = ratatui::layout::Rect::new(0, 0, width as u16, height as u16);
-        Rain {
-            seed,
-            height,
-            ends: if under.is_some() { RAIN } else { BARE },
-            app: Some(Buffer::filled(all, Cell::new("a"))),
-            under,
-            ink: ink(),
-        }
-    }
-
-    /// Each frame of the rain, for one of these many columns and rows.
-    fn rains(seed: u32, (width, height): (usize, usize), under: Option<Under>) {
-        let rain = raining(seed, (width, height), under);
-        for y in 0..height {
-            for x in 0..width {
-                let mut here = false;
-                for ms in (0..rain.ends as u16).step_by(16) {
-                    let cell = rain.cell(x, y, ms.into());
-                    assert!(cell.is_some() || !here, "the app came back at {x},{y}");
-                    here = cell.is_some();
-                }
-                let left = rain.cell(x, y, rain.ends - 1.0).expect("it never got here");
-                let under = rain.under.as_ref();
-                let is = under.and_then(|under| under.rows.get(y)?.get(x));
-                let is = is.map_or(" ", Cell::symbol);
-                assert_eq!(left.symbol(), is, "left at {x},{y}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_rain_leaves_what_is_under_the_app_and_none_of_the_app() {
-        for seed in 0..20 {
-            for size in [(1, 1), (3, 40), (50, 30), (120, 4)] {
-                rains(seed, size, None);
-                let rows = "me@mac ~ % ls\nMusic\nme@mac ~ % transclip\n";
-                rains(seed, size, Some(under(rows, 3, "✓ A video\n", size)));
-            }
-        }
-    }
-
-    #[test]
-    fn a_white_focus_goes_along_each_line_and_what_it_passes_comes_to_rest() {
-        let white = ink().lit(1.0);
-        let line = "me@mac:~%ls-l/Users/ME";
-        let rows = [&[line; 28][..], &["me@mac:~% transclip"]]
-            .concat()
-            .join("\n");
-        let rain = raining(3, (40, 30), Some(under(&rows, 29, "", (40, 30))));
-        let there = rain.under.as_ref().unwrap();
-        assert_eq!(said(&there.rows[29]), "me@mac:~%");
-        for (y, row) in there.rows.iter().enumerate() {
-            let is = said(row);
-            let mut last = 0.0;
-            for (x, is) in is.chars().enumerate().filter(|(_, is)| *is != ' ') {
-                let (_, when) = there.cell(x, y).unwrap();
-                assert!(when > last, "not from the left at {x},{y}");
-                last = when;
-                let at = |ms: f32| rain.cell(x, y, when + ms).unwrap();
-                // White as it gets there, and not just before or after.
-                assert_ne!(at(-1.0).fg, white, "{x},{y}");
-                assert_eq!(at(1.0).fg, white, "{x},{y}");
-                assert_ne!(at(FOCUS + 1.0).fg, white, "{x},{y}");
-                // A few more symbols, then itself for good.
-                let symbols: std::collections::HashSet<_> = (0..(FOCUS + REST) as u16)
-                    .map(|ms| at(ms.into()).symbol().to_string())
-                    .filter(|symbol| *symbol != is.to_string())
-                    .collect();
-                assert!(symbols.len() >= 2, "{symbols:?} at {x},{y}");
-                assert_eq!(at(FOCUS + REST + 1.0), row[x], "{x},{y}");
-            }
-        }
-        // The prompt's is the last, once the line before it is passed.
-        let when = |x, y| there.cell(x, y).unwrap().1;
-        assert!(when(0, 29) >= when(18, 28));
-    }
-
-    #[test]
-    fn a_frame_changes_colour_as_seldom_as_it_can() {
-        let (width, height) = (60, 30);
-        let rows = ["me@mac ~ % ls -l /Users"; 29].join("\n");
-        let under = under(&rows, 29, "", (width, height));
-        let rain = raining(9, (width, height), Some(under));
-        let mut shown = vec![None; width * height];
-        let mut screen = Buffer::empty(ratatui::layout::Rect::new(0, 0, 60, 30));
-        for ms in (0..rain.ends as u16).step_by(33) {
-            let changes = rain.changes(&mut shown, width, ms.into());
-            let mut styles: Vec<Style> = changes.iter().map(|(.., cell)| cell.style()).collect();
-            styles.dedup();
-            for (i, style) in styles.iter().enumerate() {
-                assert!(!styles[..i].contains(style), "{ms}: {style:?} again");
-            }
-            for (x, y, cell) in changes {
-                screen[(x, y)] = cell.clone();
-            }
-        }
-        // Nothing's missed for being out of order.
-        for (i, cell) in shown.iter().enumerate() {
-            assert_eq!(Some(&screen.content[i]), cell.as_ref());
-        }
     }
 
     #[test]
@@ -816,10 +437,6 @@ mod tests {
             .map(|row| super::tests::said(row))
             .collect();
         assert_eq!(rows, ["$ transclip", "a", "b", "$"]);
-        // The prompt is the last of it, written no slower than the rest.
-        let written = |y, x| there.cell(x, y).unwrap().1;
-        assert_eq!(written(3, 0), WRITTEN - LINE / 2.0);
-        assert!(written(3, 0) > written(2, 0));
     }
 
     #[test]
@@ -876,13 +493,5 @@ mod tests {
             (Color::Rgb(1, 2, 3), Modifier::BOLD)
         );
         assert_eq!(row[5], Cell::new("y"));
-    }
-
-    #[test]
-    fn code_never_takes_more_than_one_column() {
-        for x in 0..500 {
-            let letter = letter(7, x, 0, 0).to_string();
-            assert_eq!(Span::raw(letter).width(), 1);
-        }
     }
 }

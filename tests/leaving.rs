@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::run::{ESC, Run, restored};
+use common::run::{ENTER, ESC, Run, restored};
 use common::screen;
 
 const CLOSED: &str = "\x1b[?1049l";
@@ -174,4 +174,97 @@ printf '2\nme@mac ~ %% whoami\n\033[35mme@mac\033[39m ~ %% transclip --no-copy\n
             "{after:?}"
         );
     }
+}
+
+/// Into Options, and on to Rain on exit's row.
+fn to_the_rain(run: &mut Run) {
+    run.send("o");
+    run.shows("LIVE PREVIEW");
+    for _ in 0..10 {
+        run.send("\x1b[B");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    run.shows("rains Transclip away");
+}
+
+#[test]
+fn turned_off_it_closes_at_once() {
+    let mut run = Run::start(&[]);
+    run.watches = true;
+    to_the_rain(&mut run);
+    run.send("\x1b[D");
+    run.until("it's off", |_, now| {
+        now.lines()
+            .any(|l| l.contains("Rain on exit") && l.contains("Off"))
+    });
+    run.send(ESC);
+    run.home_again();
+    let asked = Instant::now();
+    run.send(ESC);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(0));
+    assert!(asked.elapsed() < Duration::from_millis(700), "it rained");
+    restored(&written);
+    assert!(!after_it(&written).contains(HIDDEN), "code on the row");
+}
+
+#[test]
+fn it_is_changed_played_and_saved_by_name_on_a_page_of_its_own() {
+    let mut run = Run::start(&[]);
+    to_the_rain(&mut run);
+    run.send(ENTER);
+    run.shows("RAIN ON EXIT");
+    // Played from here, it comes back here, and listens again.
+    let played = |run: &Run| {
+        let written = String::from_utf8_lossy(&run.written).into_owned();
+        written
+            .rsplit_once("\x1b[?1003l")
+            .map(|(_, after)| after.to_string())
+    };
+    run.send("p");
+    run.until("it's back after the rain", |run, now| {
+        played(run).is_some_and(|after| after.contains("\x1b[?1003h"))
+            && now.contains("RAIN ON EXIT")
+    });
+    // The whole animation, which is the last, a step faster, as a profile.
+    run.send("\x1b[F");
+    run.shows("Whole animation");
+    std::thread::sleep(Duration::from_millis(60));
+    run.send("\x1b[C");
+    run.shows("110%");
+    run.send("\x1b[H");
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(60));
+        run.send("\x1b[B");
+    }
+    run.shows("under a name of your own");
+    run.send(ENTER);
+    run.shows("Name of the profile");
+    for letter in ["D", "r", "i", "p"] {
+        std::thread::sleep(Duration::from_millis(60));
+        run.send(letter);
+    }
+    run.shows("Drip");
+    std::thread::sleep(Duration::from_millis(60));
+    run.send(ENTER);
+    run.shows("Saved as Drip.");
+    run.send(ESC);
+    run.shows("On · Drip");
+    std::thread::sleep(Duration::from_millis(60));
+    run.send(ESC);
+    run.home_again();
+    run.send(ESC);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(0));
+    restored(&written);
+    let app = if cfg!(target_os = "macos") {
+        "Library/Application Support/transclip"
+    } else {
+        "transclip"
+    };
+    let kept = run.file(&format!("{app}/options"));
+    let line = |start: &str| kept.lines().find(|line| line.starts_with(start));
+    assert_eq!(line("rain_using"), Some("rain_using = Drip"), "{kept}");
+    let saved = line("rain_saved").unwrap_or_default();
+    assert!(saved.ends_with("speed=110; Drip"), "{kept}");
 }
