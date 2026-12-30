@@ -237,7 +237,7 @@ make it.
   which need a font with icons such as a Nerd Font; a red ▶, a blue f and a
   purple ♪, the default; or none),
   colours (ask the terminal, dark or light), the accent colour, a 24- or
-  12-hour clock, and Rain on exit.
+  12-hour clock, Rain on exit, and Rain speed.
 - **Transcripts:** copy as soon as it's ready or only with `c`, timestamps by
   paragraph or by sentence, also save a text file to Downloads, Desktop or
   Documents, where the words come from (captions first, or always your Mac),
@@ -248,7 +248,8 @@ make it.
   (pinned ones stay; it asks before deleting any), delete older copies, and
   delete the speech model.
 
-**Rain on exit** is the green code that washes Transclip away as you quit.
+**Rain on exit** is the green code that washes Transclip away as you quit. It's
+green whatever your accent colour, and Rain speed is how fast it goes.
 `←` `→` turn it off or on, and `⏎` opens its own page: how fast it falls, how
 the letters land, how bright it all is, and so on. `p` plays it there. To keep
 what you've made, choose Save as a profile and give it a name; `←` `→` on

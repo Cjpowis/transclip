@@ -268,3 +268,31 @@ fn it_is_changed_played_and_saved_by_name_on_a_page_of_its_own() {
     let saved = line("rain_saved").unwrap_or_default();
     assert!(saved.ends_with("speed=110; Drip"), "{kept}");
 }
+
+#[test]
+fn it_is_green_whatever_the_accent_colour() {
+    let app = if cfg!(target_os = "macos") {
+        "Library/Application Support/transclip"
+    } else {
+        "transclip"
+    };
+    let mut run = Run::new();
+    let dir = run.home.path().join(app);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("options"), "accent = amber\n").unwrap();
+    run.begin(&[], &[]);
+    run.welcome("2");
+    run.watches = true;
+    run.send(ESC);
+    let (_, written) = run.ends();
+    let (before, rained) = written
+        .rsplit_once("\x1b[?1003l\x1b[?1002l")
+        .unwrap_or_default();
+    let (before, rained) = match before.split_once("\x1b[?1003l") {
+        Some((before, rained)) => (before, rained),
+        None => (before, rained),
+    };
+    assert!(before.contains("255;184;0"), "the app isn't amber");
+    assert!(rained.contains("38;2;80;200;120"), "no green");
+    assert!(!rained.contains("38;2;255;184;0"), "amber in it");
+}

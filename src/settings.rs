@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use crate::icons::{self, Icons};
 use crate::look;
-use crate::rain::{Dials, Rain};
+use crate::rain::{Dial, Dials, Rain};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -123,6 +123,7 @@ pub enum Item {
     Accent,
     Time,
     Rain,
+    RainSpeed,
     Copy,
     Stamps,
     SaveTo,
@@ -139,7 +140,7 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; if cfg!(windows) { 21 } else { 24 }] = [
+    pub const ALL: [Item; if cfg!(windows) { 21 } else { 25 }] = [
         Item::SpaceBetween,
         Item::PinLabel,
         Item::PinsMost,
@@ -153,6 +154,8 @@ impl Item {
         // It doesn't rain on Windows (see `leaving`).
         #[cfg(not(windows))]
         Item::Rain,
+        #[cfg(not(windows))]
+        Item::RainSpeed,
         Item::Copy,
         Item::Stamps,
         Item::SaveTo,
@@ -179,7 +182,12 @@ impl Item {
             | Item::Shown
             | Item::Gap
             | Item::Overview => Some("Front screen"),
-            Item::Icons | Item::Colours | Item::Accent | Item::Time | Item::Rain => Some("Look"),
+            Item::Icons
+            | Item::Colours
+            | Item::Accent
+            | Item::Time
+            | Item::Rain
+            | Item::RainSpeed => Some("Look"),
             Item::Copy | Item::Stamps | Item::SaveTo | Item::Here | Item::Podcasts => {
                 Some("Transcripts")
             }
@@ -207,6 +215,7 @@ impl Item {
             Item::Accent => "Accent colour",
             Item::Time => "Time",
             Item::Rain => "Rain on exit",
+            Item::RainSpeed => "Rain speed",
             Item::Copy => "Copy when done",
             Item::Stamps => "Timestamps",
             Item::SaveTo => "Also save a text file",
@@ -266,6 +275,7 @@ impl Settings {
             Item::Time => if self.clock24 { "24-hour" } else { "12-hour" }.into(),
             Item::Rain if !self.rain.on => "Off".into(),
             Item::Rain => format!("On · {}", self.rain.name().unwrap_or("Not saved")),
+            Item::RainSpeed => self.rain.dials().says(Dial::Speed),
             Item::Copy => on(self.copy),
             Item::Stamps => ["Off", "Paragraphs", "Sentences"][self.stamps.min(2) as usize].into(),
             Item::SaveTo => {
@@ -310,6 +320,7 @@ impl Settings {
             Item::Accent => self.accent = along(&Accent::ALL, self.accent, forward),
             Item::Time => self.clock24 = !self.clock24,
             Item::Rain => self.rain.on = !self.rain.on,
+            Item::RainSpeed => self.rain.turn(Dial::Speed, forward),
             Item::Copy => self.copy = !self.copy,
             Item::Stamps => self.stamps = along(&[0, 1, 2], self.stamps, forward),
             Item::SaveTo => self.save_to = along(&[0, 1, 2, 3], self.save_to, forward),
@@ -340,6 +351,7 @@ impl Settings {
             Item::Accent => self.accent = d.accent,
             Item::Time => self.clock24 = d.clock24,
             Item::Rain => self.rain.restore(),
+            Item::RainSpeed => self.rain.reset(Dial::Speed),
             Item::Copy => self.copy = d.copy,
             Item::Stamps => self.stamps = d.stamps,
             Item::SaveTo => self.save_to = d.save_to,

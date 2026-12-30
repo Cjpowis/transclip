@@ -15,7 +15,8 @@
     worked on: those close at once, as before. Not on Windows yet.
 - **Rain on exit has a page of its own in Options.** Turn it off or on, change
   any of 26 things about it, press `p` to play it there, and save what you've
-  made as a profile with a name. Default is always there to go back to.
+  made as a profile with a name. Default is always there to go back to. Rain
+  speed is in Options itself.
 
 ## 0.7.0 (28 December 2026)
 

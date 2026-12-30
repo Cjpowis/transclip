@@ -84,31 +84,34 @@ fn stepped(t: f32) -> f32 {
     (t * TONES).round() / TONES
 }
 
-/// Its colours: the accent, the brightest it gets, and what it fades into.
+/// The rain's always this.
+const GREEN: Rgb = [80.0, 200.0, 120.0];
+
+/// Its colours: its green, the brightest it gets, and what it fades into.
 #[derive(Clone, Copy)]
 pub struct Ink {
-    accent: Rgb,
+    green: Rgb,
     bright: Rgb,
     ground: Rgb,
 }
 
 impl Ink {
     pub fn now() -> Ink {
-        let accent = rgb(look::green()).unwrap_or([80.0, 200.0, 120.0]);
         let (bright, ground) = if look::light() {
             ([21.0, 24.0, 36.0], [255.0; 3])
         } else {
             ([242.0, 255.0, 246.0], [15.0, 18.0, 27.0])
         };
         Ink {
-            accent,
+            // Whatever the app's accent is.
+            green: GREEN,
             bright,
             ground,
         }
     }
 
     fn lit(&self, t: f32) -> Rgb {
-        mix(self.accent, self.bright, t)
+        mix(self.green, self.bright, t)
     }
 
     /// `towards` as faint as this: 0 is the ground.
@@ -116,10 +119,10 @@ impl Ink {
         colour(mix(self.ground, towards, t))
     }
 
-    /// The accent behind a letter, or nothing if it'd be next to nothing.
+    /// Green behind a letter, or nothing if it'd be next to nothing.
     fn behind(&self, t: f32) -> Color {
         if t > 0.02 {
-            self.faint(self.accent, stepped(t))
+            self.faint(self.green, stepped(t))
         } else {
             Color::Reset
         }
@@ -284,8 +287,8 @@ impl Code {
     pub fn row(&self, ms: f32) -> Vec<Cell> {
         let letters = &self.letters;
         let cell = |(x, landing)| {
-            let accent = colour(letters.ink.accent);
-            let is = cell(code(letters.seed, x, 0, 40), accent, Color::Reset, false);
+            let green = colour(letters.ink.green);
+            let is = cell(code(letters.seed, x, 0, 40), green, Color::Reset, false);
             letters.at(x, 0, ms, landing, &is)
         };
         self.landings.iter().enumerate().map(cell).collect()
@@ -572,7 +575,7 @@ impl Falling {
     /// and how long it's the brightest.
     fn fallen(&self, x: usize, y: usize, ms: f32, (age, first): (f32, f32)) -> Cell {
         let ink = self.letters.ink;
-        let accent = |t: f32| ink.faint(ink.accent, t);
+        let green = |t: f32| ink.faint(ink.green, t);
         let rain = |step: u32, fg| {
             let letter = code(self.letters.seed, x, y, 10 + step);
             cell(letter, fg, Color::Reset, step < 2)
@@ -598,7 +601,7 @@ impl Falling {
         let step = (age / stays * 4.0).min(3.0) as u32;
         let dusk = self.letters.part(Dusk);
         let bright = if step == 0 { 0.5 + dusk / 2.0 } else { dusk };
-        rain(2 + step, accent((1.0 - 0.2 * step as f32) * bright))
+        rain(2 + step, green((1.0 - 0.2 * step as f32) * bright))
     }
 
     /// The app's own letter, `t` of the way gone: green, then a symbol, then a
@@ -623,7 +626,7 @@ impl Falling {
             _ if behind.is_some() => Cell::default(),
             _ => {
                 let bright = [1.0, 1.0, 0.7, 0.35][step as usize];
-                rain(1 + step, ink.faint(ink.accent, bright))
+                rain(1 + step, ink.faint(ink.green, bright))
             }
         };
         if let Some(behind) = behind {
@@ -667,7 +670,7 @@ mod tests {
     use ratatui::style::Style;
 
     const INK: Ink = Ink {
-        accent: [80.0, 200.0, 120.0],
+        green: GREEN,
         bright: [242.0, 255.0, 246.0],
         ground: [15.0, 18.0, 27.0],
     };
@@ -890,7 +893,7 @@ mod tests {
             assert!(code.row(0.0).iter().all(is_japanese));
             let last = code.row(code.ends());
             assert_eq!(last.len(), columns);
-            assert!(last.iter().all(|cell| cell.fg == colour(INK.accent)));
+            assert!(last.iter().all(|cell| cell.fg == colour(INK.green)));
         }
     }
 

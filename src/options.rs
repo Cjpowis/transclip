@@ -506,7 +506,7 @@ impl Options {
                 Some("Transcripts") if self.item() != Item::Podcasts => self.copied(width),
                 Some("Transcripts") => self.about(width),
                 Some("Your data") => self.about(width),
-                _ if self.item() == Item::Rain => self.about(width),
+                _ if matches!(self.item(), Item::Rain | Item::RainSpeed) => self.about(width),
                 _ => {
                     let mut home = Home::new();
                     home.set_settings(self.settings.clone());
@@ -741,6 +741,10 @@ impl Options {
                     Item::Rain => (
                         "Green code rains Transclip away as you leave it.".into(),
                         "Open this to change how it looks, play it, and save profiles of your own.",
+                    ),
+                    Item::RainSpeed => (
+                        "How fast it rains as you leave. Higher is faster.".into(),
+                        "To see it, open Rain on exit and press p.",
                     ),
                     Item::Undo => (
                         "How long you can bring back what you've just deleted in History.".into(),
@@ -1247,6 +1251,23 @@ mod tests {
         o.settings.rain.turn(crate::rain::Dial::Up, true);
         o.settings.rain.save("My very long storm of it").unwrap();
         assert!(screen(&o, 43, 30).contains("…  ⏎ Open"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn how_fast_it_rains_is_changed_here_too() {
+        let mut o = options();
+        go_to(&mut o, Item::RainSpeed);
+        let shown = screen(&o, 43, 30);
+        assert!(shown.contains("‹  105%  ›"), "{shown}");
+        assert!(shown.contains("Higher is faster."), "{shown}");
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::RainSpeed), "110%");
+        let speed = |o: &Options| o.settings.rain.dials().at(crate::rain::Dial::Speed);
+        assert_eq!(speed(&o), 110.0);
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!(speed(&o), 105.0);
+        assert_eq!(o.value(Item::Rain), "On · Default");
     }
 
     /// Letters are typed into the label, r with them; elsewhere r resets.
