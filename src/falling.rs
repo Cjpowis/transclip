@@ -218,7 +218,7 @@ impl Letters {
                 * (1.0 - self.part(Rough) * 0.85 * self.chance(x, y, 61))
                 * (if slipped { 0.6 } else { 1.0 })
                 * (1.0 - self.part(Fade) * through.clamp(0.0, 1.0))
-                * (0.3 + 0.7 * self.left(ms));
+                * self.left(ms);
         }
         cell(letter, fg, self.ink.behind(block), false)
     }
@@ -231,7 +231,7 @@ impl Letters {
             let t = stepped((ms - at) / lasts);
             // The terminal's own colours can't be told, so one between.
             let own = rgb(is.fg).unwrap_or(self.ink.lit(0.35));
-            let glow = self.part(Glow) * (1.0 - t) * (0.35 + 0.65 * self.left(ms));
+            let glow = self.part(Glow) * (1.0 - t) * self.left(ms);
             cell.set_fg(colour(mix(self.ink.bright, own, t * t)))
                 .set_bg(self.ink.behind(glow));
             cell.modifier.remove(Modifier::REVERSED);
@@ -256,6 +256,8 @@ impl Code {
         let mut order: Vec<usize> = (0..columns).collect();
         let before = &mut order[..columns.saturating_sub(1)];
         before.sort_by(|a, b| chance(seed, *a, 0, 71).total_cmp(&chance(seed, *b, 0, 71)));
+        // Nothing behind them: it's the last there is to see.
+        let dials = dials.without(Strong).without(Glow);
         let mut landings: Vec<_> = (0..columns).map(|_| None).collect();
         for (i, x) in order.into_iter().enumerate() {
             landings[x] = Some(Landing {
@@ -765,10 +767,49 @@ mod tests {
                 }
                 let landed = falling.cell(x, y, landing.at).unwrap();
                 assert_eq!((landed.symbol(), landed.fg), (is, colour(INK.bright)));
-                assert_ne!(landed.bg, Color::Reset, "no glow at {x},{y}");
+                assert_eq!(landed.bg, Color::Reset, "a glow at {x},{y}");
             }
         }
         assert!(waited > 500, "{waited}");
+    }
+
+    /// Green behind the letters is only for while they wait: as they settle
+    /// it would be all there is to look at.
+    #[test]
+    fn nothing_is_left_behind_the_letters_as_it_finishes() {
+        let under = ["ls -l /Users/me"; 30].join("\n");
+        let behind = |falling: &Falling, ms: f32| -> f32 {
+            let cells = (0..40 * 30).filter_map(|i| falling.cell(i % 40, i / 40, ms));
+            // Not what the app had, which is gone by then.
+            cells
+                .filter_map(|cell| rgb(cell.bg))
+                .map(|bg| bg[1] - INK.ground[1])
+                .sum()
+        };
+        let falling = falling(3, "", (40, 30), Some(&under));
+        let last = falling.letters.last;
+        let most = frames(&falling)
+            .map(|ms| behind(&falling, ms))
+            .fold(0.0, f32::max);
+        assert!(most > 1000.0, "no blocks at all: {most}");
+        let mut was = most;
+        for before in [400.0, 300.0, 200.0, 100.0] {
+            let now = behind(&falling, last - before);
+            assert!(now < was, "{before} ms before: {now}, from {was}");
+            was = now;
+        }
+        assert!(behind(&falling, last - 200.0) < most * 0.05);
+        assert_eq!(behind(&falling, last - 50.0), 0.0);
+        // Nor on the row for a prompt that isn't known, however it's set.
+        let dials = Dials::read("glow=100 strong=100 many=100").unwrap();
+        let code = Code::new(3, dials, INK, 12);
+        for ms in 0..code.ends() as u16 {
+            assert!(
+                code.row(ms.into())
+                    .iter()
+                    .all(|cell| cell.bg == Color::Reset)
+            );
+        }
     }
 
     #[test]

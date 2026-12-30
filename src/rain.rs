@@ -107,7 +107,7 @@ pub static DIALS: [About; COUNT] = {
         dial(Trail, "trail", "Trail behind each one", [0, 600, 10, 290], Ms, "How long it takes to fade."),
         dial(Bright, "bright", "Brightness of the trail", [0, 100, 5, 65], Percent, "Higher is brighter."),
         dial(Flash, "flash", "It flashes for", [0, 500, 10, 280], Ms, "White at first, then settling into its own colour."),
-        dial(Glow, "glow", "Glow around it", [0, 100, 5, 100], Percent, "The green behind it as it lands."),
+        dial(Glow, "glow", "Glow around it", [0, 100, 5, 0], Percent, "Green behind it as it lands. At 0 there's none."),
         dial(Slip, "slip", "Letters that slip back", [0, 100, 5, 0], Percent, "They turn Japanese again until another shot lands them."),
         dial(Peek, "peek", "Those show first for", [40, 500, 20, 40], Ms, "How long before they slip back."),
         dial(Delay, "delay", "Shots start", [0, 600, 20, 220], MsLater, "How soon they follow the first rain down."),
@@ -119,7 +119,7 @@ pub static DIALS: [About; COUNT] = {
         dial(Strong, "strong", "Brightness of blocks", [0, 100, 5, 50], Percent, "At 0 there are no blocks."),
         dial(Rough, "rough", "Different tones", [0, 100, 5, 70], Percent, "How much one differs from the next."),
         dial(Many, "many", "Characters with a block", [0, 100, 5, 50], Percent, "The rest have nothing behind them."),
-        dial(Fade, "fade", "Fade nearer the end", [0, 100, 5, 30], Percent, "How much the blocks fade as they wait."),
+        dial(Fade, "fade", "Fade nearer the end", [0, 100, 5, 100], Percent, "How much each block fades before its letter lands."),
         dial(Fall, "fall", "Reaches the bottom in", [400, 2500, 50, 1650], Ms, "Lower is faster."),
         dial(Tail, "tail", "Length of the tail", [150, 1500, 25, 700], Ms, "A longer one stays on the screen for longer."),
         dial(Dusk, "dusk", "Brightness of the tail", [0, 100, 5, 35], Percent, "Lower makes the shots stand out more."),
@@ -150,7 +150,20 @@ impl Dial {
         use Dial::*;
         matches!(
             self,
-            Up | Reach | Shoot | Carry | Extra | Trail | Bright | Slip | Peek | Delay | Thin
+            Up | Reach
+                | Shoot
+                | Carry
+                | Extra
+                | Trail
+                | Bright
+                | Glow
+                | Slip
+                | Peek
+                | Delay
+                | Thin
+                | Strong
+                | Many
+                | Fade
         )
     }
 }
@@ -206,6 +219,12 @@ impl Dials {
             }
         }
         any.then_some(dials)
+    }
+
+    /// With this one at its least.
+    pub fn without(mut self, dial: Dial) -> Dials {
+        self.0[dial as usize] = dial.about().least;
+        self
     }
 
     fn written(&self) -> String {
@@ -428,8 +447,8 @@ impl Rain {
 mod tests {
     use super::*;
 
-    /// As it was chosen in the demo.
-    const CHOSEN: &str = "up=0 reach=30 shoot=9 carry=0 extra=0 trail=290 bright=65 flash=280 glow=100 slip=0 peek=40 delay=220 thin=1.75 out=460 after=-340 churn=40 ink=55 strong=50 rough=70 many=50 fade=30 fall=1650 tail=700 dusk=35 dense=65 speed=105";
+    /// As it was chosen in the demo, but for less behind the letters.
+    const CHOSEN: &str = "up=0 reach=30 shoot=9 carry=0 extra=0 trail=290 bright=65 flash=280 glow=0 slip=0 peek=40 delay=220 thin=1.75 out=460 after=-340 churn=40 ink=55 strong=50 rough=70 many=50 fade=100 fall=1650 tail=700 dusk=35 dense=65 speed=105";
 
     fn read_back(rain: &Rain) -> Rain {
         Rain::read(&rain.lines().join("\n"))
