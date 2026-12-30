@@ -468,16 +468,24 @@ impl Home {
             None if self.shown > 0 => vec![(ENTER, "Go"), ("↓", "Recent"), ("Esc", "Quit")],
             None => vec![(ENTER, "Go"), ("Esc", "Quit")],
         };
-        let keys = keys_on_edge(&keys);
-        // History and Options on the right, if there's room beside them for
-        // both, or for Options.
-        let fits = |right: &Line| keys.width() + right.width() + 3 <= area.width as usize;
-        let both = (self.recent.count > 0).then(|| on_edge(&[("H", "History"), OPTIONS]));
-        let right = both.into_iter().chain([on_edge(&[OPTIONS])]).find(fits);
-        let mut frame = boxed("TRANSCLIP", None).title_bottom(keys);
-        if let Some(right) = right.filter(|_| self.o_opens_options()) {
-            frame = frame.title_bottom(right.right_aligned());
+        // History and Options on the right, closer together on a phone, or
+        // else Options, if there's room beside the other keys.
+        let roomy = keys_on_edge(&keys);
+        let both = [("H", "History"), OPTIONS];
+        let mut choices = Vec::new();
+        if self.recent.count > 0 {
+            choices.push((roomy.clone(), on_edge(&both)));
+            choices.extend([false, true].map(|close| closer(&keys, &both, close)));
         }
+        choices.push((roomy.clone(), on_edge(&[OPTIONS])));
+        let fits =
+            |(left, right): &(Line, Line)| left.width() + right.width() + 3 <= area.width as usize;
+        let found = choices.into_iter().find(fits);
+        let frame = boxed("TRANSCLIP", None);
+        let frame = match found.filter(|_| self.o_opens_options()) {
+            Some((left, right)) => frame.title_bottom(left).title_bottom(right.right_aligned()),
+            None => frame.title_bottom(roomy),
+        };
         // The whole window, whatever's in it.
         f.render_widget(ratatui::widgets::Paragraph::new(lines).block(frame), area);
         if self.help {
@@ -831,6 +839,29 @@ fn on_edge(keys: &[(&str, &str)]) -> Line<'static> {
     let mut spans = look::keys(keys, 2).spans;
     spans.extend([Span::raw(" "), Span::styled("─", quiet())]);
     Line::from(spans)
+}
+
+/// Keys for the left and right of the bottom edge with less space between
+/// them, and with `close`, less between each key and its word too.
+fn closer(
+    left: &[(&str, &str)],
+    right: &[(&str, &str)],
+    close: bool,
+) -> (Line<'static>, Line<'static>) {
+    let keys = |keys| {
+        let mut spans = look::keys(keys, 1).spans;
+        for key in spans.iter_mut().step_by(3).filter(|_| close) {
+            key.content = key.content.trim_end().to_string().into();
+        }
+        spans
+    };
+    let line = || Span::styled("─", quiet());
+    let mut start = vec![line()];
+    start.extend(keys(left));
+    start.push(Span::raw(" "));
+    let mut end = keys(right);
+    end.extend([Span::raw(" "), line()]);
+    (Line::from(start), Line::from(end))
 }
 
 fn quiet() -> Style {
@@ -1293,13 +1324,29 @@ mod tests {
         home.show_recent(five());
         let edge = |home: &mut Home, w| frame(home, w, 30).last().unwrap().clone();
         assert!(edge(&mut home, 100).contains("H  History   O  Options"));
-        // On a phone, Overview says so.
+        // On a phone they're closer together, and Overview says so too.
         let phone = frame(&mut home, 59, 40).join("\n");
-        assert!(phone.contains("O  Options"), "{phone}");
+        assert!(phone.contains("H  History  O  Options"), "{phone}");
         assert!(
             phone.contains("H for History, / to search all your transcripts"),
             "{phone}"
         );
+        // At every width the other keys are all there, and so is Options
+        // wherever it was before (Enter is a word on Windows, so wider).
+        let more = ENTER.chars().count() as u16 - 1;
+        for w in 30..=100 {
+            let edge = edge(&mut home, w + more);
+            assert!(edge.ends_with('╯') || w < 35, "{edge}");
+            for word in ["Go", "Recent", "Quit"] {
+                assert!(edge.contains(word) || w < 35, "{w}: {edge}");
+            }
+            assert_eq!(edge.contains("History"), w >= 53, "{w}: {edge}");
+            assert_eq!(edge.contains("Options"), w >= 48, "{w}: {edge}");
+        }
+        // Not once H would go in the box.
+        let mut typed = with("https://youtu.be/");
+        typed.show_recent(five());
+        assert!(!edge(&mut typed, 100).contains("History"));
         // With none kept there's nothing to open.
         assert!(!edge(&mut Home::new(), 100).contains("History"));
     }
@@ -1685,7 +1732,7 @@ mod tests {
             "│   ▶ Arches: the oldest trick in the …   355     14 Nov  │",
             "│   ────────────────────────────────────────────────────  │",
             "│   › All 142 transcripts in History                      │",
-            "╰─ ⏎  Go   ↓  Recent   Esc  Quit ──────────── O  Options ─╯",
+            "╰─ ⏎  Go  ↓  Recent  Esc  Quit ── H  History  O  Options ─╯",
         ];
         assert_eq!(frame(&mut home, 59, 30), want);
         // Every title takes the same width: each "…" is in the same place.

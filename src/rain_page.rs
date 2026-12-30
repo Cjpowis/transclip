@@ -536,6 +536,14 @@ mod tests {
         press(&mut page, KeyCode::Enter);
         assert_eq!(page.rain.name(), Some("Drip"));
         assert_eq!(page.rain.dials().at(Dial::Fall), 1750.0);
+
+        // One that's too long goes by what's kept of it.
+        page.rain.save("My very long storm of it").unwrap();
+        press(&mut page, KeyCode::Down);
+        page.chosen = Row::Save;
+        press(&mut page, KeyCode::Enter);
+        type_in(&mut page, " 2");
+        assert!(screen(&page, 43, 20).contains("Replaces the one with that name."));
     }
 
     #[test]

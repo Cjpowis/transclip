@@ -12,10 +12,10 @@
 //! again. Typing ends it at once, and what's typed is left for the shell.
 
 use std::ffi::OsStr;
-use std::io::{Write, stdout};
+use std::io::{Read, Write, stdout};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
@@ -34,6 +34,10 @@ use crate::{cleanup, settings};
 
 /// Between frames.
 const FRAME: Duration = Duration::from_millis(16);
+
+/// How long tmux has to say what's under the full screen, which takes it a few
+/// thousandths of a second.
+const ASKING: Duration = Duration::from_secs(1);
 
 /// How long a preview stays as it's left.
 const PAUSE: f32 = 700.0;
@@ -229,22 +233,36 @@ impl Under {
     fn now(width: usize, height: usize, after: &str) -> Option<Under> {
         std::env::var_os("TMUX")?;
         let pane = std::env::var_os("TMUX_PANE")?;
-        let asked = Command::new("tmux")
+        let mut tmux = Command::new("tmux")
             .args(["display-message", "-p", "-t"])
             .arg(&pane)
             .args(["#{alternate_saved_y}", ";", "capture-pane", "-aep", "-t"])
             .arg(&pane)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        let said = String::from_utf8_lossy(&asked.stdout);
+        // Read on another thread, so that one that never says isn't waited for.
+        let mut says = tmux.stdout.take()?;
+        let (send, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = send.send(says.read_to_end(&mut all).map(|_| all));
+        });
+        let said = said.recv_timeout(ASKING).ok().and_then(Result::ok);
+        if said.is_none() {
+            let _ = tmux.kill();
+        }
+        let done = tmux.wait().ok()?;
+        let said = said.filter(|_| done.success())?;
+        let said = String::from_utf8_lossy(&said);
         let (cursor, rows) = said.split_once('\n')?;
         let cursor = cursor.parse().ok()?;
-        asked.status.success().then(|| {
-            let typed: Vec<_> = std::env::args().collect();
-            Under::of(rows, cursor, after, (width, height), &typed)
-        })
+        let typed: Vec<_> = std::env::args_os()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        Some(Under::of(rows, cursor, after, (width, height), &typed))
     }
 
     /// `rows` as tmux gives them, down to the cursor's, then `after`, moved up
