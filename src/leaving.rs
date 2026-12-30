@@ -19,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
-use ratatui::backend::{Backend, IntoCrossterm};
+use ratatui::backend::{Backend, CrosstermBackend, IntoCrossterm};
 use ratatui::buffer::Cell;
 use ratatui::crossterm::cursor::{MoveTo, MoveToColumn};
 use ratatui::crossterm::style::{ContentStyle, PrintStyledContent};
@@ -99,11 +99,17 @@ fn rain(terminal: &mut DefaultTerminal, after: &str, dials: Dials) -> Option<Vec
     let given = (std::process::id(), dials, Ink::now());
     let falling = Falling::new(given, (width, height), cleanup::last_drawn(), rows);
     let mut shown = vec![None; width * height];
+    let mut frame = Vec::new();
     let whole = each_frame(falling.ends(), speed, |ms| {
-        let screen = terminal.backend_mut();
-        screen.draw(falling.changes(&mut shown, ms).into_iter())?;
-        Backend::flush(screen)?;
-        Ok(screen.size()? == size)
+        // Each is sent whole: a bit at a time, it takes several writes, and
+        // can be seen half drawn.
+        frame.clear();
+        let changes = falling.changes(&mut shown, ms);
+        CrosstermBackend::new(&mut frame).draw(changes.into_iter())?;
+        let mut out = stdout().lock();
+        out.write_all(&frame)?;
+        out.flush()?;
+        Ok(terminal.size()? == size)
     });
     if !told {
         let _ = cleanup::on_screen(wipe);
