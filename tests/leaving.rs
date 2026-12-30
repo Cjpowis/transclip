@@ -296,3 +296,135 @@ fn it_is_green_whatever_the_accent_colour() {
     assert!(rained.contains("38;2;80;200;120"), "no green");
     assert!(!rained.contains("38;2;255;184;0"), "amber in it");
 }
+
+/// The options file, in the folder that's Transclip's own.
+fn options(run: &Run) -> std::path::PathBuf {
+    let app = if cfg!(target_os = "macos") {
+        "Library/Application Support/transclip"
+    } else {
+        "transclip"
+    };
+    run.home.path().join(app).join("options")
+}
+
+/// Two copies open at once: a profile saved in one isn't lost when something
+/// else is changed in the other.
+#[test]
+fn a_profile_saved_in_another_copy_is_kept() {
+    let mut run = Run::start(&[]);
+    let file = options(&run);
+    let mut kept = std::fs::read_to_string(&file).unwrap();
+    kept.push_str("rain_saved = up=5; Storm\nrain_using = Storm\n");
+    std::fs::write(&file, &kept).unwrap();
+    run.send("o");
+    run.shows("LIVE PREVIEW");
+    std::thread::sleep(Duration::from_millis(60));
+    run.send("\x1b[C");
+    std::thread::sleep(Duration::from_millis(60));
+    run.send(ESC);
+    run.home_again();
+    run.send(ESC);
+    assert_eq!(run.ends().0, Some(0));
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert_ne!(now, kept, "nothing was changed");
+    assert!(now.contains("; Storm\n"), "{now}");
+    assert!(now.contains("rain_using = Storm\n"), "{now}");
+}
+
+/// A transcript that's still to be saved is saved at once, not after the rain,
+/// when the connection may have gone.
+#[test]
+fn what_is_still_to_be_saved_does_not_wait_for_the_rain() {
+    let mut run = Run::keeping(&[]);
+    let file = options(&run).with_file_name("transclip.db");
+    let other = rusqlite::Connection::open(file).unwrap();
+    other.busy_timeout(Duration::from_secs(20)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    run.go(common::QUICK);
+    run.shows("Hello there.");
+    run.send(ESC);
+    run.home_again();
+    other.execute_batch("ROLLBACK").unwrap();
+    run.watches = true;
+    run.send(ESC);
+    run.until("leaving", |run, _| raining(run));
+    std::thread::sleep(Duration::from_millis(500));
+    run.hang_up();
+    run.ends();
+    let kept: i64 = other
+        .query_row("SELECT count(*) FROM transcripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+}
+
+#[test]
+fn it_does_not_rain_when_the_text_file_could_not_be_saved() {
+    let mut run = Run::new();
+    run.watches = true;
+    let folder = run.home.path().join("texts");
+    std::fs::create_dir(&folder).unwrap();
+    run.begin(&[], &["--save", folder.to_str().unwrap()]);
+    run.welcome("2");
+    // Something else is there by the time it's saved.
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    run.go(common::QUICK);
+    run.shows("Hello there.");
+    let asked = Instant::now();
+    run.send("q");
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(1), "{}", after_it(&written));
+    assert!(asked.elapsed() < Duration::from_millis(900), "it rained");
+    restored(&written);
+    assert!(after_it(&written).contains("Couldn't save"));
+}
+
+/// A tmux that never answers doesn't hold up leaving, and is stopped.
+#[test]
+fn a_tmux_that_does_not_answer_is_not_waited_for() {
+    let mut run = Run::new();
+    run.watches = true;
+    let stuck = "#!/bin/sh\ncase \"$*\" in *capture-pane*) ;; *) exit 1 ;; esac\n\
+                 echo $$ > \"$HOME/pids\"\nexec sleep 60\n";
+    common::stand_in(run.bin.path(), "tmux", stuck);
+    run.begin(&["env", "TMUX=/tmp/tmux,1,0", "TMUX_PANE=%0"], &[]);
+    run.welcome("2");
+    let asked = Instant::now();
+    run.send(ESC);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(0));
+    assert!(asked.elapsed() < Duration::from_secs(8), "it waited");
+    restored(&written);
+    let pids = run.pids();
+    run.nothing_left(&pids);
+}
+
+/// Its own path can be any bytes at all, but for a Mac, which has only UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_that_is_not_text_does_not_stop_it_leaving() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut run = Run::new();
+    let says =
+        "#!/bin/sh\ncase \"$*\" in *capture-pane*) ;; *) exit 1 ;; esac\nprintf '0\\n$ x\\n'\n";
+    common::stand_in(run.bin.path(), "tmux", says);
+    let odd = run.bin.path().join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_transclip"), &odd).unwrap();
+    // By a shell, which finds it by a pattern, as it can't be said here.
+    let by = [
+        "sh",
+        "-c",
+        r#"shift; exec "$0"/odd* "$@""#,
+        run.bin.path().to_str().unwrap(),
+    ]
+    .map(String::from);
+    let by: Vec<&str> = by.iter().map(String::as_str).collect();
+    let tmux = ["env", "TMUX=/tmp/tmux,1,0", "TMUX_PANE=%0"];
+    run.begin(&[&tmux[..], &by].concat(), &[]);
+    run.welcome("2");
+    run.watches = true;
+    run.send(ESC);
+    let (code, written) = run.ends();
+    assert_eq!(code, Some(0));
+    restored(&written);
+}

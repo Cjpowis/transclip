@@ -309,9 +309,9 @@ impl Rain {
         self.using > 0 && self.name().is_some()
     }
 
-    /// Whether there's one saved with this name.
+    /// Whether there's one saved with this name, as it would be kept.
     pub fn has(&self, name: &str) -> bool {
-        self.find(name).is_some()
+        named(name).is_ok_and(|name| self.find(&name).is_some())
     }
 
     fn find(&self, name: &str) -> Option<usize> {
@@ -399,6 +399,38 @@ impl Rain {
     /// As it starts, but none that's saved is lost.
     pub fn restore(&mut self) {
         (self.on, self.using) = (true, 0);
+    }
+
+    /// These, with what another Transclip has kept since: `was` is what was in
+    /// the file, and `now` is what's there now. A profile is lost only if it's
+    /// deleted or saved over here, and what isn't changed here is as it is now.
+    pub fn with_kept_since(self, was: &Rain, now: Rain) -> Rain {
+        if now == *was {
+            return self;
+        }
+        if self == *was {
+            return now;
+        }
+        let name = self.name().map(str::to_string);
+        let on = if self.on == was.on { now.on } else { self.on };
+        let mut rain = Rain { on, ..now };
+        // Deleted or renamed here, and the same there as it was.
+        rain.saved
+            .retain(|kept| self.has(&kept.0) || !was.saved.contains(kept));
+        for new in self.saved.iter().filter(|p| !was.saved.contains(p)) {
+            match rain.find(&new.0) {
+                Some(at) => rain.saved[at] = new.clone(),
+                None => rain.saved.push(new.clone()),
+            }
+        }
+        if self.unsaved != was.unsaved {
+            rain.unsaved = self.unsaved;
+        }
+        rain.using = match name {
+            Some(name) => rain.find(&name).map_or(0, |i| i + 1),
+            None => rain.saved.len() + 1,
+        };
+        rain
     }
 
     /// From the lines of the file.
@@ -594,6 +626,56 @@ mod tests {
         rain.delete();
         assert_eq!(rain.name(), Some(START));
         assert!(rain.has("One") && rain.has("Three") && !rain.has("Two"));
+    }
+
+    #[test]
+    fn what_another_transclip_has_kept_since_stays() {
+        let with = |names: &[(&str, &str)]| {
+            let mut rain = Rain::default();
+            for (name, dials) in names {
+                rain.change(Dials::read(dials).unwrap());
+                rain.save(name).unwrap();
+            }
+            rain
+        };
+        let all = |rain: &Rain| -> Vec<String> {
+            let one = |(name, dials): &(String, Dials)| format!("{name} {}", dials.at(Dial::Up));
+            rain.saved.iter().map(one).collect()
+        };
+        let was = with(&[("One", "up=5"), ("Two", "up=10")]);
+        let there = with(&[("One", "up=5"), ("Two", "up=15"), ("Storm", "up=20")]);
+        // Nothing changed here, or nothing there.
+        let same = was.clone().with_kept_since(&was, there.clone());
+        assert_eq!(same, there);
+        let mut here = was.clone();
+        here.turn(Dial::Fall, true);
+        assert_eq!(here.clone().with_kept_since(&was, was.clone()), here);
+        // One made here, one deleted, and one renamed.
+        here.save("Drip").unwrap();
+        here.using = 1;
+        here.delete();
+        let both = here.clone().with_kept_since(&was, there.clone());
+        assert_eq!(all(&both), ["Two 15", "Storm 20", "Drip 10"]);
+        here.using = 1;
+        here.rename("Second").unwrap();
+        // It was changed there, so that one's kept too.
+        let both = here.with_kept_since(&was, there.clone());
+        assert_eq!(all(&both), ["Two 15", "Storm 20", "Second 10", "Drip 10"]);
+        assert_eq!(both.name(), Some("Second"));
+        // What's in use here is still in use, saved or not.
+        let mut here = was.clone();
+        here.turn(Dial::Fall, true);
+        let dials = here.dials();
+        let both = here.with_kept_since(&was, there.clone());
+        assert_eq!((both.name(), both.dials()), (None, dials));
+        assert_eq!(all(&both), all(&there));
+        assert_eq!(read_back(&both), both);
+        // Gone there, with nothing done to it here.
+        let mut here = was.clone();
+        here.on = false;
+        let both = here.with_kept_since(&was, with(&[("One", "up=5")]));
+        assert_eq!((both.on, all(&both)), (false, vec!["One 5".to_string()]));
+        assert_eq!(both.name(), Some(START));
     }
 
     #[test]

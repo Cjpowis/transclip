@@ -594,7 +594,7 @@ fn one_link(args: &Args, link: &str, save_dir: Option<&Path>) -> Result<()> {
         ),
         Ok(None) => after_looking(&mut terminal, args, &keep, link, None, save_dir, &live),
         Ok(Some(viewer::Worked::Failed(e))) => {
-            after_one(&mut terminal, Ok(Ended::Failed(e)), &live)
+            after_one(&mut terminal, Ok(Ended::Failed(e)), &live, &keep)
         }
         Ok(Some(viewer::Worked::Stopped)) => {
             cleanup::close_screen();
@@ -633,19 +633,36 @@ fn after_looking(
             };
             let start = Start::default();
             let ended = one_video(terminal, args, job, save_dir, live, start, keep);
-            after_one(terminal, ended, live)
+            after_one(terminal, ended, live, keep)
         }
         Next::Open(open) => {
             let opened = open_saved(terminal, args, keep, open, save_dir);
             let opened = opened.inspect_err(|_| cleanup::close_screen())?;
-            leaving::close_screen(terminal, &opened.lines);
+            leave(terminal, &opened.lines, keep, opened.problem.as_ref());
             eprint!("{}", opened.lines);
             opened.problem.map_or(Ok(()), Err)
         }
         Next::Back | Next::Quit => {
-            leaving::close_screen(terminal, "");
+            leave(terminal, "", keep, None);
             Ok(())
         }
+    }
+}
+
+/// Close the full screen as Transclip is left, raining it away. Not when
+/// something went wrong: that's said at once. Nor when something's still to be
+/// saved, which mustn't wait for it, as the connection could go meanwhile.
+/// `after` and `problem`: what's about to be printed, and how the run ends.
+fn leave(
+    terminal: &mut DefaultTerminal,
+    after: &str,
+    keep: &Keep,
+    problem: Option<&anyhow::Error>,
+) {
+    if problem.is_none() && keep.trouble().is_empty() {
+        leaving::close_screen(terminal, after);
+    } else {
+        cleanup::close_screen();
     }
 }
 
@@ -655,12 +672,13 @@ fn after_one(
     terminal: &mut DefaultTerminal,
     ended: Result<Ended>,
     live: &Mutex<show::Live>,
+    keep: &Keep,
 ) -> Result<()> {
     if let Ok(Ended::Left { got, saved, .. }) = ended {
         let mut after = summary(&got, &notes(live));
         let (lines, problem) = copied_and_saved(*got, saved);
         after.push_str(&lines);
-        leaving::close_screen(terminal, &after);
+        leave(terminal, &after, keep, problem.as_ref());
         eprint!("{after}");
         return problem.map_or(Ok(()), Err);
     }
@@ -764,6 +782,8 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
     let mut home = home::Home::new();
     let mut settings = settings::Settings::kept();
     home.set_settings(settings.clone());
+    // As it was last in the file, to tell what another Transclip keeps there.
+    let mut rain_kept = settings.rain.clone();
     keep.tidy(settings.tidy);
     // Said once, after an update.
     const WHATS_NEW: &str = "layout-1";
@@ -790,7 +810,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                         Ok(Answer::Picked(1)) => keep.delete_up_to(&last),
                         Ok(Answer::Picked(_)) => {}
                         Ok(Answer::Back | Answer::Quit) => {
-                            leaving::close_screen(&mut terminal, "");
+                            leave(&mut terminal, "", &keep, None);
                             cleanup::deliver(|| keep.finish_while(|| !cleanup::stopping()));
                             eprint!("{}", keep.trouble());
                             return Ok(());
@@ -800,7 +820,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                 }
             }
             Ok(Answer::Back | Answer::Quit) => {
-                leaving::close_screen(&mut terminal, "");
+                leave(&mut terminal, "", &keep, None);
                 return Ok(());
             }
             Err(e) => terminal_gone(e),
@@ -915,14 +935,24 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
                             _ => (chosen.remember, settings.remember) = (remember(), remember()),
                         }
                         let mut said = Vec::new();
+                        let changed = chosen != settings;
+                        if changed {
+                            // Not over a profile saved in another since.
+                            let now = settings::Settings::kept().rain;
+                            chosen.rain = chosen.rain.with_kept_since(&rain_kept, now.clone());
+                            rain_kept = now;
+                        }
                         chosen.apply();
                         home.set_settings(chosen.clone());
-                        if chosen != settings {
+                        if changed {
                             // Not cut off halfway by a signal to stop.
                             let kept =
                                 icons::path().map(|path| cleanup::deliver(|| chosen.write(&path)));
-                            if let Some(Err(e)) = kept {
-                                said.push(format!("Couldn't keep that for next time: {e:#}."));
+                            match kept {
+                                Some(Err(e)) => {
+                                    said.push(format!("Couldn't keep that for next time: {e:#}."));
+                                }
+                                _ => rain_kept = chosen.rain.clone(),
                             }
                         }
                         settings = chosen;
@@ -1112,7 +1142,7 @@ fn from_home(args: &Args, save_dir: Option<&Path>) -> Result<()> {
         }
     };
     match &ended {
-        Ok(()) => leaving::close_screen(&mut terminal, &after),
+        Ok(()) => leave(&mut terminal, &after, &keep, problem.as_ref()),
         Err(_) => cleanup::close_screen(),
     }
     eprint!("{after}");

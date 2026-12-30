@@ -272,7 +272,7 @@ fn voice(tag: &str) -> Option<(Option<String>, usize)> {
     }
     let inside = tag.strip_prefix("<v")?;
     // Not looked for all along a line of tags that never close.
-    let end = inside.bytes().take(LONGEST_NAME).position(|b| b == b'>')?;
+    let end = inside[..inside.floor_char_boundary(LONGEST_NAME)].find('>')?;
     let inside = &inside[..end];
     if !inside.starts_with([' ', '\t', '.']) {
         return None;
@@ -1262,6 +1262,23 @@ mod tests {
         assert!(made.iter().all(|p| p.len() > 100), "{made:#?}");
         assert_eq!(made.concat().matches("Ann:").count(), 1);
         assert_eq!(made.join(" ").split(' ').count(), 301);
+    }
+
+    /// The limit is in bytes, and can fall in the middle of a letter.
+    #[test]
+    fn a_voices_name_can_be_long_but_not_too_long() {
+        for letter in ["a", "é", "灯", "🎙"] {
+            for extra in 0..4 {
+                let spare = LONGEST_NAME - 2 - extra;
+                let name = "b".repeat(extra) + &letter.repeat(spare / letter.len());
+                let fits = format!("<v {name}>Hello.");
+                let (who, length) = voice(&fits).unwrap();
+                assert_eq!(who.as_deref(), Some(name.as_str()));
+                assert_eq!(&fits[length..], "Hello.");
+                let long = format!("<v {name}{}>Hello.", letter.repeat(4));
+                assert_eq!(voice(&long), None, "{letter} {extra}");
+            }
+        }
     }
 
     #[test]

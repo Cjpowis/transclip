@@ -505,6 +505,7 @@ fn put_row_back(stays: bool) {
             let _ = execute!(stdout(), Clear(ClearType::UntilNewLine));
         }
         let _ = disable_raw_mode();
+        hand_over_typed();
         let _ = execute!(stdout(), Show);
     }
 }
@@ -515,7 +516,26 @@ fn restore_terminal() {
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
     let _ = ratatui::try_restore();
+    hand_over_typed();
     let _ = execute!(stdout(), Show);
+}
+
+/// What was typed and not read is for whatever reads the terminal next. On a
+/// Mac, where keys are waited for with kqueue as here, a program that reads a
+/// line at a time wasn't given it until something more was typed: this has it
+/// looked at again.
+fn hand_over_typed() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: it's given room for what it writes, and that's only used once
+    // it has been written.
+    unsafe {
+        let mut now = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if libc::tcgetattr(libc::STDIN_FILENO, now.as_mut_ptr()) == 0 {
+            let mut now = now.assume_init();
+            now.c_lflag |= libc::PENDIN;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const now);
+        }
+    }
 }
 
 /// Open, close or draw on the full screen, taking turns with stopping. Once
