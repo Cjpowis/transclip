@@ -129,6 +129,12 @@ impl Ink {
     }
 }
 
+/// Whether there's anything of it to see: a letter, or a space in a label.
+pub fn seen(cell: &Cell) -> bool {
+    let drawn = Modifier::REVERSED | Modifier::UNDERLINED;
+    cell.symbol() != " " || cell.bg != Color::Reset || cell.modifier.intersects(drawn)
+}
+
 fn cell(letter: char, fg: Color, bg: Color, bold: bool) -> Cell {
     let mut cell = Cell::default();
     cell.set_char(letter).set_fg(fg).set_bg(bg);
@@ -226,7 +232,8 @@ impl Letters {
         cell(letter, fg, self.ink.behind(block), false)
     }
 
-    /// White as it lands, with a glow behind it, and then its own colour.
+    /// White as it lands, with a glow behind it, and then its own colour. A
+    /// label's comes up behind it meanwhile.
     fn landed(&self, ms: f32, at: f32, is: &Cell) -> Cell {
         let lasts = self.dials.at(Flash).min(self.last - at);
         let mut cell = is.clone();
@@ -235,8 +242,13 @@ impl Letters {
             // The terminal's own colours can't be told, so one between.
             let own = rgb(is.fg).unwrap_or(self.ink.lit(0.35));
             let glow = self.part(Glow) * (1.0 - t) * self.left(ms);
+            let behind = match rgb(is.bg) {
+                Some(own) => colour(mix(self.ink.ground, own, t)),
+                None if is.bg != Color::Reset => is.bg,
+                None => self.ink.behind(glow),
+            };
             cell.set_fg(colour(mix(self.ink.bright, own, t * t)))
-                .set_bg(self.ink.behind(glow));
+                .set_bg(behind);
             cell.modifier.remove(Modifier::REVERSED);
             cell.modifier.set(Modifier::BOLD, t < 0.6);
         }
@@ -336,8 +348,8 @@ impl Falling {
         let gone = falling.gone();
         falling.ends = gone;
         if let Some(rows) = &falling.under {
-            let written = |row: &Vec<Cell>| row.iter().any(|cell| cell.symbol() != " ");
-            let lowest = rows.iter().rposition(written).unwrap_or(0);
+            let lowest = rows.iter().rposition(|row| row.iter().any(seen));
+            let lowest = lowest.unwrap_or(0);
             falling.land(lowest, gone);
         } else {
             // The last of it is too faint to see, so the terminal is back while
@@ -405,7 +417,7 @@ impl Falling {
 
     fn letter(&self, x: usize, y: usize) -> Option<&Cell> {
         let is = self.under.as_ref()?.get(y)?.get(x)?;
-        (is.symbol() != " ").then_some(is)
+        seen(is).then_some(is)
     }
 
     /// When the last of the rain has gone from where it leaves nothing.
@@ -778,6 +790,33 @@ mod tests {
             }
         }
         assert!(waited > 500, "{waited}");
+    }
+
+    /// A label is one block of colour, with its spaces, before it's over: it
+    /// isn't left to the terminal to fill them in as the full screen closes.
+    #[test]
+    fn a_label_is_filled_in_with_its_spaces() {
+        let label = Color::Rgb(100, 200, 150);
+        for own in [label, Color::Indexed(2)] {
+            let mut under = rows(&["ls  NEEDS YOU  x"; 12].join("\n"));
+            for cell in under.iter_mut().flat_map(|row| &mut row[3..14]) {
+                cell.set_bg(own).set_fg(Color::Black);
+            }
+            let all = Rect::new(0, 0, 20, 14);
+            let app = Some(Buffer::filled(all, Cell::new("a")));
+            let given = (5, Dials::default(), INK);
+            let falling = Falling::new(given, (20, 14), app, Some(under));
+            let at = |x, y, ms| falling.cell(x, y, ms).unwrap();
+            for (y, x) in (0..12).flat_map(|y| (3..14).map(move |x| (y, x))) {
+                let landing = falling.landings[y * 20 + x].as_ref().expect("never lands");
+                assert_eq!(at(x, y, falling.letters.last - 1.0).bg, own, "{x} {y}");
+                // Nor all at once as it lands, where the colour can be told.
+                if own == label && landing.at + 300.0 < falling.letters.last {
+                    let halfway = at(x, y, landing.at + 140.0).bg;
+                    assert!(halfway != own && halfway != Color::Reset, "{halfway}");
+                }
+            }
+        }
     }
 
     /// Green behind the letters is only for while they wait: as they settle

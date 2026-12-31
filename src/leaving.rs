@@ -28,7 +28,7 @@ use ratatui::crossterm::{event, queue};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-use crate::falling::{Code, Falling, Ink};
+use crate::falling::{Code, Falling, Ink, seen};
 use crate::rain::{Dial, Dials};
 use crate::{cleanup, settings};
 
@@ -236,7 +236,8 @@ impl Under {
         let mut tmux = Command::new("tmux")
             .args(["display-message", "-p", "-t"])
             .arg(&pane)
-            .args(["#{alternate_saved_y}", ";", "capture-pane", "-aep", "-t"])
+            // With the spaces at the end of a row, as they can be coloured.
+            .args(["#{alternate_saved_y}", ";", "capture-pane", "-aepN", "-t"])
             .arg(&pane)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -275,6 +276,9 @@ impl Under {
         typed: &[String],
     ) -> Under {
         let mut rows = cells(rows, usize::MAX);
+        for row in &mut rows {
+            row.truncate(row.iter().rposition(seen).map_or(0, |last| last + 1));
+        }
         rows.resize(cursor, Vec::new());
         // What was typed can go on over a few rows: a link on a phone.
         let prompt = (0..cursor).rev().take(5).find_map(|from| {
@@ -291,10 +295,11 @@ impl Under {
         if !prompt.is_empty() {
             rows.push(prompt.clone());
         }
-        // Half of a wide letter can't be drawn before the other.
+        // Half of a wide letter can't be drawn before the other, but what's
+        // behind it can.
         for cell in rows.iter_mut().flatten() {
             if Span::raw(cell.symbol()).width() != 1 {
-                *cell = Cell::default();
+                cell.set_symbol(" ");
             }
         }
         Under { rows, prompt }
@@ -348,7 +353,7 @@ fn cells(text: &str, width: usize) -> Vec<Vec<Cell>> {
                 // The rest of a wide one has nothing of its own to draw.
                 for _ in 1..wide {
                     let mut cell = Cell::default();
-                    cell.set_symbol("");
+                    cell.set_symbol("").set_style(style);
                     row.push(cell);
                 }
             }
@@ -464,6 +469,26 @@ mod tests {
         assert_eq!(rows, ["$ transclip", "a", "b", "$"]);
         // No room at all, as a terminal can say it has.
         assert_eq!(under("$ transclip", 1, "a\n", (0, 0)).rows.len(), 0);
+    }
+
+    /// As tmux gives a label, a bar right across, and a wide letter in one:
+    /// each row to its full width, with spaces.
+    #[test]
+    fn colour_behind_spaces_is_kept_and_plain_ones_at_the_end_are_not() {
+        let rows = "\x1b[42m M2 \x1b[49m ok      \n\x1b[44m bar      \x1b[49m\n\
+                    \x1b[42m目 \x1b[49m       \n$ transclip\n";
+        let there = under(rows, 4, "", (10, 9)).rows;
+        let bgs = |row: &[Cell]| row.iter().map(|cell| cell.bg).collect::<Vec<_>>();
+        let label = [Color::Indexed(2); 4];
+        assert_eq!(bgs(&there[0]), [&label[..], &[Color::Reset; 3]].concat());
+        assert_eq!(bgs(&there[1]), [Color::Indexed(4); 10]);
+        // Half of a wide letter isn't drawn, but what's behind it is.
+        assert_eq!(bgs(&there[2]), [Color::Indexed(2); 3]);
+        assert_eq!(said(&there[2]), "");
+        // Spaces to the end don't make a row one that goes on to the next.
+        let link = "transclip https://youtu.be";
+        let apart = "$ transclip   \nhttps://yo    \nutu.be        \n";
+        assert_eq!(Under::of(apart, 3, "", (14, 9), &typed(link)).prompt, []);
     }
 
     #[test]
