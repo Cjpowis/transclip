@@ -1,9 +1,9 @@
 # Changelog
 
-## 0.7.1 (31 December 2026)
+## 0.7.2 (31 December 2026)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
-before. Your History carries over.
+before. Your History carries over. (There was no 0.7.1.)
 
 - **Transclip rains away when you quit.** Green Japanese characters fall down
   the screen, the app turns into green symbols and is washed away, and you're

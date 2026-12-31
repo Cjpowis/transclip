@@ -1,6 +1,6 @@
 [package]
 name = "transclip"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 # What releases are built with (.github/workflows/release.yml), so that Clippy
 # refuses anything newer.

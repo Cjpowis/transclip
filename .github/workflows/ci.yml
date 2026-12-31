@@ -1,11 +1,13 @@
 # Checks other people's pull requests on GitHub's own Apple Silicon Mac runner:
 # format, Clippy, tests and a release build. A branch of this repository is a
 # new version that has passed all of this already, so it isn't checked again.
-# release.yml tests every release as it builds it.
+# release.yml tests every release as it builds it. Started by hand on main, this
+# says beforehand whether a new version passes there, as its tag can't be moved.
 name: CI
 
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,8 +22,8 @@ env:
 jobs:
   check:
     name: Format, Clippy, tests and build
-    # Only here, and only from a fork. Main needs this check, and GitHub counts
-    # it as passed when it's skipped like this.
+    # Only here, and only from a fork or by hand. Main needs this check, and
+    # GitHub counts it as passed when it's skipped like this.
     if: >-
       github.repository == 'Cjpowis/transclip' &&
       github.event.pull_request.head.repo.full_name != github.repository
