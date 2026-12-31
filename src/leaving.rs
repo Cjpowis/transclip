@@ -286,7 +286,8 @@ impl Under {
         // One that fills the row has nowhere to be typed at.
         let prompt = prompt.filter(|p| p.len() < width).unwrap_or_default();
         rows.extend(cells(after, width));
-        rows.drain(..(rows.len() + 1).saturating_sub(height));
+        let above = (rows.len() + 1).saturating_sub(height);
+        rows.drain(..above.min(rows.len()));
         if !prompt.is_empty() {
             rows.push(prompt.clone());
         }
@@ -461,6 +462,8 @@ mod tests {
             .map(|row| super::tests::said(row))
             .collect();
         assert_eq!(rows, ["$ transclip", "a", "b", "$"]);
+        // No room at all, as a terminal can say it has.
+        assert_eq!(under("$ transclip", 1, "a\n", (0, 0)).rows.len(), 0);
     }
 
     #[test]

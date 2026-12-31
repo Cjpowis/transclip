@@ -318,11 +318,15 @@ fn a_profile_saved_in_another_copy_is_kept() {
     std::fs::write(&file, &kept).unwrap();
     run.send("o");
     run.shows("LIVE PREVIEW");
-    std::thread::sleep(Duration::from_millis(60));
     run.send("\x1b[C");
-    std::thread::sleep(Duration::from_millis(60));
+    run.until("a change", |_, now| {
+        now.lines()
+            .any(|l| l.contains("Space between videos") && l.contains("Off"))
+    });
     run.send(ESC);
-    run.home_again();
+    run.until("home", |_, now| {
+        now.contains("Paste a link") && !now.contains("LIVE PREVIEW")
+    });
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
     let now = std::fs::read_to_string(&file).unwrap();

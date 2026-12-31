@@ -418,7 +418,10 @@ impl Rain {
         rain.saved
             .retain(|kept| self.has(&kept.0) || !was.saved.contains(kept));
         for new in self.saved.iter().filter(|p| !was.saved.contains(p)) {
+            // Only the capitals of its name are changed here.
+            let renamed = was.find(&new.0).is_some_and(|i| was.saved[i].1 == new.1);
             match rain.find(&new.0) {
+                Some(at) if renamed => rain.saved[at].0 = new.0.clone(),
                 Some(at) => rain.saved[at] = new.clone(),
                 None => rain.saved.push(new.clone()),
             }
@@ -428,7 +431,8 @@ impl Rain {
         }
         rain.using = match name {
             Some(name) => rain.find(&name).map_or(0, |i| i + 1),
-            None => rain.saved.len() + 1,
+            None if rain.unsaved.is_some() => rain.saved.len() + 1,
+            None => 0,
         };
         rain
     }
@@ -676,6 +680,19 @@ mod tests {
         let both = here.with_kept_since(&was, with(&[("One", "up=5")]));
         assert_eq!((both.on, all(&both)), (false, vec!["One 5".to_string()]));
         assert_eq!(both.name(), Some(START));
+        // Named in capitals here, and changed there.
+        let mut here = was.clone();
+        here.using = 2;
+        here.rename("TWO").unwrap();
+        let both = here.with_kept_since(&was, there);
+        assert_eq!(all(&both), ["One 5", "TWO 15", "Storm 20"]);
+        // What isn't saved was the same here, and is put back there.
+        let mut was = was;
+        was.turn(Dial::Fall, true);
+        let mut here = was.clone();
+        here.on = false;
+        let both = here.with_kept_since(&was, with(&[("One", "up=5")]));
+        assert_eq!((both.name(), both.dials()), (Some(START), Dials::default()));
     }
 
     #[test]
