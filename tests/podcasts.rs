@@ -528,13 +528,12 @@ fn podcast_sources_opens_from_options_and_comes_back_there() {
     common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
     run.go(LINK);
     run.shows("Downloading audio");
-    let s = now(&run);
     for want in [
         "turned off",
         "Turned off for this podcast, in Podcast sources.",
         "Transcribing locally with Parakeet",
     ] {
-        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        run.shows(want);
     }
     assert_eq!(asked(&run).len(), before);
     leave_options(&mut run);
@@ -795,14 +794,13 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     run.paste(&MINE.replace("https://", " feed://"));
     run.send("\r");
     run.shows("This looks like the same podcast.");
-    let s = now(&run);
     for want in [
         "8 episodes",
         "8 of 8",
         "1 listed",
         "will show as not confirmed.",
     ] {
-        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        run.shows(want);
     }
     settle();
     run.send("\x1b");
@@ -943,6 +941,7 @@ fn switching_to_apples_is_offered_and_not_done() {
     run.welcome("2");
     to_option(&mut run, "Podcast sources");
     run.send("\r");
+    run.shows("PODCAST SOURCES");
     run.shows("1 podcast ");
     for key in ["\x1b", "\r"] {
         run.send("\r");
@@ -1308,7 +1307,6 @@ fn an_episodes_video_is_found_and_its_link_copied() {
     assert_eq!(addresses, all);
     run.send("v");
     run.shows("Copy a link, or tap it if your terminal opens links.");
-    let s = now(&run);
     for want in [
         " VIDEO ",
         "Apple Podcasts  ✓ full length",
@@ -1316,7 +1314,7 @@ fn an_episodes_video_is_found_and_its_link_copied() {
         "YouTube  not checked",
         "https://youtu.be/abc123XYZ_0",
     ] {
-        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        run.shows(want);
     }
     // Over SSH, by the terminal.
     let copy = |link: &str| {
@@ -1652,7 +1650,6 @@ fn how_it_went_is_shown_on_the_screen() {
     let mut run = on_screen(publish_a_good_one);
     run.begin(&[], &[LINK]);
     run.shows("TRANSCRIPTION TAKEN FROM");
-    let s = now(&run);
     for want in [
         "EPISODE",
         "Apple Podcasts · Harbour Lights Radio · 10:00",
@@ -1662,8 +1659,9 @@ fn how_it_went_is_shown_on_the_screen() {
         "not needed",
         "Maya Reed: Words number 0,",
     ] {
-        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        run.shows(want);
     }
+    let s = now(&run);
     for not in ["captions", "automatic", "Model:"] {
         assert!(!s.contains(not), "{not:?} in:\n{s}");
     }
@@ -1682,14 +1680,13 @@ fn how_it_went_is_shown_on_the_screen() {
     run.begin(&[], &[LINK]);
     let pids = run.pids();
     run.shows("Downloading audio");
-    let s = now(&run);
     for want in [
         "1 ✗ The publisher's transcript",
         "incomplete",
         "It stops at 8:00 of 10:00, so it wasn't used.",
         "Transcribing locally with Parakeet",
     ] {
-        assert!(s.contains(want), "missing {want:?} in:\n{s}");
+        run.shows(want);
     }
     run.send("q");
     run.ends();

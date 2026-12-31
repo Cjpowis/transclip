@@ -45,9 +45,10 @@ pub fn opens_home(args: &[&str]) -> bool {
     true
 }
 
-/// A little longer than a question about what's kept waits, with no key,
-/// before it takes an answer.
-pub const SETTLE: Duration = Duration::from_millis(600);
+/// Longer than a question about what's kept listens, with no key, before it
+/// takes an answer. By half a second, as it's still being drawn when it's seen,
+/// and it only listens after that: a tenth wasn't enough on GitHub's Macs.
+pub const SETTLE: Duration = Duration::from_millis(1000);
 
 pub const ESC: &str = "\x1b";
 pub const ENTER: &str = "\r";
@@ -317,10 +318,14 @@ impl Run {
     pub fn ends(&mut self) -> (Option<i32>, String) {
         let start = Instant::now();
         let mut typed = self.watches;
+        // Not one from before, when the rain was played in Options: this would
+        // go right behind the Esc that leaves, and make it Alt and a space.
+        let before = self.written.len();
         loop {
             self.read();
             // The first thing it does as it leaves is stop the mouse.
-            if !typed && String::from_utf8_lossy(&self.written).contains("\x1b[?1003l") {
+            let since = String::from_utf8_lossy(&self.written[before..]);
+            if !typed && since.contains("\x1b[?1003l") {
                 typed = true;
                 let _ = self.terminal.as_mut().map(|t| t.write_all(b" "));
             }

@@ -918,14 +918,13 @@ fn an_episode_on_screen_is_called_one() {
     run.go("https://podcasts.apple.com/us/podcast/x/id1?i=1000000000002");
     let pids = run.pids();
     run.shows("Apple Podcasts · The Tim Dillon Show · 1:29:29");
-    let now = common::screen(&run.written).join("\n");
-    assert!(now.contains(" EPISODE "), "{now}");
-    assert!(
-        now.contains("1 ✗ The publisher's transcript")
+    run.until("its two places", |_, now| {
+        now.contains(" EPISODE ")
+            && now.contains("1 ✗ The publisher's transcript")
             && now.contains("2 ")
-            && now.contains(" Transcribing locally with Parakeet"),
-        "{now}"
-    );
+            && now.contains(" Transcribing locally with Parakeet")
+    });
+    let now = common::screen(&run.written).join("\n");
     assert!(!now.contains("captions"), "{now}");
     assert!(!now.contains("automatic transcript"), "{now}");
     run.send(ESC);
