@@ -3,12 +3,16 @@
 //! away and, where it's known what's under it, leaves faded blocks of
 //! Japanese characters where its letters are. Shots of code then run down
 //! (or up) onto them, in no order, each landing a letter, until the last of the
-//! prompt's lands as the rain goes.
+//! prompt's lands as the rain goes. The Film profile rains another way: see
+//! `film`.
+
+mod film;
 
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
 
+use self::film::Film;
 use crate::look;
 use crate::rain::Dial::*;
 use crate::rain::{Dial, Dials};
@@ -320,6 +324,8 @@ pub struct Falling {
     landings: Vec<Option<Landing>>,
     /// Down or up each column.
     shots: Vec<Vec<Shot>>,
+    /// If it's to be like the film, all there is to it.
+    film: Option<Film>,
     ends: f32,
 }
 
@@ -343,8 +349,15 @@ impl Falling {
             under,
             landings: (0..width * height).map(|_| None).collect(),
             shots: (0..width).map(|_| Vec::new()).collect(),
+            film: None,
             ends: 0.0,
         };
+        if falling.letters.dials.is_film() {
+            let film = Film::new(&falling);
+            falling.ends = film.ends();
+            falling.film = Some(film);
+            return falling;
+        }
         let gone = falling.gone();
         falling.ends = gone;
         if let Some(rows) = &falling.under {
@@ -546,6 +559,9 @@ impl Falling {
         if ms >= self.ends {
             return Some(self.letter(x, y).cloned().unwrap_or_default());
         }
+        if let Some(film) = &self.film {
+            return film.cell(self, x, y, ms);
+        }
         let (here, first) = self.gets(x, y);
         let age = ms - here;
         if age < 0.0 {
@@ -681,7 +697,6 @@ impl Falling {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rain::DIALS;
     use ratatui::layout::Rect;
     use ratatui::style::Style;
 
@@ -744,18 +759,24 @@ mod tests {
     fn it_leaves_what_is_under_the_app_and_none_of_the_app() {
         for seed in 0..6 {
             for size in [(1, 1), (3, 40), (50, 30), (90, 6)] {
-                ends_well(&falling(seed, "", size, None), "bare");
                 let under = if size.1 < 6 { "$" } else { UNDER };
-                ends_well(&falling(seed, "", size, Some(under)), "tmux");
+                for dials in ["", "film=1"] {
+                    ends_well(&falling(seed, dials, size, None), "bare");
+                    ends_well(&falling(seed, dials, size, Some(under)), "tmux");
+                    ends_well(&falling(seed, dials, size, Some("")), "nothing");
+                }
             }
         }
     }
 
     #[test]
     fn it_ends_well_with_every_dial_at_either_end() {
-        for about in &DIALS {
+        let film = crate::rain::Dials::film();
+        let all = [Dials::default(), film].map(|from| from.used().map(move |a| (from.clone(), a)));
+        for (from, about) in all.into_iter().flatten() {
             for to in [about.least, about.most] {
                 let mut rain = crate::rain::Rain::default();
+                rain.change(from.clone());
                 while rain.dials().along(about.dial) != f32::from(to == about.most) {
                     rain.turn(about.dial, to == about.most);
                 }
@@ -797,16 +818,23 @@ mod tests {
     #[test]
     fn a_label_is_filled_in_with_its_spaces() {
         let label = Color::Rgb(100, 200, 150);
-        for own in [label, Color::Indexed(2)] {
+        let ways = [label, Color::Indexed(2)].map(|own| [(own, ""), (own, "film=1")]);
+        for (own, dials) in ways.into_iter().flatten() {
             let mut under = rows(&["ls  NEEDS YOU  x"; 12].join("\n"));
             for cell in under.iter_mut().flat_map(|row| &mut row[3..14]) {
                 cell.set_bg(own).set_fg(Color::Black);
             }
             let all = Rect::new(0, 0, 20, 14);
             let app = Some(Buffer::filled(all, Cell::new("a")));
-            let given = (5, Dials::default(), INK);
+            let given = (5, Dials::read(dials).unwrap_or_default(), INK);
             let falling = Falling::new(given, (20, 14), app, Some(under));
             let at = |x, y, ms| falling.cell(x, y, ms).unwrap();
+            if falling.film.is_some() {
+                for (y, x) in (0..12).flat_map(|y| (3..14).map(move |x| (y, x))) {
+                    assert_eq!(at(x, y, falling.ends() - 1.0).bg, own, "{x} {y}");
+                }
+                continue;
+            }
             for (y, x) in (0..12).flat_map(|y| (3..14).map(move |x| (y, x))) {
                 let landing = falling.landings[y * 20 + x].as_ref().expect("never lands");
                 assert_eq!(at(x, y, falling.letters.last - 1.0).bg, own, "{x} {y}");
@@ -816,6 +844,44 @@ mod tests {
                     assert!(halfway != own && halfway != Color::Reset, "{halfway}");
                 }
             }
+        }
+    }
+
+    /// As in the film, most of the rain has gone by the time the letters are
+    /// lit, by a stream that goes on past them. The prompt's last is the last.
+    #[test]
+    fn in_film_letters_are_lit_in_the_dark() {
+        let under = [UNDER; 6].join("\n");
+        let falling = falling(3, "film=1", (59, 36), Some(&under));
+        let all = || (0..36).flat_map(|y| (0..59).map(move |x| (x, y)));
+        let is_code = |x, y, ms| {
+            let cell = falling.cell(x, y, ms);
+            cell.is_some_and(|cell| cell.symbol() != " " && cell.symbol() != "a")
+                && falling.letter(x, y).map(Cell::symbol)
+                    != Some(falling.cell(x, y, ms).unwrap().symbol())
+        };
+        let full =
+            |ms: f32| all().filter(|(x, y)| is_code(*x, *y, ms)).count() as f32 / (59.0 * 36.0);
+        let film = falling.film.as_ref().unwrap();
+        let lit = all().filter_map(|(x, y)| {
+            falling.letter(x, y)?;
+            Some((film.lights(x, y).unwrap(), x, y))
+        });
+        let mut lit: Vec<_> = lit.collect();
+        lit.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let most = frames(&falling).map(full).fold(0.0, f32::max);
+        let middle = full(lit[lit.len() / 2].0);
+        assert!(
+            most > 0.3 && middle < most * 0.6,
+            "{most} and then {middle}"
+        );
+        let (at, x, y) = lit[lit.len() - 1];
+        assert_eq!((y, x), (35, 9));
+        assert_eq!(falling.ends(), at + 420.0);
+        for (at, x, y) in lit {
+            let cell = falling.cell(x, y, at).unwrap();
+            assert_eq!(cell.symbol(), falling.letter(x, y).unwrap().symbol());
+            assert_eq!(cell.fg, colour(INK.bright));
         }
     }
 

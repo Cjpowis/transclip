@@ -249,6 +249,7 @@ impl Options {
             return self.step_key(k);
         }
         self.done = None;
+        let rains = self.settings.rain.count();
         let last = Item::ALL.len() - 1;
         let item = self.item();
         match (k.code, typed(k)) {
@@ -294,6 +295,10 @@ impl Options {
             }
             (_, Some('r' | 'R')) if !typing::held(k) => self.settings.reset(item),
             _ => {}
+        }
+        // Changing how fast it rains can keep what wasn't saved.
+        if self.done.is_none() {
+            self.done = self.settings.rain.says_kept(rains);
         }
         // Colours and the clock show at once, here too. What it does waits
         // until Options is left.
@@ -1268,6 +1273,13 @@ mod tests {
         press(&mut o, KeyCode::Char('r'));
         assert_eq!(speed(&o), 105.0);
         assert_eq!(o.value(Item::Rain), "On · Default");
+        // What wasn't saved is kept, and it says so.
+        o.settings.rain.turn(crate::rain::Dial::Fall, true);
+        o.settings.rain.along(true);
+        press(&mut o, KeyCode::Right);
+        let shown = screen(&o, 80, 40);
+        assert!(shown.contains("saved as Earlier 1."), "{shown}");
+        assert!(o.settings.rain.has("Earlier 1"));
     }
 
     /// Letters are typed into the label, r with them; elsewhere r resets.

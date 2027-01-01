@@ -254,7 +254,11 @@ green whatever your accent colour, and Rain speed is how fast it goes.
 the letters land, how bright it all is, and so on. `p` plays it there. To keep
 what you've made, choose Save as a profile and give it a name; `←` `→` on
 Profile go through the ones you have, and you can rename or delete them.
-Default always stays as it is. Letters only land inside tmux, as other
+Settings you haven't saved are never lost by changing another profile or
+pasting others: they're kept as a profile called Earlier 1, and so on.
+Default always stays as it is, and so does Film, which is closer to the film:
+the rain passes, the screen goes dark, and then a stream down each column lights
+its letters. It has fewer things to change. Letters only land inside tmux, as other
 terminals don't say what's under Transclip: there it's the rain, and then a
 moment of code where your prompt will be. It isn't on Windows yet.
 

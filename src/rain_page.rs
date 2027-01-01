@@ -15,7 +15,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::field::{Edit, Field, Look};
 use crate::look::{self, AMBER, ENTER, MUTED, boxed, capped, cut, green};
 use crate::options::{banded, heading, picked};
-use crate::rain::{DIALS, Dial, Dials, Rain};
+use crate::rain::{Dial, Dials, Rain};
 use crate::typing::{self, typed};
 use crate::{cleanup, leaving, viewer};
 
@@ -106,7 +106,7 @@ impl Page<'_> {
         if self.rain.can_be_renamed() {
             rows.extend([Row::Rename, Row::Delete]);
         }
-        rows.extend(DIALS.iter().map(|about| Row::Dial(about.dial)));
+        rows.extend(self.rain.dials().used().map(|about| Row::Dial(about.dial)));
         rows
     }
 
@@ -149,8 +149,12 @@ impl Page<'_> {
             // As the demo of it gives them.
             None => {
                 if let Some(dials) = Dials::read(text) {
-                    self.rain.change(dials);
-                    self.said = Some("Those are the settings you pasted.".into());
+                    let were = self.rain.count();
+                    self.rain.paste(dials);
+                    // Not every row is there for both ways it rains.
+                    self.chosen = Row::Profile;
+                    let kept = self.rain.says_kept(were).unwrap_or_default();
+                    self.said = Some(format!("Those are the settings you pasted. {kept}"));
                 }
             }
         }
@@ -158,6 +162,7 @@ impl Page<'_> {
 
     fn key(&mut self, k: &KeyEvent) -> Option<Act> {
         self.said = None;
+        let were = self.rain.count();
         let rows = self.rows();
         let at = rows.iter().position(|row| *row == self.chosen).unwrap_or(0);
         let last = rows.len() - 1;
@@ -199,6 +204,7 @@ impl Page<'_> {
             }
             _ => {}
         }
+        self.said = self.rain.says_kept(were);
         None
     }
 
@@ -408,7 +414,7 @@ impl Page<'_> {
                     Span::styled("─".repeat(bar - full), Style::new().fg(look::quiet())),
                 ]));
                 lines.extend(wrap(dial.about().help, faint));
-                if dial.needs_letters() && !self.lands {
+                if self.rain.dials().needs_letters(dial) && !self.lands {
                     lines.extend(wrap("Only shows inside tmux.", amber));
                 }
             }
@@ -423,6 +429,9 @@ impl Page<'_> {
                     Row::Profile if self.rain.name().is_none() => {
                         "These aren't saved as a profile yet, but they're used all the same."
                     }
+                    Row::Profile if self.rain.dials().is_film() => {
+                        "Like the film: the rain passes, then a stream down each column lights its letters."
+                    }
                     Row::Profile => "The settings below, by name. Default always stays as it is.",
                     Row::Save => "Keeps the settings below under a name of your own.",
                     Row::Rename => "Gives this profile another name.",
@@ -433,8 +442,9 @@ impl Page<'_> {
             }
         }
         if let Some(said) = &self.said {
-            lines.truncate(ABOUT as usize - 1);
-            lines.extend(wrap(said, amber));
+            let said = wrap(said, amber);
+            lines.truncate((ABOUT as usize).saturating_sub(said.len()));
+            lines.extend(said);
         }
         lines
     }
@@ -443,6 +453,7 @@ impl Page<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rain::DIALS;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyModifiers;
@@ -524,6 +535,21 @@ mod tests {
         press(&mut page, KeyCode::Right);
         assert!(screen(&page, 80, 40).contains("‹ Default ›"));
         assert_eq!(page.rain.dials(), Dials::default());
+        // Film has fewer things to change.
+        press(&mut page, KeyCode::Right);
+        let shown = screen(&page, 80, 40);
+        assert!(shown.contains("‹ Film ›") && shown.contains("Like the film:"));
+        assert!(
+            shown.contains("Whole animation") && !shown.contains("waiting"),
+            "{shown}"
+        );
+        // One of theirs that rains that way says so too.
+        let mut own = Rain::default();
+        own.change(Dials::read("film=1 speed=80").unwrap());
+        own.save("Slow").unwrap();
+        let mut slow = Page::new(&mut own, true);
+        press(&mut slow, KeyCode::Down);
+        assert!(screen(&slow, 80, 40).contains("Like the film:"));
         press(&mut page, KeyCode::Right);
 
         // A change to it goes back in it with two presses of Enter.
@@ -581,6 +607,40 @@ mod tests {
         press(&mut page, KeyCode::Enter);
         type_in(&mut page, "p");
         assert_eq!(page.take(Event::Key(ctrl_c), true), Some(Act::Quit));
+    }
+
+    /// Changing another profile says where what wasn't saved has gone.
+    #[test]
+    fn it_says_what_was_not_saved_is_kept() {
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        let own = rain.dials();
+        let mut page = Page::new(&mut rain, true);
+        press(&mut page, KeyCode::Down);
+        press(&mut page, KeyCode::Right);
+        assert!(!screen(&page, 59, 36).contains("What you had"));
+        assert!(screen(&page, 59, 36).contains("‹ Default ›"));
+        press(&mut page, KeyCode::End);
+        press(&mut page, KeyCode::Right);
+        let shown = screen(&page, 59, 36);
+        assert!(
+            shown.contains("What you had is saved as Earlier 1."),
+            "{shown}"
+        );
+        // Once is enough.
+        press(&mut page, KeyCode::Right);
+        assert!(!screen(&page, 59, 36).contains("What you had"));
+        page.take(Event::Paste("fall=900".into()), true);
+        for w in [40, 59, 80] {
+            let shown = screen(&page, w, 36);
+            assert!(shown.contains("Earlier 2."), "{shown}");
+        }
+        assert_eq!(page.rain.count(), 2);
+        page.rain.along(true);
+        while page.rain.name() != Some("Earlier 1") {
+            page.rain.along(true);
+        }
+        assert_eq!(page.rain.dials(), own);
     }
 
     #[test]
