@@ -1,10 +1,9 @@
 # Changelog
 
-## 0.7.3 (31 December 2026)
+## 0.7.4 (1 January 2027)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
-before. Your History carries over. (There was no 0.7.1 or
-0.7.2.)
+before. Your History carries over. (There was no 0.7.1, 0.7.2 or 0.7.3.)
 
 - **Transclip rains away when you quit.** Green Japanese characters fall down
   the screen, the app turns into green symbols and is washed away, and you're
@@ -17,10 +16,16 @@ before. Your History carries over. (There was no 0.7.1 or
     there it comes back all at once when the rain stops.
   - Not when something went wrong, or when you stop a video that's still being
     worked on: those close at once, as before. Not on Windows yet.
+- **Rain like the film's,** if you'd rather: choose the Film profile. The app
+  dims, long streams of code fall and pass, and then one more goes down each
+  column and lights your letters as it goes by them. It takes a little under
+  four seconds.
 - **Rain on exit has a page of its own in Options.** Turn it off or on, change
   any of 26 things about it, press `p` to play it there, and save what you've
-  made as a profile with a name. Default is always there to go back to. Rain
-  speed is in Options itself.
+  made as a profile with a name. Default and Film are always there to go back
+  to. Rain speed is in Options itself.
+  - What you haven't saved is never lost by changing another profile, or pasting
+    settings: it's kept as a profile called Earlier 1, and so on.
 - **`H` History** is now beside `O` Options at the bottom of the home screen on
   a phone too, not only in a wider window.
 

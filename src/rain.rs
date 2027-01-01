@@ -1,5 +1,6 @@
 //! How it rains as Transclip is left (see `falling`): what can be changed
-//! about it, and profiles of that with names, kept with the other settings.
+//! about it, and profiles of that with names, kept with the other settings. Two
+//! are always there: Default, and Film, which rains another way.
 
 use crate::text;
 
@@ -133,6 +134,11 @@ impl Dial {
         &DIALS[self as usize]
     }
 
+    /// How it starts, in Default.
+    pub fn starts_at(self) -> f32 {
+        f32::from(self.about().start) / self.about().unit.one()
+    }
+
     pub fn section(self) -> &'static str {
         use Dial::*;
         match self {
@@ -146,7 +152,7 @@ impl Dial {
 
     /// Whether it's only seen where it's known what's under the app, so that
     /// letters land on it.
-    pub fn needs_letters(self) -> bool {
+    fn needs_letters(self) -> bool {
         use Dial::*;
         matches!(
             self,
@@ -166,23 +172,80 @@ impl Dial {
                 | Fade
         )
     }
+
+    /// Whether it does anything to the rain that's like the film.
+    fn is_in_film(self) -> bool {
+        use Dial::*;
+        matches!(self, Bright | Flash | Glow | Tail | Dense | Speed)
+    }
 }
 
-/// What every dial's at.
+/// What every dial's at, and which way it rains.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Dials([i16; COUNT]);
+pub struct Dials {
+    at: [i16; COUNT],
+    /// Like the film: the rain passes, and then one stream down each column
+    /// lights its letters.
+    film: bool,
+}
 
 impl Dials {
+    /// As the Film profile has them.
+    pub fn film() -> Dials {
+        let mut dials = Dials {
+            film: true,
+            ..Dials::default()
+        };
+        for (dial, at) in [
+            (Dial::Bright, 90),
+            (Dial::Flash, 420),
+            (Dial::Glow, 35),
+            (Dial::Dense, 100),
+            (Dial::Speed, 100),
+        ] {
+            dials.at[dial as usize] = at;
+        }
+        dials
+    }
+
+    pub fn is_film(&self) -> bool {
+        self.film
+    }
+
+    /// Those that do anything, for the way it rains.
+    pub fn used(&self) -> impl Iterator<Item = &'static About> + use<> {
+        let film = self.film;
+        DIALS
+            .iter()
+            .filter(move |about| !film || about.dial.is_in_film())
+    }
+
+    /// Whether this is only seen where letters land on what's under the app.
+    pub fn needs_letters(&self, dial: Dial) -> bool {
+        match self.film {
+            true => dial == Dial::Glow,
+            false => dial.needs_letters(),
+        }
+    }
+
+    /// As these start, before anything's changed.
+    fn start(&self) -> Dials {
+        match self.film {
+            true => Dials::film(),
+            false => Dials::default(),
+        }
+    }
+
     /// Percents are out of 100, and times in ms.
     pub fn at(&self, dial: Dial) -> f32 {
-        f32::from(self.0[dial as usize]) / dial.about().unit.one()
+        f32::from(self.at[dial as usize]) / dial.about().unit.one()
     }
 
     /// Between its least, 0, and its most, 1.
     pub fn along(&self, dial: Dial) -> f32 {
         let about = dial.about();
         let part = |to: i16| f32::from(to - about.least);
-        part(self.0[dial as usize]) / part(about.most)
+        part(self.at[dial as usize]) / part(about.most)
     }
 
     /// As the page says it.
@@ -206,15 +269,19 @@ impl Dials {
     /// "up=0 reach=30 …", as it's kept, and as the demo gives it. Those
     /// that aren't there are as they start. None if it has none of them.
     pub fn read(text: &str) -> Option<Dials> {
-        let mut dials = Dials::default();
-        let mut any = false;
+        let film = text.split_whitespace().any(|word| word == "film=1");
+        let mut dials = match film {
+            true => Dials::film(),
+            false => Dials::default(),
+        };
+        let mut any = film;
         for (word, number) in text.split_whitespace().filter_map(|w| w.split_once('=')) {
             let about = DIALS.iter().find(|about| about.word == word);
             let number = number.parse::<f32>().ok().filter(|n| n.is_finite());
             if let (Some(about), Some(number)) = (about, number) {
                 let (least, most) = (about.least.into(), about.most.into());
                 let number = (number * about.unit.one()).clamp(least, most);
-                dials.0[about.dial as usize] = number.round() as i16;
+                dials.at[about.dial as usize] = number.round() as i16;
                 any = true;
             }
         }
@@ -223,7 +290,7 @@ impl Dials {
 
     /// With this one at its least.
     pub fn without(mut self, dial: Dial) -> Dials {
-        self.0[dial as usize] = dial.about().least;
+        self.at[dial as usize] = dial.about().least;
         self
     }
 
@@ -231,32 +298,64 @@ impl Dials {
         let all = DIALS
             .iter()
             .map(|d| format!("{}={}", d.word, self.at(d.dial)));
-        all.collect::<Vec<_>>().join(" ")
+        let film = self.film.then(|| "film=1".to_string());
+        film.into_iter().chain(all).collect::<Vec<_>>().join(" ")
     }
 }
 
 impl Default for Dials {
     fn default() -> Dials {
-        Dials(std::array::from_fn(|i| DIALS[i].start))
+        Dials {
+            at: std::array::from_fn(|i| DIALS[i].start),
+            film: false,
+        }
     }
 }
 
-/// The name of the profile that it starts with, which is never changed.
+/// The name of the profile that it starts with.
 pub const START: &str = "Default";
+
+/// The names of those that are always there, and are never changed.
+const BUILT_IN: [&str; 2] = [START, FILM];
+const FILM: &str = "Film";
+
+fn built_in(i: usize) -> Option<Dials> {
+    [Dials::default(), Dials::film()].into_iter().nth(i)
+}
+
+/// Whether it's one of those, in capitals or not.
+fn find_built_in(name: &str) -> Option<usize> {
+    BUILT_IN
+        .iter()
+        .position(|built_in| built_in.eq_ignore_ascii_case(name.trim()))
+}
+
+/// What one that wasn't saved is called once it's kept, with a number.
+const EARLIER: &str = "Earlier";
+
+fn is_earlier(name: &str) -> bool {
+    let number = name.strip_prefix(EARLIER).map(str::trim_start);
+    number.is_some_and(|n| n.parse::<u32>().is_ok())
+}
 
 /// How long a profile's name can be.
 const LONGEST: usize = 24;
 
-const TAKEN: &str = "Default always stays as it is.";
+const TAKEN: &str = "Default and Film always stay as they are.";
 
-/// A name as it's kept, if it can be one.
-fn named(name: &str) -> Result<String, &'static str> {
+/// A name as it's kept.
+fn cleaned(name: &str) -> String {
     let name = text::strip_controls(name).replace(['\n', '\t'], " ");
     let name: String = name.trim().chars().take(LONGEST).collect();
-    match name.trim_end() {
-        "" => Err("Type a name for it."),
-        name if name.eq_ignore_ascii_case(START) => Err(TAKEN),
-        name => Ok(name.to_string()),
+    name.trim_end().to_string()
+}
+
+/// A name as it's kept, if one can be saved with it.
+fn named(name: &str) -> Result<String, &'static str> {
+    match cleaned(name) {
+        name if name.is_empty() => Err("Type a name for it."),
+        name if find_built_in(&name).is_some() => Err(TAKEN),
+        name => Ok(name),
     }
 }
 
@@ -267,7 +366,7 @@ pub struct Rain {
     saved: Vec<(String, Dials)>,
     /// Changed from a profile, and not saved as one.
     unsaved: Option<Dials>,
-    /// Which of `Default`, then those saved, then the one that isn't.
+    /// Which of those built in, then those saved, then the one that isn't.
     using: usize,
 }
 
@@ -287,31 +386,29 @@ impl Rain {
     pub const KEYS: [&str; 4] = ["rain", "rain_saved", "rain_unsaved", "rain_using"];
 
     pub fn dials(&self) -> Dials {
-        match self.using.checked_sub(1) {
-            None => Dials::default(),
-            Some(i) => match self.saved.get(i) {
-                Some((_, dials)) => dials.clone(),
-                None => self.unsaved.clone().unwrap_or_default(),
-            },
-        }
+        let own = |i: usize| match self.saved.get(i - BUILT_IN.len()) {
+            Some((_, dials)) => dials.clone(),
+            None => self.unsaved.clone().unwrap_or_default(),
+        };
+        built_in(self.using).unwrap_or_else(|| own(self.using))
     }
 
     /// The profile in use. None if it isn't saved as one.
     pub fn name(&self) -> Option<&str> {
-        match self.using.checked_sub(1) {
-            None => Some(START),
+        match self.using.checked_sub(BUILT_IN.len()) {
+            None => Some(BUILT_IN[self.using]),
             Some(i) => self.saved.get(i).map(|(name, _)| name.as_str()),
         }
     }
 
     /// Whether the one in use can be renamed and deleted.
     pub fn can_be_renamed(&self) -> bool {
-        self.using > 0 && self.name().is_some()
+        self.using >= BUILT_IN.len() && self.name().is_some()
     }
 
     /// Whether there's one saved with this name, as it would be kept.
     pub fn has(&self, name: &str) -> bool {
-        named(name).is_ok_and(|name| self.find(&name).is_some())
+        self.find(&cleaned(name)).is_some()
     }
 
     fn find(&self, name: &str) -> Option<usize> {
@@ -320,9 +417,24 @@ impl Rain {
         names.position(|saved| saved == name)
     }
 
+    /// Where the profile with this name is, of all of them.
+    fn place(&self, name: &str) -> Option<usize> {
+        let saved = || self.find(name).map(|i| i + BUILT_IN.len());
+        find_built_in(name).or_else(saved)
+    }
+
+    /// A name like this that none of them has, with a number.
+    fn free_name(&self, like: &str) -> String {
+        let mut n = 1;
+        while self.find(&format!("{like} {n}")).is_some() {
+            n += 1;
+        }
+        format!("{like} {n}")
+    }
+
     /// The next profile, or the one before, round to the other end.
     pub fn along(&mut self, forward: bool) {
-        let all = 1 + self.saved.len() + usize::from(self.unsaved.is_some());
+        let all = BUILT_IN.len() + self.saved.len() + usize::from(self.unsaved.is_some());
         let step = if forward { 1 } else { all - 1 };
         self.using = (self.using + step) % all;
     }
@@ -330,7 +442,7 @@ impl Rain {
     pub fn turn(&mut self, dial: Dial, forward: bool) {
         let about = dial.about();
         let mut dials = self.dials();
-        let at = &mut dials.0[dial as usize];
+        let at = &mut dials.at[dial as usize];
         let step = if forward { about.step } else { -about.step };
         *at = (*at + step).clamp(about.least, about.most);
         self.change(dials);
@@ -339,7 +451,7 @@ impl Rain {
     /// Put a dial back as it starts.
     pub fn reset(&mut self, dial: Dial) {
         let mut dials = self.dials();
-        dials.0[dial as usize] = dial.about().start;
+        dials.at[dial as usize] = dials.start().at[dial as usize];
         self.change(dials);
     }
 
@@ -349,13 +461,53 @@ impl Rain {
         if dials == self.dials() {
             return;
         }
-        let saved = self.saved.iter().position(|(_, saved)| *saved == dials);
-        let same = match saved {
-            _ if dials == Dials::default() => Some(0),
-            saved => saved.map(|i| i + 1),
-        };
-        self.unsaved = same.is_none().then_some(dials);
-        self.using = same.unwrap_or(self.saved.len() + 1);
+        if self.name().is_none() {
+            // It's the one that isn't saved that's changed.
+            self.unsaved = None;
+        } else if self.just(&dials).is_none() {
+            self.keep_unsaved();
+        }
+        let same = self.just(&dials);
+        if same.is_none() {
+            self.unsaved = Some(dials);
+        }
+        self.using = same.unwrap_or(self.saved.len() + BUILT_IN.len());
+    }
+
+    /// Where a profile that's just these is, of all of them.
+    fn just(&self, dials: &Dials) -> Option<usize> {
+        let saved = || self.saved.iter().position(|(_, saved)| saved == dials);
+        (0..BUILT_IN.len())
+            .find(|i| built_in(*i).as_ref() == Some(dials))
+            .or_else(|| saved().map(|i| i + BUILT_IN.len()))
+    }
+
+    /// Go by ones from elsewhere. None of them comes from what's in use, so if
+    /// that isn't saved, it's kept.
+    pub fn paste(&mut self, dials: Dials) {
+        if self.name().is_none() && dials != self.dials() {
+            self.keep_unsaved();
+        }
+        self.change(dials);
+    }
+
+    /// Make the one that isn't saved a profile, as there's only room for one:
+    /// what they've made is never lost by changing another.
+    fn keep_unsaved(&mut self) {
+        if let Some(dials) = self.unsaved.take() {
+            self.saved.push((self.free_name(EARLIER), dials));
+        }
+    }
+
+    /// How many are saved.
+    pub fn count(&self) -> usize {
+        self.saved.len()
+    }
+
+    /// What to say if a change has just kept one, when there were this many.
+    pub fn says_kept(&self, were: usize) -> Option<String> {
+        let (name, _) = self.saved.get(were..)?.last()?;
+        Some(format!("What you had is saved as {name}."))
     }
 
     /// Save the dials as they are under this name, in place of any that has
@@ -371,7 +523,7 @@ impl Rain {
             self.saved.len() - 1
         });
         self.saved[at] = (name, dials);
-        self.using = at + 1;
+        self.using = at + BUILT_IN.len();
         Ok(())
     }
 
@@ -380,7 +532,7 @@ impl Rain {
         if !self.can_be_renamed() {
             return Err(TAKEN);
         }
-        let at = self.using - 1;
+        let at = self.using - BUILT_IN.len();
         if self.find(&name).is_some_and(|other| other != at) {
             return Err("Another profile has that name.");
         }
@@ -391,7 +543,7 @@ impl Rain {
     /// Delete the one in use.
     pub fn delete(&mut self) {
         if self.can_be_renamed() {
-            self.saved.remove(self.using - 1);
+            self.saved.remove(self.using - BUILT_IN.len());
             self.using = 0;
         }
     }
@@ -411,7 +563,7 @@ impl Rain {
         if self == *was {
             return now;
         }
-        let name = self.name().map(str::to_string);
+        let mut name = self.name().map(str::to_string);
         let on = if self.on == was.on { now.on } else { self.on };
         let mut rain = Rain { on, ..now };
         // Deleted or renamed here, and the same there as it was.
@@ -421,17 +573,32 @@ impl Rain {
             // Only the capitals of its name are changed here.
             let renamed = was.find(&new.0).is_some_and(|i| was.saved[i].1 == new.1);
             match rain.find(&new.0) {
+                // Each has kept one, and they only happen to be called the same.
+                Some(at)
+                    if is_earlier(&new.0)
+                        && was.find(&new.0).is_none()
+                        && rain.saved[at].1 != new.1 =>
+                {
+                    let free = rain.free_name(EARLIER);
+                    if self.name() == Some(new.0.as_str()) {
+                        name = Some(free.clone());
+                    }
+                    rain.saved.push((free, new.1.clone()));
+                }
                 Some(at) if renamed => rain.saved[at].0 = new.0.clone(),
                 Some(at) => rain.saved[at] = new.clone(),
                 None => rain.saved.push(new.clone()),
             }
         }
         if self.unsaved != was.unsaved {
+            if rain.unsaved != was.unsaved && rain.unsaved != self.unsaved {
+                rain.keep_unsaved();
+            }
             rain.unsaved = self.unsaved;
         }
         rain.using = match name {
-            Some(name) => rain.find(&name).map_or(0, |i| i + 1),
-            None if rain.unsaved.is_some() => rain.saved.len() + 1,
+            Some(name) => rain.place(&name).unwrap_or(0),
+            None if rain.unsaved.is_some() => rain.saved.len() + BUILT_IN.len(),
             None => 0,
         };
         rain
@@ -447,7 +614,8 @@ impl Rain {
                 "rain" => rain.on = value != "off",
                 "rain_saved" => {
                     if let Some((dials, name)) = value.split_once(';')
-                        && let (Some(dials), Ok(name)) = (Dials::read(dials), named(name))
+                        && let (Some(dials), name) = (Dials::read(dials), cleaned(name))
+                        && !(name.is_empty() || name.eq_ignore_ascii_case(START))
                         && !rain.has(&name)
                     {
                         rain.saved.push((name, dials));
@@ -458,9 +626,17 @@ impl Rain {
                 _ => {}
             }
         }
-        rain.using = match rain.find(&using) {
-            Some(i) => i + 1,
-            None if using.is_empty() && rain.unsaved.is_some() => rain.saved.len() + 1,
+        // One of theirs called Film is from before there was one built in.
+        if let Some(at) = rain.find(FILM) {
+            let free = rain.free_name(FILM);
+            if using.eq_ignore_ascii_case(FILM) {
+                using.clone_from(&free);
+            }
+            rain.saved[at].0 = free;
+        }
+        rain.using = match rain.place(&using) {
+            Some(place) => place,
+            None if using.is_empty() && rain.unsaved.is_some() => rain.saved.len() + BUILT_IN.len(),
             None => 0,
         };
         rain
@@ -481,6 +657,8 @@ impl Rain {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     /// As it was chosen in the demo, but for less behind the letters.
@@ -571,9 +749,11 @@ mod tests {
         rain.turn(Dial::Up, true);
         assert_eq!(rain.name(), None);
         let changed = rain.dials();
-        // Default is still there, and so is the change.
+        // Those built in are still there, and so is the change.
         rain.along(true);
         assert_eq!((rain.name(), rain.dials()), (Some(START), Dials::default()));
+        rain.along(true);
+        assert_eq!((rain.name(), rain.dials()), (Some("Film"), Dials::film()));
         rain.along(true);
         assert_eq!((rain.name(), rain.dials()), (None, changed.clone()));
         rain.save("  Storm \n").unwrap();
@@ -583,7 +763,7 @@ mod tests {
         );
         rain.along(true);
         assert_eq!(rain.name(), Some(START));
-        rain.along(true);
+        rain.along(false);
         assert_eq!(rain.name(), Some("Storm"));
         // Changed and changed back, it's the same one.
         rain.turn(Dial::Up, true);
@@ -605,11 +785,186 @@ mod tests {
         rain.delete();
         assert!(rain.rename("Mine").is_err());
         assert_eq!(rain, Rain::default());
-        for name in ["", "  ", "Default", " default "] {
+        for name in ["", "  ", "Default", " default ", "film"] {
             assert!(rain.save(name).is_err(), "{name:?}");
         }
         assert!(rain.save("a name that's too long for one").is_ok());
         assert_eq!(rain.name(), Some("a name that's too long f"));
+    }
+
+    /// Going to Film and back leaves what was chosen as it was, and a change to
+    /// it is a profile of its own.
+    #[test]
+    fn film_is_there_and_changes_nothing_else() {
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        let own = rain.dials();
+        rain.along(false);
+        assert_eq!((rain.name(), rain.can_be_renamed()), (Some("Film"), false));
+        assert!(rain.dials().is_film());
+        assert_eq!(read_back(&rain), rain);
+        rain.along(true);
+        assert_eq!((rain.name(), rain.dials()), (None, own));
+        let mut rain = Rain::default();
+        rain.along(true);
+        rain.turn(Dial::Speed, false);
+        assert_eq!((rain.name(), rain.dials().is_film()), (None, true));
+        rain.save("Slower film").unwrap();
+        assert_eq!(read_back(&rain), rain);
+        // What it's put back to is Film's, not Default's.
+        rain.turn(Dial::Flash, true);
+        rain.reset(Dial::Flash);
+        assert_eq!(rain.name(), Some("Slower film"));
+        rain.reset(Dial::Speed);
+        assert_eq!(rain.name(), Some("Film"));
+        // Only what does something is there to change.
+        assert_eq!(rain.dials().used().count(), 6);
+        assert_eq!(Dials::default().used().count(), COUNT);
+        assert_eq!(Dials::read("film=1"), Some(Dials::film()));
+        assert_eq!(Dials::read("film=0"), None);
+    }
+
+    /// There's room for one that isn't saved: it's kept as a profile before
+    /// another takes its place.
+    #[test]
+    fn what_was_not_saved_is_kept_when_another_profile_is_changed() {
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        let own = rain.dials();
+        rain.along(true);
+        assert_eq!(rain.name(), Some(START));
+        rain.turn(Dial::Flash, true);
+        assert_eq!(rain.name(), None);
+        assert_eq!(rain.saved, [("Earlier 1".to_string(), own.clone())]);
+        // More of the same change is still the one that isn't saved.
+        rain.turn(Dial::Flash, true);
+        assert_eq!(rain.saved.len(), 1);
+        // Another, and it has a name of its own.
+        let second = rain.dials();
+        rain.along(true);
+        rain.turn(Dial::Fall, true);
+        assert_eq!(rain.saved[1], ("Earlier 2".to_string(), second));
+        assert_eq!(read_back(&rain), rain);
+        // Coming to the very same on the way to another doesn't change it.
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        rain.along(true);
+        rain.turn(Dial::Speed, false);
+        assert_eq!((rain.name(), rain.dials()), (Some("Earlier 1"), own));
+        rain.turn(Dial::Speed, false);
+        assert_eq!((rain.name(), rain.saved.len()), (None, 1));
+        // It isn't moved by a change that makes a profile there is.
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        rain.save("Mine").unwrap();
+        rain.turn(Dial::Flash, true);
+        rain.along(true);
+        rain.along(true);
+        rain.along(true);
+        assert_eq!(rain.name(), Some("Mine"));
+        rain.turn(Dial::Speed, true);
+        assert_eq!((rain.name(), rain.saved.len()), (Some(START), 1));
+        assert!(rain.unsaved.is_some());
+    }
+
+    /// All that's pasted is new, so what it takes the place of is kept too.
+    #[test]
+    fn what_was_not_saved_is_kept_when_others_are_pasted() {
+        let mut rain = Rain::default();
+        rain.turn(Dial::Speed, false);
+        let own = rain.dials();
+        let pasted = Dials::read("fall=900").unwrap();
+        rain.paste(pasted.clone());
+        assert_eq!((rain.name(), rain.dials()), (None, pasted.clone()));
+        assert_eq!(rain.saved, [("Earlier 1".to_string(), own)]);
+        // The same again keeps nothing twice.
+        rain.paste(pasted);
+        assert_eq!(rain.saved.len(), 1);
+    }
+
+    /// Two that are open can each have one that isn't saved.
+    #[test]
+    fn what_another_transclip_had_not_saved_is_kept() {
+        let was = Rain::default();
+        let (mut now, mut here) = (was.clone(), was.clone());
+        now.turn(Dial::Fall, true);
+        here.turn(Dial::Speed, false);
+        let (theirs, ours) = (now.dials(), here.dials());
+        let both = here.with_kept_since(&was, now);
+        assert_eq!((both.name(), both.dials()), (None, ours));
+        assert_eq!(both.saved, [("Earlier 1".to_string(), theirs)]);
+    }
+
+    /// Nor do they lose what each has kept, though both call it the same.
+    #[test]
+    fn what_two_transclips_kept_under_one_name_is_all_there() {
+        let was = Rain::default();
+        let made = |dial, then| {
+            let mut rain = was.clone();
+            rain.turn(dial, true);
+            let kept = rain.dials();
+            rain.along(true);
+            rain.turn(then, true);
+            (rain, kept)
+        };
+        let (now, theirs) = made(Dial::Speed, Dial::Flash);
+        let (mut here, ours) = made(Dial::Fall, Dial::Glow);
+        let (their_last, our_last) = (now.dials(), here.dials());
+        let both = here.clone().with_kept_since(&was, now.clone());
+        let kept = |rain: &Rain| rain.saved.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+        assert_eq!(kept(&both), [theirs.clone(), ours.clone(), their_last]);
+        assert_eq!((both.name(), both.dials()), (None, our_last));
+        let names: HashSet<_> = both.saved.iter().map(|p| &p.0).collect();
+        assert_eq!(names.len(), 3);
+        // The one in use here is still the one in use.
+        here.along(false);
+        assert_eq!(
+            (here.name(), here.dials()),
+            (Some("Earlier 1"), ours.clone())
+        );
+        let both = here.with_kept_since(&was, now);
+        assert_eq!(
+            (both.name(), both.dials()),
+            (Some("Earlier 2"), ours.clone())
+        );
+        assert!(kept(&both).contains(&theirs));
+        // So it is when its new name is that of the next one here.
+        let (now, _) = made(Dial::Speed, Dial::Flash);
+        let (mut here, _) = made(Dial::Fall, Dial::Glow);
+        here.along(true);
+        here.turn(Dial::Dusk, true);
+        while here.name() != Some("Earlier 1") {
+            here.along(true);
+        }
+        let all = here.saved.len() + now.saved.len() + 1;
+        let both = here.with_kept_since(&was, now);
+        assert_eq!((both.dials(), both.saved.len()), (ours, all));
+    }
+
+    #[test]
+    fn a_film_of_their_own_from_before_is_still_theirs() {
+        let mut rain = Rain::default();
+        rain.turn(Dial::Fall, true);
+        let own = rain.dials();
+        rain.saved.push(("film".into(), own.clone()));
+        rain.saved.push(("Film 1".into(), Dials::film()));
+        rain.unsaved = None;
+        rain.using = 2;
+        // It has another name, so that there's only one Film.
+        let mut back = read_back(&rain);
+        assert_eq!((back.name(), back.dials()), (Some("Film 2"), own));
+        assert!(back.can_be_renamed() && back.has("Film 1"));
+        back.using = 1;
+        let film = read_back(&back);
+        assert_eq!((film.name(), film.dials()), (Some("Film"), Dials::film()));
+        back.using = 2;
+        // Nor is it lost when another Transclip has changed something else.
+        let mut now = back.clone();
+        now.on = false;
+        let mut here = back.clone();
+        here.turn(Dial::Speed, true);
+        let both = here.with_kept_since(&back, now);
+        assert!(both.has("Film 2") && !both.on);
     }
 
     #[test]
@@ -656,11 +1011,11 @@ mod tests {
         assert_eq!(here.clone().with_kept_since(&was, was.clone()), here);
         // One made here, one deleted, and one renamed.
         here.save("Drip").unwrap();
-        here.using = 1;
+        here.using = 2;
         here.delete();
         let both = here.clone().with_kept_since(&was, there.clone());
         assert_eq!(all(&both), ["Two 15", "Storm 20", "Drip 10"]);
-        here.using = 1;
+        here.using = 2;
         here.rename("Second").unwrap();
         // It was changed there, so that one's kept too.
         let both = here.with_kept_since(&was, there.clone());
@@ -682,7 +1037,7 @@ mod tests {
         assert_eq!(both.name(), Some(START));
         // Named in capitals here, and changed there.
         let mut here = was.clone();
-        here.using = 2;
+        here.using = 3;
         here.rename("TWO").unwrap();
         let both = here.with_kept_since(&was, there);
         assert_eq!(all(&both), ["One 5", "TWO 15", "Storm 20"]);
