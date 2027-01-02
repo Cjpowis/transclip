@@ -8,6 +8,7 @@ use anyhow::Result;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
+use crate::look::Strand;
 use crate::platform::{Platform, Site};
 use crate::transcribe;
 
@@ -77,7 +78,6 @@ impl Icons {
                 Span::styled(FACEBOOK_LOGO, facebook),
                 Span::raw("  "),
                 Span::styled(PODCASTS_LOGO, podcasts),
-                Span::raw(" "),
             ],
             Icons::Badges => vec![
                 Span::styled(format!(" {PLAY} "), badge(YOUTUBE)),
@@ -89,9 +89,31 @@ impl Icons {
         }
     }
 
-    /// How many columns that takes.
-    pub fn width(self) -> usize {
-        self.spans().iter().map(Span::width).sum()
+    /// In front of what goes in the box.
+    pub fn link_mark(self) -> Option<&'static str> {
+        match self {
+            Icons::Off => None,
+            Icons::Small | Icons::Spaced => Some("\u{eb15}"),
+            Icons::Badges => (!cfg!(windows)).then_some("🔗"),
+        }
+    }
+
+    /// Whether they're from a font that has icons.
+    pub fn logos(self) -> bool {
+        matches!(self, Icons::Small | Icons::Spaced)
+    }
+
+    /// A video and sound, for a person's own files, as the sites are drawn.
+    pub fn own(self) -> Vec<Span<'static>> {
+        let gap = if self == Icons::Small { " " } else { "  " };
+        match self {
+            Icons::Off => Vec::new(),
+            _ => vec![
+                Strand::Video.mark_in(self.logos()),
+                Span::raw(gap),
+                Strand::Audio.mark_in(self.logos()),
+            ],
+        }
     }
 
     /// Where a video is from, in one column at the start of its row: the
@@ -102,6 +124,7 @@ impl Icons {
             Site::Known(Platform::YouTube) => (YOUTUBE_LOGO, PLAY, YOUTUBE),
             Site::Known(Platform::Facebook) => (FACEBOOK_LOGO, "f", FACEBOOK),
             Site::Known(Platform::ApplePodcasts) => (PODCASTS_LOGO, NOTE, PODCASTS),
+            Site::Own => ("▷", "▷", crate::look::LINK),
             _ => return None,
         };
         let style = Style::new().fg(colour);
@@ -109,6 +132,15 @@ impl Icons {
             Icons::Off => None,
             Icons::Small | Icons::Spaced => Some(Span::styled(logo, style)),
             Icons::Badges => Some(Span::styled(letter, style.add_modifier(Modifier::BOLD))),
+        }
+    }
+
+    /// The same for one that may be a person's own, which has the mark of what
+    /// it is.
+    pub fn mark_of(self, site: &Site, own: Option<Strand>) -> Option<Span<'static>> {
+        match own {
+            Some(own) if self != Icons::Off => Some(own.mark_in(self.logos())),
+            _ => self.site_mark(site),
         }
     }
 
@@ -122,17 +154,11 @@ impl Icons {
             Icons::Badges => (!cfg!(windows)).then(|| Span::raw("📌")),
         }
     }
+}
 
-    /// A link, in front of what goes in the box: the font's own link icon
-    /// where the logos are from it, otherwise the emoji. None with no icons
-    /// chosen, nor on Windows, whose console font has no emoji.
-    pub fn link_mark(self) -> Option<&'static str> {
-        match self {
-            Icons::Off => None,
-            Icons::Small | Icons::Spaced => Some("\u{eb15}"),
-            Icons::Badges => (!cfg!(windows)).then_some("🔗"),
-        }
-    }
+/// The mark for `site`, as chosen in Options, or a gap.
+pub fn mark(site: &Site) -> Span<'static> {
+    kept().site_mark(site).unwrap_or_else(|| Span::raw(" "))
 }
 
 /// Where the choices in Options are kept.
@@ -219,9 +245,9 @@ mod tests {
 
     #[test]
     fn each_takes_the_columns_it_says() {
-        assert_eq!(Icons::Off.width(), 0);
-        assert_eq!(Icons::Small.width(), 5);
-        assert_eq!(Icons::Spaced.width(), 8);
-        assert_eq!(Icons::Badges.width(), 11);
+        let wide = |spans: Vec<Span>| spans.iter().map(Span::width).sum::<usize>();
+        let widths = |own: bool| Icons::ALL.map(|i| wide(if own { i.own() } else { i.spans() }));
+        assert_eq!(widths(false), [0, 5, 7, 11]);
+        assert_eq!(widths(true), [0, 3, 4, 4]);
     }
 }

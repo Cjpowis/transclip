@@ -255,7 +255,7 @@ fn print_json(what: &impl Serialize) -> Result<()> {
 fn list(all: &[Podcast]) -> Result<()> {
     if all.is_empty() {
         return print(
-            "No podcasts yet. Turn on Remember podcasts in Options, or add one with: transclip podcasts add",
+            "No podcasts yet. Turn on \"Remember podcasts I've used\" in Options, or add one with: transclip podcasts add",
         );
     }
     let all: Vec<&Podcast> = all.iter().collect();

@@ -1,14 +1,15 @@
 //! A box to type in: what's in it, where typing goes, and how it looks.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::look::{self, INK, LIGHT, MUTED, cut, green, label_style};
 use crate::text;
 
+#[derive(Clone)]
 pub struct Field {
     text: String,
     /// Where typing goes, as a byte position in it.
@@ -26,6 +27,7 @@ pub enum Edit {
 }
 
 /// How it's drawn.
+#[derive(Default)]
 pub struct Look<'a> {
     /// In front of what's typed.
     pub label: &'a str,
@@ -37,8 +39,50 @@ pub struct Look<'a> {
     pub hint: &'a str,
     /// A key button on its right.
     pub key: Option<&'a str>,
+    /// What's different about it while there's something to draw the eye to.
+    pub glow: Glow,
     /// Whether typing goes in it, and the cursor is showing just now.
     pub focus: Option<bool>,
+}
+
+/// Colours in place of the usual ones; None leaves one as it is.
+#[derive(Default)]
+pub struct Glow {
+    /// The key button's.
+    pub key: Option<Style>,
+    /// The box's edge's.
+    pub edge: Option<Color>,
+    /// Words in place of the placeholder and what goes with it, drawn so, if
+    /// they fit.
+    pub words: Vec<Span<'static>>,
+}
+
+/// A key button that has nothing to do just now.
+pub fn unlit() -> Style {
+    Style::new().fg(LIGHT).bg(look::quiet())
+}
+
+/// How long the cursor shows for, and then is gone for.
+const BLINK: Duration = Duration::from_millis(500);
+
+/// Whether the cursor's showing, that long after it last moved, and how long
+/// until that changes.
+fn blinking(since: Duration) -> (bool, Duration) {
+    let (blinks, into) = (
+        since.as_nanos() / BLINK.as_nanos(),
+        since.as_nanos() % BLINK.as_nanos(),
+    );
+    let left = BLINK - Duration::from_nanos(into as u64);
+    (blinks.is_multiple_of(2), left)
+}
+
+/// How long a page with nothing pressed stays as it is, so how long to wait for
+/// a key before drawing it again: until the clock changes, or the cursor in
+/// `typing`, the box that's being typed in, if there's one. Drawn at any other
+/// times, a blink would be longer or shorter than the one before it.
+pub fn stays_for(typing: Option<&Field>) -> Duration {
+    let clock = look::until_the_minute();
+    typing.map_or(clock, |f| blinking(f.moved.elapsed()).1.min(clock))
 }
 
 impl Field {
@@ -58,6 +102,11 @@ impl Field {
         self.text.is_empty()
     }
 
+    /// Whether typing goes after all of it.
+    pub fn at_end(&self) -> bool {
+        self.cursor == self.text.len()
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
@@ -71,7 +120,7 @@ impl Field {
 
     /// Whether the cursor is showing just now, as it blinks.
     pub fn blink(&self) -> bool {
-        (self.moved.elapsed().as_millis() / 500).is_multiple_of(2)
+        blinking(self.moved.elapsed()).0
     }
 
     /// Put words in where the cursor is. Says whether there were any.
@@ -114,19 +163,17 @@ impl Field {
     pub fn lines(&self, width: usize, look: &Look) -> [Line<'static>; 3] {
         let width = width.max(4);
         let inner = width - 2;
-        let edge = Style::new().fg(if look.focus.is_some() {
-            green()
-        } else {
-            look::quiet()
+        let edge = Style::new().fg(match (look.glow.edge, look.focus) {
+            (Some(edge), _) => edge,
+            (None, Some(_)) => green(),
+            (None, None) => look::quiet(),
         });
         // Only if that leaves room to type in, as with the label. Lit while
         // typing goes in the box.
-        let lit_key = if look.focus.is_some() {
-            label_style()
-        } else {
-            let ink = if look::dark() { LIGHT } else { INK };
-            Style::new().fg(ink).bg(look::quiet())
-        };
+        let lit_key = look.glow.key.unwrap_or(match look.focus {
+            Some(_) => label_style(),
+            None => unlit(),
+        });
         let key = look
             .key
             .map(|key| Span::styled(format!(" {key} "), lit_key))
@@ -153,8 +200,13 @@ impl Field {
         let cursor = look.focus.unwrap_or(false);
         if self.text.is_empty() {
             spans.push(Span::styled(" ", lit(cursor)));
-            let wide = textwrap::core::display_width;
             let mut left = room.saturating_sub(1);
+            let glowing: usize = look.glow.words.iter().map(Span::width).sum();
+            if (1..=left).contains(&glowing) {
+                left = 0;
+                spans.extend(look.glow.words.iter().cloned());
+            }
+            let wide = textwrap::core::display_width;
             // The mark only with the whole of what goes in, then the example
             // only if it fits whole too.
             let mark = look.mark.map(|m| format!("{m} "));
@@ -256,10 +308,10 @@ mod tests {
                 let look = Look {
                     label,
                     placeholder: "Search your transcripts",
-                    mark: Some("\u{eb15}"),
-                    hint: "e.g. youtu.be or fb.watch",
                     key,
+                    glow: Default::default(),
                     focus: Some(true),
+                    ..Look::default()
                 };
                 for width in 6..80 {
                     for line in field.lines(width, &look) {
@@ -274,23 +326,18 @@ mod tests {
         Look {
             label: "",
             placeholder: "Paste video link…",
-            mark: Some("\u{eb15}"),
-            hint: "e.g. youtu.be or fb.watch",
             key: Some("⏎"),
+            glow: Default::default(),
             focus,
+            ..Look::default()
         }
     }
 
     #[test]
-    fn an_empty_box_shows_its_mark_what_goes_in_it_and_an_example() {
+    fn an_empty_box_shows_what_goes_in_it() {
         let field = Field::new();
         let row = |width| field.lines(width, &home_look(Some(false)))[1].to_string();
-        assert_eq!(
-            row(55),
-            "│  \u{eb15} Paste video link…  e.g. youtu.be or fb.watch   ⏎ │"
-        );
-        // The example goes first where there isn't room for it, then the mark.
-        assert_eq!(row(40), "│  \u{eb15} Paste video link…               ⏎ │");
+        assert_eq!(row(40), "│  Paste video link…                 ⏎ │");
         assert_eq!(row(20), "│  Paste video…  ⏎ │");
     }
 
@@ -349,5 +396,27 @@ mod tests {
                 assert!(w <= room, "{w} > {room}: {b}{a}{c}");
             }
         }
+    }
+
+    /// Waiting as long as it says is just long enough to see the cursor change.
+    #[test]
+    fn a_page_is_drawn_again_just_as_its_cursor_changes() {
+        let ns = Duration::from_nanos(1);
+        for since in [0, 1, 250, 499, 500, 501, 753, 999, 1000, 86_400_250] {
+            let since = Duration::from_millis(since);
+            let (showing, left) = blinking(since);
+            assert!(
+                left > Duration::ZERO && left <= BLINK,
+                "{since:?}: {left:?}"
+            );
+            assert_eq!(blinking(since + left - ns).0, showing, "{since:?}");
+            assert_ne!(blinking(since + left).0, showing, "{since:?}");
+        }
+        // It starts by showing.
+        assert!(blinking(Duration::ZERO).0);
+        // With no box it's as long as the clock's the same.
+        let field = Field::new();
+        assert!(stays_for(Some(&field)) <= BLINK);
+        assert!(stays_for(None) <= Duration::from_secs(60));
     }
 }

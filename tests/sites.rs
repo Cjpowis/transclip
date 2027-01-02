@@ -744,7 +744,7 @@ fn a_video_you_have_on_another_site_is_asked_about_once_looked_up() {
     run.shows("Esc  Back");
     assert_eq!(run.lookups(), 2);
     run.send(ESC);
-    run.shows("All 2 transcripts in History");
+    run.shows(" ×2 ");
     let now = common::screen(&run.written).join("\n");
     assert_eq!(now.matches("Rockets on Facebook SRT").count(), 1, "{now}");
 

@@ -3,11 +3,10 @@
 
 use crate::dates::Day;
 use crate::field::{Field, Look};
-use crate::history::{Copy, Place};
-use crate::home::HEADING;
-use crate::look::ENTER;
+use crate::history::{Binned, Copy, Keeping, Place};
+use crate::look::{self, ENTER};
 use crate::platform::{Site, capitalised};
-use crate::question::{Question, bold, gap, muted, plain};
+use crate::question::{Means, Question, bold, gap, muted, plain};
 use crate::{HERE, text, transcribe};
 
 /// What can be done about it.
@@ -19,6 +18,14 @@ pub enum Choice {
     OpenInstead(i64),
     /// Do it again, from here and nowhere else.
     Again(Place),
+    /// The same, by ElevenLabs.
+    Online,
+    /// Put back the one that's in the bin, and open it.
+    Restore(i64),
+    /// Make one as if there had never been any.
+    New,
+    /// The same, and wipe the old ones from the bin once it's made.
+    Fresh,
 }
 
 /// What this computer can do just now.
@@ -29,17 +36,21 @@ pub struct Now {
     pub version: &'static str,
     /// Whether it's here already, or has to be downloaded.
     pub has_model: bool,
+    /// Whether ElevenLabs can be asked: there's a key for it.
+    pub online: bool,
     /// Whether what's opened is copied.
     pub copies: bool,
     pub today: Day,
 }
 
 impl Now {
-    pub fn here(copies: bool, today: Day) -> Now {
+    /// `online`: whether ElevenLabs is to be offered, if there's a key for it.
+    pub fn here(copies: bool, online: bool, today: Day) -> Now {
         Now {
             model: transcribe::MODEL,
             version: env!("CARGO_PKG_VERSION"),
             has_model: !transcribe::model_missing(),
+            online: online && crate::scribe::has_key(),
             copies,
             today,
         }
@@ -169,6 +180,8 @@ pub fn question(
         };
         add(open.into(), "instant", Choice::Open(copy.id));
     }
+    let online =
+        copy.place == Place::Here && copy.model.as_deref().and_then(crate::scribe::who).is_some();
     let looked = !site.is_podcasts() || looks_for_publishers(copy.version.as_deref());
     // Here first, as the others are tried by themselves before it.
     for &place in site.places().iter().rev() {
@@ -179,13 +192,21 @@ pub fn question(
             (Place::Here, Listening::Cannot) if site.is_podcasts() && !now.has_model => {
                 "650 MB first"
             }
-            _ if place == copy.place && !several => "last time",
+            _ if place == copy.place && !several && !online => "last time",
             (Place::Here, Listening::Cannot) => "English only",
             _ if looked && copy.had_nothing.contains(&place) => "none before",
             _ => "",
         };
         let words = format!("Again, {}", place_name(place, site));
         add(words, right, Choice::Again(place));
+        if place == Place::Here && now.online {
+            let right = if online && !several {
+                "last time"
+            } else {
+                "paid"
+            };
+            add("Again, with ElevenLabs".into(), right, Choice::Online);
+        }
     }
     let keeps_both = if several {
         "Doing it again keeps them all, the new one first."
@@ -248,16 +269,15 @@ pub fn question(
     field.insert(pasted);
     let question = Question {
         label: "TRANSCLIP",
-        top: vec![bold(HEADING), gap()],
-        top_right: Vec::new(),
+        top: Vec::new(),
         field: Some(Box::new(move |width| {
             let look = Look {
                 label: "",
                 placeholder: "",
-                mark: None,
-                hint: "",
                 key: Some(ENTER),
+                glow: Default::default(),
                 focus: None,
+                ..Look::default()
             };
             let mut lines = field.lines(width, &look).to_vec();
             lines.push(Default::default());
@@ -265,6 +285,7 @@ pub fn question(
         })),
         asks,
         answers,
+        means: Vec::new(),
         under: vec![gap(), muted(under)],
         chosen: Some(chosen),
         back,
@@ -274,16 +295,111 @@ pub fn question(
     Some((question, choices))
 }
 
+/// Ask what to do about a video whose transcript was deleted and is in the bin:
+/// put it back, or make a new one and either leave the old one or wipe it.
+pub fn in_the_bin(
+    old: &Binned,
+    keeping: &Keeping,
+    today: Day,
+    back: bool,
+) -> (Question, Vec<Choice>) {
+    let since = match old.when.day.before(today) {
+        ..=0 => "today".to_string(),
+        1 => "yesterday".into(),
+        _ => old.when.day.day_and_month(),
+    };
+    let goes = match keeping.goes(old.when.day).map(|day| -day.before(today)) {
+        None => "Leaves the old one in the bin".to_string(),
+        Some(..=1) => "Leaves the old one in the bin. It goes in a day".into(),
+        Some(n) => format!("Leaves the old one in the bin. It goes in {n} days"),
+    };
+    let means = [
+        (
+            "Avoids the wait for a new transcript".to_string(),
+            look::waits(),
+        ),
+        (goes, look::BROWN),
+        ("Deletes the old one from the bin".into(), look::RED),
+    ];
+    let question = Question {
+        label: "YOU'VE HAD THIS ONE",
+        top: Vec::new(),
+        field: None,
+        asks: vec![
+            gap(),
+            bold(old.title.clone()),
+            muted(format!("In the bin since {since}")),
+            gap(),
+        ],
+        answers: ["Restore it (instant)", "Make a new one", "Get a fresh one"]
+            .map(|words| (words.to_string(), String::new()))
+            .into(),
+        means: means
+            .into_iter()
+            .map(|(words, colour)| Means {
+                answer: look::GO,
+                words,
+                colour,
+            })
+            .collect(),
+        under: vec![gap()],
+        chosen: Some(0),
+        back,
+        drawn: std::cell::Cell::new((0, usize::MAX)),
+        settle: std::time::Duration::ZERO,
+    };
+    let choices = vec![Choice::Restore(old.id), Choice::New, Choice::Fresh];
+    (question, choices)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dates::When;
     use crate::question::tests::frame;
 
+    #[test]
+    fn one_in_the_bin_can_come_back_or_be_made_again() {
+        let day = |day| Day { day, ..NOW.today };
+        let old = Binned {
+            id: 7,
+            title: "Ten things about gravel".into(),
+            words: 2104,
+            when: When {
+                day: day(22),
+                hour: 9,
+                minute: 0,
+            },
+            site: crate::platform::Site::Known(crate::platform::Platform::YouTube),
+            own: None,
+        };
+        let (question, choices) = in_the_bin(&old, &Keeping::default(), NOW.today, true);
+        assert_eq!(choices, [Choice::Restore(7), Choice::New, Choice::Fresh]);
+        let shown = frame(&question, 59, 24).join("\n");
+        for line in [
+            "YOU'VE HAD THIS ONE",
+            "In the bin since yesterday",
+            "1  Restore it (instant)",
+            "Avoids the wait for a new transcript",
+            "Leaves the old one in the bin. It goes in 29 days",
+            "Deletes the old one from the bin",
+        ] {
+            assert!(shown.contains(line), "{line}\n{shown}");
+        }
+        // Too short for those lines: the answers are all still there.
+        let short = frame(&question, 59, 7).join("\n");
+        assert!(short.contains("Get a fresh one"), "{short}");
+        assert!(!short.contains("Avoids"), "{short}");
+        for (w, h) in [(12, 5), (24, 40), (59, 4), (120, 60)] {
+            frame(&question, w, h);
+        }
+    }
+
     const NOW: Now = Now {
         model: transcribe::MODEL,
         version: "0.3.0",
         has_model: true,
+        online: false,
         copies: true,
         today: Day {
             year: 2026,
@@ -318,24 +434,11 @@ mod tests {
         question(copies, "https://youtu.be/abc123XYZ_0", &youtube, now, true).unwrap()
     }
 
-    #[cfg(not(windows))]
-    #[test]
-    fn the_icons_beside_the_heading_carry_on_from_the_home_screen() {
-        let (mut question, _) = ask(&[one(Place::Auto)], NOW);
-        question.top_right = crate::icons::Icons::Badges.spans();
-        let heading = format!("│ {HEADING}{} ▶   f   ♪  │", " ".repeat(10));
-        assert_eq!(frame(&question, 59, 40)[1], heading);
-        // With no room beside it, the heading alone.
-        assert!(!frame(&question, 50, 40)[1].contains(" f "));
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn one_from_youtube_is_opened_and_can_be_done_again_here() {
         let want = [
             "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from video and audio                      │",
-            "│                                                         │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://youtu.be/abc123XYZ_0                      ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
@@ -396,7 +499,7 @@ mod tests {
             "│ Doing it again would give the same words.               │",
             "╰─ ↑↓  Choose   ⏎  Go   1-4  Pick   Esc  Back   q  Quit ──╯",
         ];
-        assert_eq!(frame(&question, 59, 40)[10..], want);
+        assert_eq!(frame(&question, 59, 40)[8..], want);
         // With an older model, listening again makes a new one. Opening is
         // still the one highlighted.
         let older = Copy {
@@ -426,6 +529,7 @@ mod tests {
     fn the_model_that_made_it_may_have_been_deleted_since() {
         let no_model = Now {
             has_model: false,
+            online: false,
             ..NOW
         };
         let (question, _) = ask(&[one(Place::Here)], no_model);
@@ -545,6 +649,7 @@ mod tests {
     fn what_listening_would_do_is_said_and_none_is_called_better() {
         let no_model = Now {
             has_model: false,
+            online: false,
             ..NOW
         };
         let french = Copy {
@@ -584,6 +689,7 @@ mod tests {
     fn doing_it_again_here_is_never_cut_short_on_a_phone() {
         let no_model = Now {
             has_model: false,
+            online: false,
             ..NOW
         };
         let rows = frame(&ask(&[one(Place::Here)], no_model).0, 59, 40);
@@ -629,7 +735,7 @@ mod tests {
             "│ it again would give the same words.                     │",
             "╰─ ↑↓  Choose   ⏎  Go   1-6  Pick   Esc  Back   q  Quit ──╯",
         ];
-        assert_eq!(frame(&question, 59, 40)[7..], want);
+        assert_eq!(frame(&question, 59, 40)[5..], want);
         // The default is highlighted, and opening another makes it the default.
         assert_eq!(question.chosen, Some(0));
         assert_eq!(choices[0], Choice::Open(9));

@@ -65,6 +65,14 @@ pub struct Run {
     pub copies: bool,
     /// It's over SSH, so copying is through the terminal.
     pub over_ssh: bool,
+    /// Whether keys are shown beside their words, as Options can have them,
+    /// which most of what's looked for here is written for.
+    pub keys_beside: bool,
+    /// Asked for its colours, the terminal says it's black on white. Otherwise
+    /// it doesn't say, as many don't.
+    pub says_light: bool,
+    /// Or dark. With neither, it doesn't say.
+    pub says_dark: bool,
     /// Watch it leave to the end, rather than type something, which cuts the
     /// rain short.
     pub watches: bool,
@@ -100,7 +108,7 @@ impl Run {
     /// enough to take an answer.
     pub fn welcome(&mut self, answer: &str) {
         self.shows("Keep a history of your transcripts?");
-        std::thread::sleep(SETTLE);
+        self.listening();
         self.send(answer);
         self.home_again();
     }
@@ -117,6 +125,11 @@ impl Run {
         }
         // This computer's own clipboard is left alone.
         super::stand_in(bin.path(), "pbcopy", "#!/bin/sh\ncat >> \"$HOME/pbcopy\"\n");
+        super::stand_in(
+            bin.path(),
+            "pbpaste",
+            "#!/bin/sh\ncat \"$HOME/pbpaste\" 2>/dev/null\n",
+        );
         Run {
             program: None,
             terminal: None,
@@ -128,12 +141,27 @@ impl Run {
             over_ssh: false,
             watches: false,
             zone: None,
+            keys_beside: true,
+            says_light: false,
+            says_dark: false,
         }
     }
 
     /// Start it, in a new terminal. What the last one wrote is forgotten.
     pub fn begin(&mut self, by: &[&str], args: &[&str]) {
         self.end();
+        if self.keys_beside {
+            let app = self.home.path().join(match cfg!(target_os = "macos") {
+                true => "Library/Application Support/transclip",
+                false => "transclip",
+            });
+            let options = app.join("options");
+            let mut said = std::fs::read_to_string(&options).unwrap_or_default();
+            if !said.contains("key_hints") && std::fs::create_dir_all(&app).is_ok() {
+                said.push_str("key_hints = beside\n");
+                std::fs::write(options, said).unwrap();
+            }
+        }
         let _turn = super::one_at_a_time();
         let (ours, theirs) = terminal();
         let end = || Stdio::from(theirs.try_clone().unwrap());
@@ -194,11 +222,37 @@ impl Run {
             && let Ok(n @ 1..) = terminal.read(&mut some)
         {
             // Asked what kind of terminal this is, which every terminal
-            // answers (Transclip asks, with whether it's dark, which this one
-            // doesn't say): answer as one would, so it needn't wait.
-            let asks = some[..n].windows(3).filter(|w| *w == b"\x1b[c").count();
-            for _ in 0..asks {
-                let _ = terminal.write_all(b"\x1b[?62;22c");
+            // answers (Transclip asks, with what its colours are): answer as
+            // one would, so it needn't wait.
+            let asks: [(&[u8], &[u8], bool); 5] = [
+                (
+                    b"\x1b]10;?",
+                    b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+                    self.says_dark,
+                ),
+                (
+                    b"\x1b]11;?",
+                    b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+                    self.says_dark,
+                ),
+                (
+                    b"\x1b]10;?",
+                    b"\x1b]10;rgb:0000/0000/0000\x1b\\",
+                    self.says_light,
+                ),
+                (
+                    b"\x1b]11;?",
+                    b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
+                    self.says_light,
+                ),
+                (b"\x1b[c", b"\x1b[?62;22c", true),
+            ];
+            for at in 0..n {
+                for (ask, answer, _) in asks.iter().filter(|(_, _, says)| *says) {
+                    if some[at..n].starts_with(ask) {
+                        let _ = terminal.write_all(answer);
+                    }
+                }
             }
             self.written.extend_from_slice(&some[..n]);
         }
@@ -270,8 +324,98 @@ impl Run {
         }
     }
 
+    /// Let some time go by, still reading what it draws. With nobody reading,
+    /// it can be held up part way through a page on a busy computer, and a
+    /// page takes no answer that came before it was all there.
+    pub fn wait(&mut self, time: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            self.read();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Read until it's stopped drawing. A Mac passes on a page a little at a
+    /// time, and one for a light terminal took up to a third of a second after
+    /// its first words were there. It isn't listening until it's done.
+    fn drawn(&mut self) {
+        let start = Instant::now();
+        let mut last = start;
+        while last.elapsed() < Duration::from_millis(100) {
+            assert!(start.elapsed() < Duration::from_secs(20), "still drawing");
+            let before = self.written.len();
+            self.read();
+            if self.written.len() > before {
+                last = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Until it's drawn all of its page, and has listened for as long as a
+    /// question does before it takes an answer. Reading all the while: a Mac
+    /// holds up a program whose page nobody reads.
+    pub fn listening(&mut self) {
+        self.drawn();
+        self.wait(SETTLE);
+    }
+
     pub fn shows(&mut self, words: &str) {
         self.until(words, |_, now| now.contains(words));
+    }
+
+    /// The row that's chosen, as it's drawn. (In Options' preview one is too.)
+    /// Not one of a podcast's numbered addresses, "▌ 1  feeds.site.com": that's
+    /// the page before, if it's still there when its own page is waited for.
+    fn chosen(now: &str) -> String {
+        let is_a_row = |l: &&str| {
+            let after = l.split_once("▌ ").map(|(_, after)| after);
+            after.is_some_and(|a| !a.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        now.lines().filter(is_a_row).collect()
+    }
+
+    /// Down to the row called `name`, waiting for each move to be seen: a busy
+    /// Mac can take a while.
+    pub fn down_to(&mut self, name: &str) {
+        self.until("a chosen row", |_, now| !Run::chosen(now).is_empty());
+        // Where it's been and what came last, to see why if it's not found.
+        let mut been = Vec::new();
+        for _ in 0..40 {
+            let before = Run::chosen(&screen(&self.written).join("\n"));
+            been.push(before.trim().to_string());
+            let at = before.find('▌').map(|at| &before[at + '▌'.len_utf8()..]);
+            if at.is_some_and(|row| row.trim_start().starts_with(name)) {
+                return;
+            }
+            self.send("\x1b[B");
+            let what = format!("the row after the last of these: {been:#?}");
+            self.until(&what, |_, now| Run::chosen(now) != before);
+        }
+        panic!(
+            "no {name} in {been:#?}: {}",
+            screen(&self.written).join("\n")
+        );
+    }
+
+    /// Into Options, to the page called `group`, and the row called `name`.
+    pub fn option(&mut self, group: &str, name: &str) {
+        self.send("o");
+        self.shows("─ Options ─");
+        self.down_to(group);
+        self.send(ENTER);
+        self.shows(&format!("─ Options  {group} ─"));
+        self.down_to(name);
+    }
+
+    /// Out of it from one of its pages, and what was chosen there is kept.
+    pub fn leave_options(&mut self) {
+        self.send(ESC);
+        self.shows("─ Options ─");
+        self.send(ESC);
+        self.until("the home screen", |_, now| {
+            now.contains("Paste a link") && !now.contains("─ Options ─")
+        });
     }
 
     /// The home screen, with nothing in the box.
@@ -323,9 +467,11 @@ impl Run {
         let before = self.written.len();
         loop {
             self.read();
-            // The first thing it does as it leaves is stop the mouse.
+            // To skip the rain, which it stops the mouse and hides the cursor for.
+            // Without any, as after an error, it goes straight back to the
+            // terminal, which would show the key in the middle of what's said.
             let since = String::from_utf8_lossy(&self.written[before..]);
-            if !typed && since.contains("\x1b[?1003l") {
+            if !typed && since.contains("\x1b[?1000l\x1b[?25l") {
                 typed = true;
                 let _ = self.terminal.as_mut().map(|t| t.write_all(b" "));
             }

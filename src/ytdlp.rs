@@ -1281,6 +1281,182 @@ fn sound_of(url: &str) -> Option<Sound> {
     })
 }
 
+/// Run a download, saying how far it's got. How it ended, what it said, and
+/// how many of how many pieces came, for one that comes in pieces.
+type Followed = (std::process::ExitStatus, String, Option<(f64, f64)>);
+
+fn follow(mut cmd: Command, show: &Show) -> Result<Followed> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(not_found)?;
+
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut pieces = None;
+    for line in stdout.lines().map_while(Result::ok) {
+        let Some(rest) = line.strip_prefix("YTT|") else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split('|').collect();
+        let num = |i: usize| f.get(i).and_then(|v| v.trim().parse::<f64>().ok());
+        pieces = num(4).zip(num(5)).or(pieces);
+        let Some(got) = num(0) else { continue };
+        let total = num(1).or(num(2)).filter(|t| *t > 0.0);
+        let share = total.map(|t| (got / t).min(1.0));
+        let mut info = match total {
+            Some(t) => format!("{:.1}/{:.1} MB", got / 1e6, t / 1e6),
+            None => format!("{:.1} MB", got / 1e6),
+        };
+        if let Some(speed) = num(3) {
+            info.push_str(&format!(" · {:.1} MB/s", speed / 1e6));
+        }
+        show.progress(Stage::Audio, share, &info);
+    }
+
+    let status = child.wait()?;
+    let err = err_reader.join().unwrap_or_default();
+    stopped_or_on(status, err.as_bytes());
+    Ok((status, err, pieces))
+}
+
+/// How big the audio and the video are that `download_kept` would get: None if
+/// there isn't one, and 0 if there is but it isn't said.
+pub fn sizes(answer: &[u8], lines: Option<u32>) -> [Option<u64>; 2] {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Said {
+        duration: Option<f64>,
+        formats: Vec<One>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct One {
+        vcodec: Option<String>,
+        acodec: Option<String>,
+        width: Option<f64>,
+        height: Option<f64>,
+        filesize: Option<f64>,
+        filesize_approx: Option<f64>,
+        tbr: Option<f64>,
+    }
+    let said: Said = serde_json::from_slice(answer).unwrap_or_default();
+    let has = |codec: &Option<String>| codec.as_deref().is_none_or(|c| c != "none");
+    let bytes = |f: &One| {
+        let by_rate = f.tbr.zip(said.duration).map(|(kbps, s)| kbps * 125.0 * s);
+        f.filesize.or(f.filesize_approx).or(by_rate).unwrap_or(0.0)
+    };
+    let most = |all: Vec<&One>| all.into_iter().map(bytes).fold(0.0, f64::max);
+    // Storyboards have neither.
+    let (sound, pictures): (Vec<&One>, Vec<&One>) = said
+        .formats
+        .iter()
+        .filter(|f| has(&f.vcodec) || has(&f.acodec))
+        .partition(|f| !has(&f.vcodec));
+    let any_sound = said.formats.iter().any(|f| has(&f.acodec)) || said.formats.is_empty();
+    let sound_alone = most(sound);
+    // The most lines that's asked for, or else the fewest there are: by the
+    // shorter side, as yt-dlp's "res" goes, for videos that are upright.
+    let tall = |f: &One| match (f.width, f.height) {
+        (Some(w), Some(h)) => w.min(h),
+        (w, h) => h.or(w).unwrap_or(0.0),
+    };
+    let limit = lines.map_or(f64::INFINITY, f64::from);
+    let all = || pictures.iter().map(|f| tall(f));
+    let best = all()
+        .filter(|h| *h <= limit)
+        .reduce(f64::max)
+        .or_else(|| all().reduce(f64::min))
+        .unwrap_or(0.0);
+    let chosen: Vec<&One> = pictures.into_iter().filter(|f| tall(f) == best).collect();
+    let h264 = |f: &&One| f.vcodec.as_deref().is_some_and(|c| c.starts_with("avc"));
+    let with_h264: Vec<&One> = chosen.iter().copied().filter(h264).collect();
+    let chosen = if with_h264.is_empty() {
+        chosen
+    } else {
+        with_h264
+    };
+    let video = (!chosen.is_empty()).then(|| {
+        let alone = chosen.iter().all(|f| !has(&f.acodec));
+        let picture = most(chosen);
+        match picture {
+            0.0 => 0,
+            p => (p + if alone { sound_alone } else { 0.0 }) as u64,
+        }
+    });
+    [any_sound.then_some(sound_alone as u64), video]
+}
+
+/// Download the best audio there is, or the video, to be kept: unlike
+/// `download_audio`, which gets the least that can be transcribed. An audio
+/// file may still have pictures in it, if the site has none without.
+pub fn download_kept(
+    from: Origin,
+    video: bool,
+    lines: Option<u32>,
+    dir: &Path,
+    show: &Show,
+    site: &Site,
+) -> Result<PathBuf> {
+    const TEMPLATE: &str = "download:YTT|%(progress.downloaded_bytes)s|%(progress.total_bytes)s\
+                            |%(progress.total_bytes_estimate)s|%(progress.speed)s";
+    let stream = matches!(from, Origin::Stream(_));
+    let mut cmd = yt_dlp()?;
+    if video {
+        let sort = match lines {
+            Some(n) => format!("res:{n},vcodec:h264,acodec:aac"),
+            None => "res".into(),
+        };
+        cmd.args([
+            "-f",
+            "bv*+ba/b",
+            "-S",
+            &sort,
+            "--merge-output-format",
+            "mp4/mkv",
+        ]);
+    } else if stream {
+        cmd.args(["-f", STREAM_CHOICE.0, "-S", "lang,abr"]);
+    } else {
+        cmd.args(["-f", "ba/hd/b", "-S", "lang,abr"]);
+    }
+    // All of it, or it isn't kept.
+    cmd.arg("--abort-on-unavailable-fragments");
+    cmd.args(["--newline", "--progress-template", TEMPLATE, "-o"])
+        .arg(dir.join("kept.%(ext)s"));
+    from.add_to(&mut cmd);
+    show.start(Stage::Audio, "Downloading ");
+    let (status, err, _) = follow(cmd, show)?;
+    if !status.success() {
+        show.clear();
+        if let Some(answer) = plain_answer(&err) {
+            return Err(answered(answer, &err));
+        }
+        let mut said = last_lines(err.as_bytes());
+        if *site == Site::Known(Platform::ApplePodcasts) {
+            said = without_the_address(&said);
+        }
+        return Err(failed(format!("Couldn't download it: {said}"), &err));
+    }
+    let done = |n: &str| !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.contains(".f");
+    let Some(path) = find_file(dir, "kept.", done) else {
+        bail!("yt-dlp finished but no file was saved");
+    };
+    if is_list(&path) {
+        bail!("a list of its pieces came, not the file");
+    }
+    show.finish(Stage::Audio, None, "");
+    Ok(path)
+}
+
 /// Download the stream `audio_choice` picks (or a Facebook video's "sd", see
 /// `sd_will_do`), showing size and speed as it goes.
 pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Result<PathBuf> {
@@ -1316,46 +1492,8 @@ pub fn download_audio(from: Origin, dir: &Path, show: &Show, site: &Site) -> Res
     ])
     .arg(dir.join("audio.%(ext)s"));
     from.add_to(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(not_found)?;
-
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-
     show.start(Stage::Audio, "Downloading ");
-    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut pieces = None;
-    for line in stdout.lines().map_while(Result::ok) {
-        let Some(rest) = line.strip_prefix("YTT|") else {
-            continue;
-        };
-        let f: Vec<&str> = rest.split('|').collect();
-        let num = |i: usize| f.get(i).and_then(|v| v.trim().parse::<f64>().ok());
-        pieces = num(4).zip(num(5)).or(pieces);
-        let Some(got) = num(0) else { continue };
-        let total = num(1).or(num(2)).filter(|t| *t > 0.0);
-        let share = total.map(|t| (got / t).min(1.0));
-        let mut info = match total {
-            Some(t) => format!("{:.1}/{:.1} MB", got / 1e6, t / 1e6),
-            None => format!("{:.1} MB", got / 1e6),
-        };
-        if let Some(speed) = num(3) {
-            info.push_str(&format!(" · {:.1} MB/s", speed / 1e6));
-        }
-        show.progress(Stage::Audio, share, &info);
-    }
-
-    let status = child.wait()?;
-    let err = err_reader.join().unwrap_or_default();
-    stopped_or_on(status, err.as_bytes());
+    let (status, err, pieces) = follow(cmd, show)?;
     if !status.success() {
         show.clear();
         // The site can say so here too, when the video is looked up afresh.
@@ -1451,6 +1589,36 @@ mod tests {
 
     fn youtube() -> Site {
         Site::Known(Platform::YouTube)
+    }
+
+    #[test]
+    fn how_big_it_would_be_is_told_from_the_lookup() {
+        let answer = br#"{"duration": 100, "formats": [
+          {"vcodec":"none","acodec":"none","height":90},
+          {"vcodec":"none","acodec":"opus","filesize":900000},
+          {"vcodec":"none","acodec":"mp4a.40.2","filesize":1600000},
+          {"vcodec":"avc1.64","acodec":"none","height":720,"filesize_approx":10000000},
+          {"vcodec":"avc1.64","acodec":"none","height":1080,"tbr":2000},
+          {"vcodec":"vp9","acodec":"none","height":1080,"filesize":90000000},
+          {"vcodec":"vp9","acodec":"none","height":2160,"filesize":200000000}]}"#;
+        assert_eq!(sizes(answer, Some(1080)), [Some(1600000), Some(26600000)]);
+        assert_eq!(sizes(answer, Some(720)), [Some(1600000), Some(11600000)]);
+        assert_eq!(sizes(answer, None), [Some(1600000), Some(201600000)]);
+        // An episode: only sound, however big.
+        let episode = br#"{"formats":[{"vcodec":"none","acodec":"mp3"}]}"#;
+        assert_eq!(sizes(episode, None), [Some(0), None]);
+        // One with both together, as Facebook has.
+        let both = br#"{"formats":[{"height":720,"filesize":5000000}]}"#;
+        assert_eq!(sizes(both, Some(1080)), [Some(0), Some(5000000)]);
+        assert_eq!(sizes(b"nonsense", None), [Some(0), None]);
+        // Upright, it's as good as one on its side.
+        let upright = br#"{"formats":[{"width":1080,"height":1920,"filesize":9000000},
+            {"width":360,"height":640,"filesize":1000000}]}"#;
+        assert_eq!(sizes(upright, Some(1080))[1], Some(9000000));
+        assert_eq!(sizes(upright, Some(720))[1], Some(1000000));
+        // Better than was asked for, if that's all there is.
+        let only = br#"{"formats":[{"width":3840,"height":2160,"filesize":9000000}]}"#;
+        assert_eq!(sizes(only, Some(1080))[1], Some(9000000));
     }
 
     #[test]

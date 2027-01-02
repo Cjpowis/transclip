@@ -175,6 +175,8 @@ pub fn refused_extractor(key: &str) -> Option<&'static str> {
 pub enum Site {
     Known(Platform),
     Other(String),
+    /// None: it's a person's own file.
+    Own,
 }
 
 impl Site {
@@ -209,6 +211,7 @@ impl Site {
         match self {
             Site::Known(p) => p.name(),
             Site::Other(host) => host,
+            Site::Own => "Your own file",
         }
     }
 
@@ -221,7 +224,7 @@ impl Site {
                 format!("{}' automatic transcript", p.name())
             }
             Site::Known(p) => format!("{}'s automatic transcript", p.name()),
-            Site::Other(_) => "the site's automatic transcript".into(),
+            Site::Other(_) | Site::Own => "the site's automatic transcript".into(),
         }
     }
 
@@ -229,6 +232,7 @@ impl Site {
     pub fn noun(&self) -> &'static str {
         match self {
             Site::Known(Platform::ApplePodcasts) => "episode",
+            Site::Own => "file",
             _ => "video",
         }
     }
@@ -239,9 +243,10 @@ impl Site {
 
     /// The places its words can come from, in the order they're tried.
     pub fn places(&self) -> &'static [Place] {
-        match self.is_podcasts() {
-            true => &[Place::Captions, Place::Here],
-            false => &[Place::Captions, Place::Auto, Place::Here],
+        match self {
+            Site::Known(Platform::ApplePodcasts) => &[Place::Captions, Place::Here],
+            Site::Own => &[Place::Here],
+            _ => &[Place::Captions, Place::Auto, Place::Here],
         }
     }
 
@@ -259,6 +264,7 @@ impl Site {
         match self {
             Site::Known(p) => p.name(),
             Site::Other(_) => "the site",
+            Site::Own => "your file",
         }
     }
 }

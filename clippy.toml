@@ -1,0 +1,3 @@
+[[disallowed-methods]]
+path = "crossterm::event::read"
+reason = "use typing::read, which knows a Return that came with Esc isn't one"

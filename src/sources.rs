@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 use crate::addresses::{self, Added};
 use crate::dates::{Day, When};
-use crate::field::{Edit, Field, Look};
+use crate::field::{self, Edit, Field, Look};
 use crate::history::Search;
 use crate::look::{
     self, AMBER, ENTER, MUTED, RED, banded, boxed, capped, cut, green, marker, sort_menu,
@@ -290,9 +290,10 @@ impl Page {
         loop {
             let cursor = self.field.blink();
             cleanup::draw(terminal, |f| self.draw(f, cursor))?;
+            let typing = (!self.in_list).then_some(&self.field);
             let event = match next.take() {
                 Some(event) => event,
-                None if event::poll(Duration::from_millis(250))? => event::read()?,
+                None if event::poll(field::stays_for(typing))? => typing::read()?,
                 None => continue,
             };
             let (act, behind) = self.take(event, &mut right_behind);
@@ -440,16 +441,30 @@ impl Page {
     }
 
     fn draw(&mut self, f: &mut Frame, cursor: bool) {
-        let area = capped(f.area());
+        if self.help {
+            let list = vec![
+                (ENTER, "Open the podcast chosen"),
+                ("/", "Search"),
+                ("S", "Sort it another way"),
+                ("A", "Add a podcast"),
+            ];
+            let anywhere = vec![("Esc", "Back")];
+            return look::more(
+                f,
+                capped(f.area()),
+                &[("On the list", list), ("Anywhere", anywhere)],
+            );
+        }
+        let area = look::above_keys(capped(f.area()));
         let width = area.width.saturating_sub(4).max(10) as usize;
         let room = (area.height as usize).saturating_sub(2);
         let field = Look {
             label: "Search",
             placeholder: "Search your podcasts",
-            mark: None,
-            hint: "",
             key: None,
+            glow: Default::default(),
             focus: (!self.in_list).then_some(cursor),
+            ..Look::default()
         };
         let mut lines = self.field.lines(width, &field).to_vec();
         if room > lines.len() + 8 {
@@ -481,7 +496,9 @@ impl Page {
                 lines.push(Line::default());
                 let how = match self.remembering {
                     true => "They'll be listed here as you use them.",
-                    false => "Turn on Remember podcasts, in Options, to list the ones you use.",
+                    false => {
+                        "To list the ones you use, turn on \"Remember podcasts I've used\" in Options, under What's kept."
+                    }
                 };
                 lines.extend(wrap(how, faint));
             }
@@ -524,23 +541,12 @@ impl Page {
         lines.push(Line::styled(format!("  {foot}"), faint));
         let note = (!self.all.is_empty()).then_some(count);
         let (left, right) = self.keys();
-        let frame = look::edges(boxed("PODCAST SOURCES", note), &left, right, area.width);
+        let frame = look::edges(f, area, boxed("Podcast sources", note), &left, right);
         f.render_widget(Paragraph::new(lines).block(frame), area);
         let y = area.y + 1 + list_from as u16;
         look::scroll_bar(f, area, y, view, self.top, self.listed.len());
         if let Some(at) = self.sorting {
             sort_menu(f, area, &SORTS, at, self.sort);
-        }
-        if self.help {
-            let keys = [
-                ("↑↓", "Choose a podcast"),
-                (ENTER, "Open it"),
-                ("/", "Search"),
-                ("s", "Sort"),
-                ("a", "Add a podcast"),
-                ("Esc", "Done"),
-            ];
-            look::key_help(f, area, &keys);
         }
     }
 
@@ -770,7 +776,7 @@ pub mod tests {
             assert!(row("Harbour Lights Radio").starts_with("Can't reach"));
             assert!(row("Évening Café Club").starts_with(off));
             assert!(row("the Rest Is History").starts_with("Not checked"));
-            assert!(shown[0].contains("PODCAST SOURCES  6 "), "{}", shown[0]);
+            assert!(shown[0].contains("Podcast sources  6 "), "{}", shown[0]);
             assert!(shown.iter().any(|r| r.contains("6 podcasts")));
             assert!(shown[29].contains("⏎  Open   /  Search   s  Sort") || cfg!(windows));
             assert!(shown[29].contains("Esc  Done"));
@@ -915,7 +921,7 @@ pub mod tests {
         let shown = rows(&mut page, 100, 20).join("\n");
         assert!(shown.contains("No podcasts yet."), "{shown}");
         assert!(
-            shown.contains("Turn on Remember podcasts, in Options"),
+            shown.contains("To list the ones you use, turn on"),
             "{shown}"
         );
         page.remembering = true;

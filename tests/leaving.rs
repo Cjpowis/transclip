@@ -176,14 +176,48 @@ printf '2\nme@mac ~ %% whoami\n\033[35mme@mac\033[39m ~ %% transclip --no-copy\n
     }
 }
 
+/// Started by a launcher or an alias, what was typed isn't its own name, so the
+/// prompt can't be told from it. The row's left to the shell, with nothing put on
+/// it first. A launcher that passes its name on gets its prompt like any other.
+#[test]
+fn in_tmux_a_row_with_no_known_prompt_is_left_empty() {
+    let mut run = Run::new();
+    run.watches = true;
+    let says = r#"#!/bin/sh
+case "$*" in *capture-pane*) ;; *) exit 1 ;; esac
+printf '1\n\033[35mme@mac\033[39m ~ %% /opt/launcher --no-copy\n'
+"#;
+    common::stand_in(run.bin.path(), "tmux", says);
+    let tmux = [
+        "env",
+        "TMUX=/tmp/tmux,1,0",
+        "TMUX_PANE=%0",
+        "SHELL=/bin/zsh",
+    ];
+    let named = ["bash", "-c", r#"exec -a /opt/launcher "$0" "$@""#];
+    for (by, known) in [(&[][..], false), (&named[..], true)] {
+        run.begin(&[&tmux[..], by].concat(), &[]);
+        if known {
+            run.home_again();
+        } else {
+            run.welcome("2");
+        }
+        run.send(ESC);
+        let (code, written) = run.ends();
+        assert_eq!(code, Some(0));
+        restored(&written);
+        let (before, after) = written.rsplit_once(CLOSED).unwrap();
+        let closing = screen(before.as_bytes());
+        assert_eq!(closing[0], "me@mac ~ % /opt/launcher --no-copy");
+        assert_eq!(closing[1], if known { "me@mac ~ %" } else { "" });
+        assert_eq!(after.contains("\x1b[38;5;5mm"), known, "{after:?}");
+        assert_eq!(after.contains(HIDDEN), known, "code on it: {after:?}");
+    }
+}
+
 /// Into Options, and on to Rain on exit's row.
 fn to_the_rain(run: &mut Run) {
-    run.send("o");
-    run.shows("LIVE PREVIEW");
-    for _ in 0..10 {
-        run.send("\x1b[B");
-        std::thread::sleep(Duration::from_millis(60));
-    }
+    run.option("Look", "Rain on exit");
     run.shows("rains Transclip away");
 }
 
@@ -197,8 +231,7 @@ fn turned_off_it_closes_at_once() {
         now.lines()
             .any(|l| l.contains("Rain on exit") && l.contains("Off"))
     });
-    run.send(ESC);
-    run.home_again();
+    run.leave_options();
     let asked = Instant::now();
     run.send(ESC);
     let (code, written) = run.ends();
@@ -213,7 +246,7 @@ fn it_is_changed_played_and_saved_by_name_on_a_page_of_its_own() {
     let mut run = Run::start(&[]);
     to_the_rain(&mut run);
     run.send(ENTER);
-    run.shows("RAIN ON EXIT");
+    run.shows("Rain on exit ─");
     // Played from here, it comes back here, and listens again.
     let played = |run: &Run| {
         let written = String::from_utf8_lossy(&run.written).into_owned();
@@ -224,7 +257,7 @@ fn it_is_changed_played_and_saved_by_name_on_a_page_of_its_own() {
     run.send("p");
     run.until("it's back after the rain", |run, now| {
         played(run).is_some_and(|after| after.contains("\x1b[?1003h"))
-            && now.contains("RAIN ON EXIT")
+            && now.contains("Rain on exit ─")
     });
     // The whole animation, which is the last, a step faster, as a profile.
     run.send("\x1b[F");
@@ -251,8 +284,7 @@ fn it_is_changed_played_and_saved_by_name_on_a_page_of_its_own() {
     run.send(ESC);
     run.shows("On · Drip");
     std::thread::sleep(Duration::from_millis(60));
-    run.send(ESC);
-    run.home_again();
+    run.leave_options();
     run.send(ESC);
     let (code, written) = run.ends();
     assert_eq!(code, Some(0));
@@ -316,17 +348,13 @@ fn a_profile_saved_in_another_copy_is_kept() {
     let mut kept = std::fs::read_to_string(&file).unwrap();
     kept.push_str("rain_saved = up=5; Storm\nrain_using = Storm\n");
     std::fs::write(&file, &kept).unwrap();
-    run.send("o");
-    run.shows("LIVE PREVIEW");
+    run.option("Look", "Space between them");
     run.send("\x1b[C");
     run.until("a change", |_, now| {
         now.lines()
-            .any(|l| l.contains("Space between videos") && l.contains("Off"))
+            .any(|l| l.contains("Space between them") && l.contains("Off"))
     });
-    run.send(ESC);
-    run.until("home", |_, now| {
-        now.contains("Paste a link") && !now.contains("LIVE PREVIEW")
-    });
+    run.leave_options();
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
     let now = std::fs::read_to_string(&file).unwrap();

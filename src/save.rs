@@ -108,7 +108,7 @@ fn expand_home(f: &str) -> PathBuf {
 
 /// The video's title, made safe as a file name: no slashes, colons or
 /// control characters, no leading dot, and not too long.
-fn file_name(title: &str) -> String {
+pub fn file_name(title: &str) -> String {
     let cleaned: String = title
         .chars()
         .filter_map(|c| match c {
@@ -123,7 +123,12 @@ fn file_name(title: &str) -> String {
         .collect();
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let cleaned = cleaned.trim_start_matches('.').trim();
-    let short: String = cleaned.chars().take(120).collect();
+    let mut short: String = cleaned.chars().take(120).collect();
+    // Disks count in bytes, up to 255, and a letter can be four. There's a date
+    // or an ending to come.
+    while short.len() > 200 {
+        short.pop();
+    }
     // Windows also quietly drops dots and spaces from the end of a name.
     let short = if cfg!(windows) {
         short.trim_end_matches(['.', ' '])
@@ -223,5 +228,19 @@ mod tests {
         assert_eq!(expand_home("~/Notes"), home.join("Notes"));
         assert_eq!(expand_home("/tmp/x"), PathBuf::from("/tmp/x"));
         assert_eq!(expand_home("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn a_long_name_in_any_language_fits_on_a_disk() {
+        for letter in ["a", "é", "日", "🏖"] {
+            let name = file_name(&letter.repeat(300));
+            assert!(name.len() <= 200 && name.starts_with(letter));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name} (30 Dec 2026, 14.05).json")),
+                "",
+            )
+            .unwrap();
+        }
     }
 }

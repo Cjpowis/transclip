@@ -7,8 +7,9 @@
 //! Mac, the Windows clipboard on Windows.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -133,6 +134,49 @@ fn tmux_sends(text: &str) -> bool {
     tmux.wait().is_ok_and(|s| s.success()) && given.is_ok()
 }
 
+/// Whether `link_here` can look at a clipboard.
+pub const CAN_READ: bool = cfg!(any(target_os = "macos", all(test, not(windows))));
+
+/// Apple can take a moment to fetch what was copied on another device.
+const FETCHING: Duration = Duration::from_secs(4);
+
+/// The link on this Mac's own clipboard, if a link Transclip can use is all
+/// that's there. Over SSH too: with Apple's Universal Clipboard, a link that's
+/// copied on an iPhone nearby is on the Mac's. What else is there is never
+/// shown, kept or logged.
+pub fn link_here() -> Option<String> {
+    let mut child = Command::new("pbpaste")
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // One byte past the longest, which `only_link` then refuses.
+        let mut text = Vec::new();
+        let read = out.take(LONGEST_LINK as u64 + 1).read_to_end(&mut text);
+        let _ = tell.send(read.is_ok().then_some(text));
+    });
+    let text = told.recv_timeout(FETCHING).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    only_link(&String::from_utf8(text?).ok()?)
+}
+
+const LONGEST_LINK: usize = 4096;
+
+/// `text`, if it's one supported link and nothing else: a transcript that's
+/// been copied has its video's link in it.
+fn only_link(text: &str) -> Option<String> {
+    let link = text.trim();
+    let one =
+        text.len() <= LONGEST_LINK && !link.contains(|c: char| c.is_whitespace() || c.is_control());
+    (one && link.contains("://") && crate::links::read(link).is_ok()).then(|| link.to_string())
+}
+
 fn over_ssh() -> bool {
     ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .iter()
@@ -249,6 +293,23 @@ mod tests {
         assert_eq!(w.last(), Some(&0));
         let back = String::from_utf16(&w[..w.len() - 1]).unwrap();
         assert_eq!(back, "one\r\ntwo\r\nthree – é");
+    }
+
+    #[test]
+    fn only_one_supported_link_counts_as_a_copied_link() {
+        let short = "https://youtube.com/shorts/SJd3pggpdS4?is=qt50G85H__AyAhPf";
+        assert_eq!(only_link(&format!(" {short}\n")).as_deref(), Some(short));
+        for no in [
+            "",
+            "hunter2",
+            "jNQXAC9IVRw",
+            "https://example.com/a",
+            &format!("A title\n{short}\n\nThe words"),
+            &format!("{short}{}", "a".repeat(LONGEST_LINK)),
+            &format!("{short}\u{1b}[31m"),
+        ] {
+            assert_eq!(only_link(no), None, "{no:?}");
+        }
     }
 
     #[test]

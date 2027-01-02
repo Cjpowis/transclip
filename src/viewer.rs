@@ -23,6 +23,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::history::Place;
 use crate::icons::PLAY;
+use crate::library::Kind;
 use crate::look::{
     self, AMBER, BAR_REST, DIM, INK, LINK, MUTED, RED, boxed, boxed_warning, capped, cut, green,
     keys_to_fit, label_style,
@@ -30,10 +31,10 @@ use crate::look::{
 use crate::platform::{Site, capitalised};
 use crate::progress::{CROSS, SPINNER, TICK};
 
-use crate::show::{Going, Live, SourceState, Stage, StageState, Which};
+use crate::show::{Going, Job, JobState, Live, SourceState, Stage, StageState, Which};
 use crate::transcribe::Tense;
 use crate::video::{Link, Looking};
-use crate::{Source, Transcript, cleanup, clipboard, save, text, transcribe, typing};
+use crate::{Source, Transcript, cleanup, clipboard, made, save, text, transcribe, typing};
 
 /// The speech model on this Mac, as the VIDEO box names it.
 /// The speech model, saying less on a narrow screen, but always its language.
@@ -116,22 +117,58 @@ pub struct Options {
     /// The language a podcast says it's in, when it was transcribed here and
     /// that isn't English.
     pub other_language: Option<String>,
+    /// It's in History, so Del can put it in the bin.
+    pub kept: bool,
+    /// It has a page of its own, for i to go to.
+    pub info: bool,
+    /// How far down it's been read, for when it's shown again.
+    pub read: usize,
+    /// Its audio and its video, if they're to be asked about: how big each is.
+    pub offers: [Option<String>; 2],
+    /// What came of keeping either, a line each, and whether it's a problem.
+    pub keeping: Vec<(String, bool)>,
+}
+
+#[cfg(test)]
+impl Options {
+    fn for_tests() -> Options {
+        Options {
+            text_only: false,
+            timestamps: false,
+            trail: Trail {
+                captions: Outcome::Used,
+                auto: Outcome::NotNeeded,
+                mac: Outcome::NotNeeded,
+            },
+            under: None,
+            videos: Vec::new(),
+            looking: None,
+            transcribed_in: None,
+            save_dir: None,
+            saved: None,
+            unknown_language: false,
+            other_language: None,
+            kept: false,
+            info: false,
+            read: 0,
+            offers: [None, None],
+            keeping: Vec::new(),
+        }
+    }
 }
 
 /// A saved transcript, rather than one that's just been made.
-pub struct FromHistory<'a> {
+#[derive(Clone)]
+pub struct FromHistory {
     /// When it was made.
     pub when: String,
     /// The speech model that made it, if one did.
     pub model: Option<String>,
     pub matches: Option<Matches>,
-    /// Delete it for good. Says why, if it can't be.
-    pub delete: &'a mut dyn FnMut() -> Result<(), String>,
-    /// Its video is pinned to the front screen.
-    pub pinned: bool,
 }
 
 /// What was searched for, and where it is.
+#[derive(Clone)]
 pub struct Matches {
     pub said: String,
     /// Which block, and which part of its text.
@@ -141,15 +178,13 @@ pub struct Matches {
 struct App<'a> {
     t: &'a Transcript,
     opts: Options,
-    from_history: Option<FromHistory<'a>>,
+    from_history: Option<FromHistory>,
     /// Which match was gone to last.
     at_match: usize,
     /// Whether to go to it once it's known where on the screen that is.
     go_to_match: bool,
     /// It hasn't been scrolled away from since.
     on_match: bool,
-    /// Asking whether to delete it.
-    deleting: bool,
     /// Which of the videos is chosen, while they're shown.
     video: Option<usize>,
     /// What came of copying one's link.
@@ -279,18 +314,14 @@ impl App<'_> {
         }
     }
 
-    fn delete(&mut self) -> bool {
-        self.deleting = false;
-        let Some(from_history) = &mut self.from_history else {
-            return false;
-        };
-        match (from_history.delete)() {
-            Ok(()) => true,
-            Err(e) => {
-                self.status = (format!("{CROSS} Couldn't delete it: {e}"), RED);
-                false
+    /// Whether this puts it in the bin. `alone`: not part of a paste.
+    fn deletes(&self, k: &KeyEvent, alone: bool) -> bool {
+        self.opts.kept
+            && match k.code {
+                KeyCode::Delete | KeyCode::Backspace => true,
+                KeyCode::Char('x' | 'X') => alone && !typing::held(k),
+                _ => false,
             }
-        }
     }
 
     fn save(&mut self) {
@@ -438,8 +469,12 @@ pub enum Worked<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Left {
     Back,
-    /// Deleted, and so there's nothing to show.
+    /// It's to go in the bin.
     Deleted,
+    /// Its audio or its video is to be kept, and then it's shown again.
+    Keep(Kind),
+    /// Its own page is wanted, and then it's shown again.
+    Info,
     Quit,
 }
 
@@ -449,7 +484,7 @@ const IMMOVABLE: Duration = Duration::from_secs(6);
 const SEE_PROGRAMS: Duration = Duration::from_secs(1);
 
 /// Where a video was started from: nowhere, with `transclip <link>`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Start<'a> {
     /// The home screen, which Esc goes back to.
     pub home: bool,
@@ -505,7 +540,7 @@ pub fn work<T: Send>(
             let event = match pressed.take() {
                 Some(event) => event,
                 None if event::poll(Duration::from_millis(100)).unwrap_or(false) => {
-                    let Ok(event) = event::read() else {
+                    let Ok(event) = typing::read() else {
                         continue;
                     };
                     event
@@ -516,8 +551,11 @@ pub fn work<T: Send>(
                 let Event::Key(k) = event else {
                     continue;
                 };
+                // With History off, what's ready is only here, and quitting would
+                // lose it: it's stopped first, and shown.
+                let loose = live.lock().unwrap_or_else(PoisonError::into_inner).loose;
                 match working_key(&k, has_home) {
-                    WorkingKey::Quit => {
+                    WorkingKey::Quit if !loose || is_ctrl_c(&k) => {
                         // The work reports each step here, so holding this
                         // makes it wait at its next step rather than start
                         // something new.
@@ -531,9 +569,13 @@ pub fn work<T: Send>(
                                 // These were asked already.
                                 cleanup::stop_programs(true);
                             }
+                            // One that's paid for goes on without this.
+                            if let Some(later) = crate::paid::quitting() {
+                                eprint!("\n{later}");
+                            }
                         });
                     }
-                    WorkingKey::Back => {
+                    WorkingKey::Quit | WorkingKey::Back => {
                         let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
                         if live.going == Going::Yes {
                             live.going = Going::Stopping;
@@ -596,33 +638,35 @@ pub struct Shown {
     pub saved: Option<PathBuf>,
     /// The last thing copied was the link to a video.
     pub link_copied: bool,
+    /// To show it again with.
+    pub opts: Options,
 }
 
 /// The finished screen, until it's left: by q, or by Esc, which goes back to
 /// the home screen if there is one (`has_home`). `copied`: None if auto-copy
 /// was turned off, otherwise whether it worked. Returns how it was left, and
 /// where the transcript was saved with `s`, if it was.
-pub fn finished<'a>(
+pub fn finished(
     terminal: &mut DefaultTerminal,
-    t: &'a Transcript,
+    t: &Transcript,
     copied: Option<bool>,
     opts: Options,
-    from_history: Option<FromHistory<'a>>,
+    from_history: Option<FromHistory>,
     has_home: bool,
 ) -> Result<Shown> {
     let status = said_when_finished(copied, &opts.saved);
+    let read = opts.read;
     let mut app = App {
         t,
         opts,
         from_history,
         at_match: 0,
-        go_to_match: true,
+        go_to_match: read == 0,
         on_match: false,
-        deleting: false,
         video: None,
         link_copied: None,
         link_last: false,
-        scroll: 0,
+        scroll: read,
         wrapped_for: 0,
         lines: Vec::new(),
         page: 1,
@@ -632,17 +676,13 @@ pub fn finished<'a>(
         has_home,
     };
     let left = event_loop(terminal, &mut app)?;
+    app.opts.read = app.scroll;
     Ok(Shown {
         left,
         saved: app.saved_here,
         link_copied: app.link_last,
+        opts: app.opts,
     })
-}
-
-/// Whether this, on "Delete this transcript?", deletes it: y, pressed on
-/// its own, not a letter in text that was pasted, and with nothing held.
-fn deletes(k: &KeyEvent, alone: bool) -> bool {
-    matches!(k.code, KeyCode::Char('y' | 'Y')) && alone && !typing::held(k)
 }
 
 /// What's said first on the finished screen: whether it was copied, and
@@ -679,7 +719,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
         let (event, alone) = match waiting.pop_front() {
             Some(event) => event,
             None if event::poll(Duration::from_millis(500))? => {
-                let first = event::read()?;
+                let first = typing::read()?;
                 waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                 continue;
             }
@@ -687,17 +727,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
         };
         let page = app.page.saturating_sub(2).max(1) as isize;
         match event {
-            Event::Key(k) if k.kind == KeyEventKind::Press && app.deleting => match k.code {
-                _ if is_ctrl_c(&k) => return Ok(Left::Quit),
-                KeyCode::Char('q') => return Ok(Left::Quit),
-                _ if deletes(&k, alone) => {
-                    if app.delete() {
-                        return Ok(Left::Deleted);
-                    }
-                }
-                // n, Esc or anything else keeps it.
-                _ => app.deleting = false,
-            },
             Event::Key(k) if k.kind == KeyEventKind::Press && app.video.is_some() => {
                 let chosen = app.video.unwrap_or(0);
                 if let Some(left) = app.video_key(&k, chosen) {
@@ -705,6 +734,11 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                 }
             }
             Event::Key(k) if k.kind == KeyEventKind::Press => {
+                // If it's held down, the list behind this has to know.
+                typing::repeats(&k);
+                if app.deletes(&k, alone) {
+                    return Ok(Left::Deleted);
+                }
                 if let Some(left) = leaving(&k, app.has_home) {
                     return Ok(left);
                 }
@@ -712,11 +746,19 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<Left> {
                     KeyCode::Char('c') => app.copy(),
                     KeyCode::Char('s') => app.save(),
                     KeyCode::Char('n') => app.next_match(),
+                    KeyCode::Char('a' | 'A') if alone && app.opts.offers[0].is_some() => {
+                        return Ok(Left::Keep(Kind::Audio));
+                    }
+                    KeyCode::Char('v' | 'V') if alone && app.opts.offers[1].is_some() => {
+                        return Ok(Left::Keep(Kind::Video));
+                    }
+                    KeyCode::Char('i' | 'I') if alone && app.opts.info => {
+                        return Ok(Left::Info);
+                    }
                     KeyCode::Char('v') if !app.opts.videos.is_empty() => {
                         app.video = Some(0);
                         app.link_copied = None;
                     }
-                    KeyCode::Char('x') if alone => app.deleting = app.from_history.is_some(),
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_by(1),
                     KeyCode::Up | KeyCode::Char('k') => app.scroll_by(-1),
                     KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => {
@@ -787,7 +829,9 @@ fn details_lines(
 ) -> Vec<Line<'static>> {
     let fits = |s: &str| textwrap::core::display_width(s) <= width;
     let length = duration.map(text::clock);
-    let mut details: Vec<String> = [Some(site.name()), channel, length.as_deref()]
+    // "Made from 3 files" says that it's theirs.
+    let name = (*site != Site::Own || channel.is_none()).then(|| site.name());
+    let mut details: Vec<String> = [name, channel, length.as_deref()]
         .into_iter()
         .flatten()
         .map(str::to_string)
@@ -795,8 +839,8 @@ fn details_lines(
     let joined = details.join(" · ");
     if fits(&joined) {
         details = vec![joined];
-    } else if let Some(channel) = channel {
-        let together = format!("{} · {channel}", site.name());
+    } else if let (Some(name), Some(channel)) = (name, channel) {
+        let together = format!("{name} · {channel}");
         if fits(&together) {
             details = [Some(together), length].into_iter().flatten().collect();
         }
@@ -945,10 +989,12 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         out.push(Line::from(details).fg(MUTED));
         out.push(Line::default());
     }
-    out.push(Line::from(Span::styled(
-        " CREATING THE TRANSCRIPT ",
-        label_style(),
-    )));
+    let label = match live.keeping {
+        Some(Kind::Audio) => " GETTING THE AUDIO ",
+        Some(Kind::Video) => " GETTING THE VIDEO ",
+        None => " CREATING THE TRANSCRIPT ",
+    };
+    out.push(Line::from(Span::styled(label, label_style())));
 
     let total = live.stages.len();
     let step = live
@@ -957,13 +1003,28 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
         .position(|(_, s)| !matches!(s, StageState::Done(_)))
         .map_or(total, |i| i + 1);
     let auto = capitalised(&live.site.automatic_transcript());
-    let here = transcribe::locally(match &live.sources[Which::Mac as usize] {
+    let online = live.stages.iter().any(|(s, _)| *s == Stage::Online);
+    let tense = match &live.sources[Which::Mac as usize] {
         SourceState::Checking => Tense::Now,
         SourceState::Done(Outcome::Used) => Tense::Done,
         _ => Tense::Ahead,
-    });
+    };
+    let here = match (online, tense) {
+        (false, tense) => transcribe::locally(tense),
+        (true, Tense::Done) => "Transcribed by ElevenLabs",
+        (true, _) => "Transcribing with ElevenLabs",
+    };
     let own = capitalised(live.site.own_words());
-    for (n, place) in (1..).zip(live.site.places()) {
+    let places = match live.keeping {
+        Some(_) => &[][..],
+        None => live.site.places(),
+    };
+    if live.keeping.is_some() {
+        for (stage, state) in &live.stages {
+            out.push(stage_row(*stage, state, width));
+        }
+    }
+    for (n, place) in (1..).zip(places) {
         let name = match place {
             Place::Captions => &own,
             Place::Auto => &auto,
@@ -1003,7 +1064,14 @@ fn working_lines(live: &Live, width: usize, tick: usize, compact: bool) -> Vec<L
     }
     if !live.stages.is_empty() {
         if !compact {
-            out.extend(indented(&MODEL, width));
+            const PAID: [&str; 2] = [
+                "Once it's sent it's paid for, so it carries on if you leave.",
+                "Once sent, it carries on if you leave.",
+            ];
+            out.extend(match online {
+                true => indented(&PAID, width),
+                false => indented(&MODEL, width),
+            });
         }
         out.extend(live.stages.iter().map(|(s, st)| stage_row(*s, st, width)));
     }
@@ -1041,6 +1109,9 @@ fn box_name(site: &Site) -> String {
 /// The live screen: the VIDEO box filling in, with the keys just under it.
 /// The TRANSCRIPT box comes with the transcript.
 fn draw_working(f: &mut Frame, live: &Live, tick: usize, has_home: bool) {
+    if !live.jobs.is_empty() || live.reading > 0 {
+        return draw_several(f, live, tick);
+    }
     let area = capped(f.area());
     let width = area.width.saturating_sub(4).max(10) as usize;
     let mut video = working_lines(live, width, tick, false);
@@ -1063,6 +1134,40 @@ fn draw_working(f: &mut Frame, live: &Live, tick: usize, has_home: bool) {
         working_keys(keys_area.width as usize, has_home)
     };
     f.render_widget(Paragraph::new(keys), keys_area);
+}
+
+/// The same, for several things or files.
+fn draw_several(f: &mut Frame, live: &Live, tick: usize) {
+    let area = look::above_keys(capped(f.area()));
+    let (width, room) = (
+        area.width.saturating_sub(4) as usize,
+        area.height.saturating_sub(2) as usize,
+    );
+    let spin = SPINNER[tick % SPINNER.len()];
+    let stopping = live.going == Going::Stopping;
+    let (label, note, lines) = match live.reading {
+        0 => {
+            let done = |j: &&Job| matches!(j.state, JobState::Done(_) | JobState::Failed(_));
+            let (n, all) = (live.jobs.iter().filter(done).count(), live.jobs.len());
+            let sent = live.stages.iter().any(|(s, _)| *s == Stage::Online);
+            (
+                "Making",
+                Some(format!("{} of {all}", (n + 1).min(all))),
+                made::making(&live.jobs, spin, stopping, sent, !live.loose, (width, room)),
+            )
+        }
+        n => {
+            let (label, words) = match n {
+                1 => ("Your file", "Looking at it…".to_string()),
+                n => ("Your files", format!("Looking at {n} files…")),
+            };
+            let line = Line::from(format!("  {spin} {words}")).fg(MUTED);
+            (label, None, vec![Line::default(), line, Line::default()])
+        }
+    };
+    let frame = look::boxed(label, note);
+    let frame = look::edges(f, area, frame, &[], look::STOP);
+    f.render_widget(Paragraph::new(lines).block(frame), area);
 }
 
 /// The live screen's keys, saying less on a narrow screen.
@@ -1139,14 +1244,24 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     // the language is clearer.
     let lang = match &t.source {
         Source::Captions(l) | Source::AutoCaptions(l) => Some(l.trim_end_matches("-orig")),
-        Source::Parakeet => None,
+        Source::Parakeet | Source::Online { .. } | Source::Joined(_) => None,
     }
     // Not every podcast says.
     .filter(|l| !l.is_empty());
     let own = capitalised(site.own_words());
     let auto = capitalised(&site.automatic_transcript());
+    // Not by listening here.
+    let elsewhere = match &t.source {
+        Source::Online { model, .. } => Some(model.clone()),
+        Source::Joined(files) => Some(transcribe::joined_model(*files)),
+        _ => None,
+    };
+    let online = elsewhere.as_deref();
     let here = match trail.mac {
-        Outcome::Used => transcribe::made_locally(history.and_then(|h| h.model.as_deref())),
+        Outcome::Used => {
+            let model = history.and_then(|h| h.model.as_deref());
+            transcribe::made_locally(online.or(model))
+        }
         _ => transcribe::locally(Tense::Ahead).to_string(),
     };
     for (n, place) in (1..).zip(site.places()) {
@@ -1170,6 +1285,8 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     }
     if trail.mac == Outcome::Used && !compact {
         match history.and_then(|h| h.model.as_deref()) {
+            // That says which already.
+            _ if online.is_some() => {}
             // Made by another model: that one, by the name it was saved under.
             Some(model) if model != transcribe::MODEL => {
                 let named = format!("Model: {model}");
@@ -1210,40 +1327,47 @@ fn video_lines(app: &App, width: usize, fit: Fit) -> Vec<Line<'static>> {
     }
 
     // The status can be long (a saved file's path), so it wraps.
-    let (status, colour) = if app.deleting {
-        if app.from_history.as_ref().is_some_and(|h| h.pinned) {
-            (
-                "Delete this transcript? It's pinned. It can't be undone. y or n?",
-                RED,
-            )
-        } else {
-            ("Delete this transcript? It can't be undone. y or n?", RED)
-        }
-    } else {
-        (app.status.0.as_str(), app.status.1)
-    };
+    let (status, colour) = (app.status.0.as_str(), app.status.1);
     out.extend(
         textwrap::wrap(status, width)
             .into_iter()
             .map(|l| Line::from(l.into_owned()).fg(colour)),
     );
+    let mut say = |words: &str, colour: Color| {
+        for l in textwrap::wrap(words, width) {
+            out.push(Line::from(l.into_owned()).fg(colour));
+        }
+    };
+    for (words, wrong) in &app.opts.keeping {
+        say(words, if *wrong { RED } else { green() });
+    }
+    if let Some(asks) = asks_to_keep(&app.opts.offers) {
+        say(&asks, look::waits());
+    }
     out
+}
+
+/// "Keep the audio (12 MB) or the video (231 MB) too?", for what's offered.
+fn asks_to_keep(offers: &[Option<String>; 2]) -> Option<String> {
+    let each: Vec<String> = ["audio", "video"]
+        .iter()
+        .zip(offers)
+        .filter_map(|(what, size)| {
+            let size = size.as_deref()?;
+            Some(match size {
+                "" => format!("the {what}"),
+                size => format!("the {what} ({size})"),
+            })
+        })
+        .collect();
+    (!each.is_empty()).then(|| format!("Keep {} too?", each.join(" or ")))
 }
 
 /// A saved transcript's keys. Scroll goes first on a narrow screen, then what
 /// can be done again elsewhere.
 fn saved_keys(app: &App, width: usize) -> Line<'static> {
-    if app.deleting {
-        return keys_to_fit(
-            &[
-                &[("y", "Yes, delete it"), ("n", "No, keep it"), ("q", "Quit")],
-                &[("y", "Delete"), ("n", "Keep")],
-            ],
-            width,
-        );
-    }
-    let (copy, save, scroll) = (("c", "Copy"), ("s", "Save"), ("↑↓", "Scroll"));
-    let (next, delete, quit) = (("n", "Next match"), ("x", "Delete"), ("q", "Quit"));
+    let (copy, scroll) = (("c", "Copy"), ("↑↓", "Scroll"));
+    let (next, delete, quit) = (("n", "Next match"), look::DEL, ("q", "Quit"));
     let out = if app.has_home {
         vec![("Esc", "Back"), quit]
     } else {
@@ -1251,23 +1375,18 @@ fn saved_keys(app: &App, width: usize) -> Line<'static> {
     };
     let does = if app.matches().is_some() {
         vec![
-            vec![copy, save, scroll, next, delete],
-            vec![copy, save, next, delete],
-            vec![copy, save, ("n", "Next"), delete],
+            vec![copy, scroll, next, delete],
+            vec![copy, next, delete],
             vec![copy, ("n", "Next"), delete],
         ]
     } else {
-        vec![
-            vec![copy, save, scroll, delete],
-            vec![copy, save, delete],
-            vec![copy, delete],
-        ]
+        vec![vec![copy, scroll, delete], vec![copy, delete]]
     };
     // The first way out is on it whatever else there's room for.
     let mut choices: Vec<_> = does.iter().map(|d| [d.as_slice(), &out].concat()).collect();
     choices.extend(
         does.iter()
-            .skip(2)
+            .skip(1)
             .map(|d| [d.as_slice(), &out[..1]].concat()),
     );
     choices.push(out[..1].to_vec());
@@ -1275,21 +1394,36 @@ fn saved_keys(app: &App, width: usize) -> Line<'static> {
     keys_to_fit(&choices, width)
 }
 
-/// The keys, with smaller gaps on a narrow screen, then without Scroll,
+/// The keys of one that's just been made. It's in History already, if that's
+/// on (`kept`), so Del is there in place of Save.
+///
+/// With smaller gaps on a narrow screen, then without Scroll,
 /// then just the ways out, so Quit is never cut off.
-fn keys_line(width: usize, has_home: bool, video: bool) -> Line<'static> {
-    let (copy, save, scroll) = (("c", "Copy"), ("s", "Save"), ("↑↓", "Scroll"));
-    let watch: &[(&str, &str)] = if video { &[("v", "Video")] } else { &[] };
+fn keys_line(width: usize, has_home: bool, video: bool, opts: &Options) -> Line<'static> {
+    let (copy, scroll) = (("c", "Copy"), ("↑↓", "Scroll"));
+    let save = if opts.kept { look::DEL } else { ("s", "Save") };
+    let mut watch: Vec<(&str, &str)> = Vec::new();
+    if opts.offers[0].is_some() {
+        watch.push(("a", "Audio"));
+    }
+    if video || opts.offers[1].is_some() {
+        watch.push(("v", "Video"));
+    }
+    if opts.info {
+        watch.push(("i", "Info"));
+    }
+    let watch = &watch[..];
     let quit = [("q", "Quit")];
     let out: &[(&str, &str)] = match has_home {
         true => &[("Esc", "Back"), ("q", "Quit")],
         false => &quit,
     };
     let mut choices = vec![
-        [&[copy, save], watch, &[scroll], out].concat(),
-        [&[copy, save], watch, out].concat(),
+        [&[copy], watch, &[save, scroll], out].concat(),
+        [&[copy], watch, &[save], out].concat(),
+        [&[copy], watch, &[save], &out[..1]].concat(),
     ];
-    if video {
+    if !watch.is_empty() {
         choices.push([&[copy], watch, out].concat());
         choices.push([watch, out].concat());
     }
@@ -1301,7 +1435,7 @@ fn keys_line(width: usize, has_home: bool, video: bool) -> Line<'static> {
 /// Where an episode can be watched, one of them `chosen`: each with what's
 /// known of it, and its whole link. `room` is how many lines there are.
 fn draw_videos(f: &mut Frame, app: &App, chosen: usize) {
-    let area = capped(f.area());
+    let area = look::above_keys(capped(f.area()));
     let width = area.width.saturating_sub(4).max(10) as usize;
     let room = area.height.saturating_sub(2) as usize;
     let all = &app.opts.videos;
@@ -1324,13 +1458,18 @@ fn draw_videos(f: &mut Frame, app: &App, chosen: usize) {
         Span::styled("─", Style::new().fg(look::quiet())),
     ]);
     let back = Line::from(back);
-    let does = look::keys_on_edge(does);
     let mut frame = boxed("VIDEO", None);
-    // The way back is on it whatever else there's room for.
-    if does.width() + back.width() + 3 <= area.width as usize {
-        frame = frame.title_bottom(does);
+    if look::in_word() {
+        let page = look::fitting(area, lines.len());
+        look::keys_under(f, page, &[(does, &[])]);
+    } else {
+        let does = look::keys_on_edge(does);
+        // The way back is on it whatever else there's room for.
+        if does.width() + back.width() + 3 <= area.width as usize {
+            frame = frame.title_bottom(does);
+        }
+        frame = frame.title_bottom(back.right_aligned());
     }
-    let frame = frame.title_bottom(back.right_aligned());
     let inside = frame.inner(area);
     let (lines, links): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
     let marks: Vec<(u16, u16, usize)> = (inside.y..inside.bottom())
@@ -1466,7 +1605,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     let compact = !matches!(fit, Fit::Full | Fit::Most);
     let site = crate::show::site_of(&app.t.url);
-    let [video_area, _, body_area, keys_area] = Layout::vertical([
+    let [video_area, gap_area, body_area, keys_area] = Layout::vertical([
         Constraint::Length(video.len() as u16 + 2),
         Constraint::Length(if compact { 0 } else { 1 }),
         Constraint::Min(3),
@@ -1526,6 +1665,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         .take(inner.height as usize)
         .map(|l| l.line(app.at_match))
         .collect();
+    // Over what it scrolls, if there's more than fits, and a row for it.
+    if look::in_word() && app.max_scroll() > 0 && gap_area.height > 0 {
+        f.render_widget(Paragraph::new(look::scroll_hint()), gap_area);
+    }
     let body = body.title_bottom(Line::from(format!(" {pct}% ")).right_aligned().fg(MUTED));
     f.render_widget(Paragraph::new(visible).block(body), body_area);
 
@@ -1533,7 +1676,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         saved_keys(app, keys_area.width as usize)
     } else {
         let video = !app.opts.videos.is_empty();
-        keys_line(keys_area.width as usize, app.has_home, video)
+        keys_line(keys_area.width as usize, app.has_home, video, &app.opts)
     };
     f.render_widget(Paragraph::new(keys), keys_area);
 }
@@ -1541,27 +1684,6 @@ fn draw(f: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Only a plain Enter, pressed on its own, deletes.
-    #[test]
-    fn only_a_plain_y_deletes() {
-        use ratatui::crossterm::event::KeyModifiers;
-        let y = KeyEvent::from(KeyCode::Char('y'));
-        assert!(deletes(&y, true));
-        assert!(deletes(&KeyEvent::from(KeyCode::Char('Y')), true));
-        // Not a y in text that was pasted, nor one with Alt or Ctrl held.
-        assert!(!deletes(&y, false));
-        for held in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
-            assert!(
-                !deletes(&KeyEvent::new(KeyCode::Char('y'), held), true),
-                "{held:?}"
-            );
-        }
-        // Enter, n and the rest keep it.
-        for code in [KeyCode::Enter, KeyCode::Char('n'), KeyCode::Esc] {
-            assert!(!deletes(&KeyEvent::from(code), true), "{code:?}");
-        }
-    }
 
     /// Neither is left out when both went wrong, and each is said alone.
     #[test]
@@ -1602,6 +1724,7 @@ mod tests {
                 start: 0.0,
                 text: "A bridge is always doing two jobs at once.".into(),
             }],
+            spoken: Default::default(),
         }
     }
 
@@ -1619,6 +1742,11 @@ mod tests {
         has_home: bool,
     ) -> String {
         let opts = Options {
+            offers: [None, None],
+            keeping: Vec::new(),
+            kept: false,
+            info: false,
+            read: 0,
             text_only: false,
             timestamps: false,
             trail,
@@ -1644,6 +1772,11 @@ mod tests {
         w: u16,
     ) -> String {
         let opts = Options {
+            offers: [None, None],
+            keeping: Vec::new(),
+            kept: false,
+            info: false,
+            read: 0,
             text_only: false,
             timestamps: false,
             trail,
@@ -1667,7 +1800,6 @@ mod tests {
             at_match: 0,
             go_to_match: true,
             on_match: false,
-            deleting: false,
             video: None,
             link_copied: None,
             link_last: false,
@@ -1748,6 +1880,10 @@ mod tests {
                 (Stage::Transcribe, StageState::Waiting),
                 (Stage::Copy, StageState::Waiting),
             ],
+            keeping: None,
+            jobs: Vec::new(),
+            loose: false,
+            reading: 0,
             notes: Vec::new(),
             under: None,
         }
@@ -1876,6 +2012,11 @@ mod tests {
             }
         };
         let opts = Options {
+            offers: [None, None],
+            keeping: Vec::new(),
+            kept: false,
+            info: false,
+            read: 0,
             text_only: false,
             timestamps: false,
             trail: Trail {
@@ -1899,7 +2040,6 @@ mod tests {
             at_match: 0,
             go_to_match: false,
             on_match: false,
-            deleting: false,
             video,
             link_copied: None,
             link_last: false,
@@ -2062,6 +2202,11 @@ mod tests {
         assert!(s.contains("! It's in 'de'; English-only model"), "{s}");
         // On the edge of the transcript's box, on a short screen.
         let opts = Options {
+            offers: [None, None],
+            keeping: Vec::new(),
+            kept: false,
+            info: false,
+            read: 0,
             text_only: false,
             timestamps: false,
             trail,
@@ -2122,6 +2267,35 @@ mod tests {
         let s = screen(&t, youtube_trail(), None, 59, 40);
         assert!(!s.contains("Back"), "{s}");
         assert!(s.contains("q  Quit"), "{s}");
+    }
+
+    #[test]
+    fn keys_in_their_words_leave_scroll_over_the_transcript() {
+        look::set_words(look::Words {
+            in_word: true,
+            ..look::words()
+        });
+        let mut t = transcript(Source::AutoCaptions("en".into()));
+        let s = screen_from(&t, youtube_trail(), None, 59, 30, true);
+        // It all fits, so there's nowhere to scroll to.
+        assert!(!s.contains("Scroll"), "{s}");
+        t.blocks = vec![t.blocks[0].clone(); 60];
+        let s = screen_from(&t, youtube_trail(), None, 59, 30, true);
+        let rows: Vec<&str> = s.lines().collect();
+        let scroll = rows.iter().position(|r| r.contains("↑↓ Scroll")).unwrap();
+        assert!(rows[scroll].trim_start().starts_with('↑') && rows[scroll].ends_with("Scroll "));
+        assert!(rows[scroll + 1].contains("TRANSCRIPT"), "{s}");
+        let keys = " Copy    Save                                          Esc ";
+        assert_eq!(rows.last(), Some(&keys), "{s}");
+        // Started with a link, Esc is the way out just the same.
+        let s = screen(&t, youtube_trail(), None, 59, 30);
+        assert_eq!(s.lines().last(), Some(keys), "{s}");
+        let s = working_screen(&listening(), 59, 40);
+        assert!(s.contains("Esc") && !s.contains("quit"), "{s}");
+        for (w, h) in [(12, 8), (24, 12), (59, 14), (120, 40)] {
+            let s = screen_from(&t, youtube_trail(), None, w, h, true);
+            assert!(s.contains("Esc"), "{s}");
+        }
     }
 
     #[test]
@@ -2419,14 +2593,13 @@ mod tests {
         assert!(s.contains("USED"), "{s}");
     }
 
-    /// A saved one, on the finished screen. `delete` says how deleting went.
+    /// A saved one, on the finished screen.
     struct SavedOne {
         t: Transcript,
         matches: Vec<(usize, Range<usize>)>,
         said: &'static str,
         timestamps: bool,
         has_home: bool,
-        delete: Result<(), String>,
     }
 
     impl SavedOne {
@@ -2455,12 +2628,10 @@ mod tests {
                 said: "\"cables\"",
                 timestamps: false,
                 has_home: true,
-                delete: Ok(()),
             }
         }
 
         fn with<T>(&self, then: impl FnOnce(&mut App) -> T) -> T {
-            let mut delete = || self.delete.clone();
             let mut app = App {
                 t: &self.t,
                 opts: Options {
@@ -2479,6 +2650,11 @@ mod tests {
                     under: None,
                     videos: Vec::new(),
                     looking: None,
+                    kept: true,
+                    info: false,
+                    read: 0,
+                    offers: [None, None],
+                    keeping: Vec::new(),
                 },
                 from_history: Some(FromHistory {
                     when: "Mon 23rd November 2026, 15:02".into(),
@@ -2487,13 +2663,10 @@ mod tests {
                         said: self.said.into(),
                         at: self.matches.clone(),
                     }),
-                    delete: &mut delete,
-                    pinned: false,
                 }),
                 at_match: 0,
                 go_to_match: true,
                 on_match: false,
-                deleting: false,
                 video: None,
                 link_copied: None,
                 link_last: false,
@@ -2910,36 +3083,70 @@ mod tests {
         });
     }
 
+    /// Del or Backspace, or x on its own; never one in History's place that
+    /// isn't in History.
     #[test]
-    fn deleting_asks_first() {
-        let one = SavedOne::new();
-        one.with(|app| {
-            app.deleting = true;
-            for w in [30, 59, 100] {
-                let (s, _, _) = drawn(app, w, 40);
-                let words: Vec<&str> = s.split_whitespace().filter(|w| *w != "│").collect();
-                let words = words.join(" ");
-                assert!(
-                    words.contains("Delete this transcript? It can't be undone. y or n?"),
-                    "{s}"
-                );
-                let lower = s.to_lowercase();
-                assert!(lower.contains("delete") && lower.contains("keep"), "{s}");
-                assert!(!s.contains("Copied to"), "{s}");
+    fn one_key_deletes_if_there_is_something_to_delete() {
+        use ratatui::crossterm::event::KeyModifiers;
+        SavedOne::new().with(|app| {
+            let x = KeyEvent::from(KeyCode::Char('x'));
+            for code in [KeyCode::Delete, KeyCode::Backspace, KeyCode::Char('X')] {
+                assert!(app.deletes(&KeyEvent::from(code), true), "{code:?}");
             }
-            assert!(app.delete());
+            // Not an x that was pasted, or one with something held.
+            assert!(!app.deletes(&x, false));
+            for held in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+                assert!(!app.deletes(&KeyEvent::new(KeyCode::Char('x'), held), true));
+            }
+            for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('y')] {
+                assert!(!app.deletes(&KeyEvent::from(code), true), "{code:?}");
+            }
+            app.opts.kept = false;
+            assert!(!app.deletes(&KeyEvent::from(KeyCode::Delete), true));
+            // There Backspace still goes back.
+            let back = KeyEvent::from(KeyCode::Backspace);
+            assert_eq!(leaving(&back, true), Some(Left::Back));
         });
-        let one = SavedOne {
-            delete: Err("another program is using it".into()),
-            ..one
+    }
+
+    #[test]
+    fn what_is_asked_about_is_a_line_and_a_key_each() {
+        let both = [Some("12 MB".to_string()), Some("231 MB".to_string())];
+        assert_eq!(
+            asks_to_keep(&both).as_deref(),
+            Some("Keep the audio (12 MB) or the video (231 MB) too?")
+        );
+        let one = [Some(String::new()), None];
+        assert_eq!(asks_to_keep(&one).as_deref(), Some("Keep the audio too?"));
+        assert_eq!(asks_to_keep(&[None, None]), None);
+        let opts = |offers| Options {
+            kept: true,
+            info: false,
+            read: 0,
+            offers,
+            ..Options::for_tests()
         };
-        one.with(|app| {
-            app.deleting = true;
-            assert!(!app.delete());
-            let (s, _, _) = drawn(app, 59, 40);
-            assert!(s.contains("Couldn't delete it: another program is"), "{s}");
-            assert!(s.contains("Back"), "{s}");
-        });
+        let keys = |offers| keys_line(59, true, false, &opts(offers)).to_string();
+        let all = keys(both);
+        assert!(
+            all.contains("Audio") && all.contains("Video") && all.contains("Del"),
+            "{all}"
+        );
+        assert!(!keys(one).contains("Video"));
+        assert!(!keys([None, None]).contains("Audio"));
+    }
+
+    /// One that's in History has no need of Save; one that isn't does.
+    #[test]
+    fn save_is_there_only_for_one_that_is_not_kept() {
+        let opts = |kept| Options {
+            kept,
+            ..Options::for_tests()
+        };
+        let kept = keys_line(59, true, false, &opts(true)).to_string();
+        assert!(kept.contains("Del") && !kept.contains("Save"), "{kept}");
+        let not = keys_line(59, true, false, &opts(false)).to_string();
+        assert!(not.contains("Save") && !not.contains("Del"), "{not}");
     }
 
     #[test]
@@ -2964,12 +3171,12 @@ mod tests {
                     }
                     // On a phone, everything but Scroll.
                     let keys = saved_keys(app, 59).to_string();
-                    for key in ["Copy", "Save", "Delete", "Quit"] {
+                    for key in ["Copy", "Delete", "Quit"] {
                         assert!(keys.contains(key), "{keys}");
                     }
                     assert_eq!(keys.contains("Next"), found, "{keys}");
                     let all = saved_keys(app, 100).to_string();
-                    assert!(all.contains("Scroll") && all.contains("Save"), "{all}");
+                    assert!(all.contains("Scroll") && !all.contains("Save"), "{all}");
                 });
             }
         }
@@ -3059,6 +3266,11 @@ mod tests {
             (16, 14),
         ] {
             let opts = Options {
+                offers: [None, None],
+                keeping: Vec::new(),
+                kept: false,
+                info: false,
+                read: 0,
                 text_only: false,
                 timestamps: false,
                 trail: made_here(),
@@ -3082,7 +3294,6 @@ mod tests {
                 at_match: 0,
                 go_to_match: false,
                 on_match: false,
-                deleting: false,
                 video: None,
                 link_copied: None,
                 link_last: false,
@@ -3135,6 +3346,11 @@ mod tests {
             let mut app = App {
                 t: &t,
                 opts: Options {
+                    offers: [None, None],
+                    keeping: Vec::new(),
+                    kept: false,
+                    info: false,
+                    read: 0,
                     text_only: false,
                     timestamps: false,
                     trail: made_here(),
@@ -3155,7 +3371,6 @@ mod tests {
                 at_match: 0,
                 go_to_match: false,
                 on_match: false,
-                deleting: false,
                 video: None,
                 link_copied: None,
                 link_last: false,

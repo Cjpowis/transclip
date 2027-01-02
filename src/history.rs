@@ -2,6 +2,8 @@
 //! own folder on this computer, so it can be opened again and searched.
 //! Nothing here may ever stop a transcript being made and copied.
 
+mod bin;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -9,17 +11,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, params};
+use serde::{Deserialize, Serialize};
 
+pub use self::bin::{Binned, Keeping};
 pub use crate::database::Trouble;
 use crate::database::{self, Result};
 use crate::dates::{Day, When};
+use crate::look::Strand;
 use crate::platform::{Platform, Site};
+use crate::spoken::Spoken;
 use crate::text::{self, Block};
 use crate::{Source, Transcript, links, transcribe};
 
 /// What each version adds, in order. Only ever added to: the file says how
 /// many of them it has had.
-const STEPS: [&str; 1] = ["
+const STEPS: [&str; 3] = [
+    "
 CREATE TABLE transcripts (
   -- Never used again, so it can't come to mean another transcript.
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,7 +65,51 @@ CREATE TABLE settings (
   value      TEXT NOT NULL,
   changed_at TEXT NOT NULL
 );
-"];
+",
+    // What's been deleted, as it was (see `bin`).
+    "
+CREATE TABLE bin (
+  id                INTEGER PRIMARY KEY,
+  mark              TEXT NOT NULL,
+  video_id          TEXT NOT NULL,
+  link              TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  channel           TEXT,
+  channel_id        TEXT,
+  length_seconds    REAL,
+  clip_from         REAL,
+  clip_to           REAL,
+  transcribed_at    TEXT NOT NULL,
+  source            TEXT NOT NULL,
+  model             TEXT,
+  language          TEXT,
+  words             INTEGER NOT NULL,
+  transclip_version TEXT NOT NULL,
+  body              TEXT NOT NULL,
+  chosen            INTEGER NOT NULL DEFAULT 0,
+  video_language    TEXT,
+  had_nothing       TEXT NOT NULL DEFAULT '',
+  deleted_at        TEXT NOT NULL,
+  -- Whether its video was pinned.
+  pinned            INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX bin_video ON bin(video_id);
+",
+    // When each word of one is said, and by whom (see `Spoken`), for as long as
+    // the transcript of that number is in either of those.
+    "
+CREATE TABLE spoken (
+  id    INTEGER PRIMARY KEY,
+  words TEXT NOT NULL
+);
+CREATE TRIGGER spoken_until_deleted AFTER DELETE ON transcripts
+WHEN NOT EXISTS (SELECT 1 FROM bin WHERE id = old.id)
+BEGIN DELETE FROM spoken WHERE id = old.id; END;
+CREATE TRIGGER spoken_until_wiped AFTER DELETE ON bin
+WHEN NOT EXISTS (SELECT 1 FROM transcripts WHERE id = old.id)
+BEGIN DELETE FROM spoken WHERE id = old.id; END;
+",
+];
 
 /// Finds where a search's words are in one transcript at a time, read in the
 /// same way as the index above, so the two always agree.
@@ -96,8 +147,13 @@ pub struct Made {
 /// - A video yt-dlp found only as a file or a web page: its address, as 0.3
 ///   kept every video not on YouTube. It always has "://" in it, which the
 ///   others can't have before a space.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoKey(String);
+
+/// In place of an extractor, for a person's own file: "file 3f786850e387550f".
+const FILE: &str = "file";
+/// The same, for what's been joined from several files.
+const JOINED: &str = "joined";
 
 impl VideoKey {
     /// A YouTube video, if `id` is one.
@@ -114,6 +170,24 @@ impl VideoKey {
             !extractor.is_empty() && extractor.bytes().all(|b| b.is_ascii_alphanumeric());
         (extractor_ok && !id.is_empty())
             .then(|| VideoKey(format!("{} {id}", extractor.to_ascii_lowercase())))
+    }
+
+    /// A person's own file, by a mark of what's in it, so that it's the same one
+    /// wherever it's moved to.
+    pub fn file(mark: &str) -> VideoKey {
+        VideoKey(format!("{FILE} {mark}"))
+    }
+
+    /// What's joined from these, in this order: the same again is the same one.
+    pub fn joined(parts: &[VideoKey]) -> VideoKey {
+        let all: Vec<&str> = parts.iter().map(VideoKey::as_str).collect();
+        let mark = transcribe::sha256_of(all.join("\n").as_bytes());
+        VideoKey(format!("{JOINED} {}", &mark[..24]))
+    }
+
+    /// One written down before, by `as_str`.
+    pub fn kept_as(written: &str) -> VideoKey {
+        VideoKey(written.to_string())
     }
 
     /// A video found only at an address.
@@ -141,8 +215,26 @@ impl VideoKey {
             .is_some_and(|(extractor, _)| !extractor.contains("://"))
     }
 
+    /// What a person's own is, given where it was: a video, audio, or only the
+    /// words of several put together.
+    pub fn own(&self, place: &str) -> Option<Strand> {
+        (self.site(place) == Site::Own).then(|| match crate::media::is_video(Path::new(place)) {
+            Some(true) => Strand::Video,
+            Some(false) => Strand::Audio,
+            None => Strand::Words,
+        })
+    }
+
     /// Where the video is from, given the link kept with it.
     pub fn site(&self, link: &str) -> Site {
+        let own = [FILE, JOINED];
+        if self
+            .0
+            .split_once(' ')
+            .is_some_and(|(k, _)| own.contains(&k))
+        {
+            return Site::Own;
+        }
         if links::bare_id(&self.0).is_some() {
             return Site::Known(Platform::YouTube);
         }
@@ -161,7 +253,7 @@ impl VideoKey {
 }
 
 /// What's kept about a video beside its transcript.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Video {
     /// What History knows it by.
     pub id: VideoKey,
@@ -175,7 +267,7 @@ pub struct Video {
 }
 
 /// Where a transcript's words can come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Place {
     Captions,
     Auto,
@@ -235,6 +327,8 @@ pub struct Listed {
     pub when: When,
     /// Where the video is from.
     pub site: Site,
+    /// What it is, if it's a person's own.
+    pub own: Option<Strand>,
 }
 
 /// Which transcript is meant, and no other: not by its number alone, as the
@@ -243,6 +337,8 @@ pub struct Listed {
 pub struct Mark {
     pub id: i64,
     mark: String,
+    /// The last that was in the bin then, if this is of all there are.
+    binned: i64,
 }
 
 /// A copy of a video that's being asked about.
@@ -374,11 +470,12 @@ impl History {
 
     /// Save a finished transcript, if it's been said to keep them.
     #[cfg(test)]
-    pub fn save(&self, t: &Transcript, video: &Video) -> Result<()> {
+    pub fn save(&self, t: &Transcript, video: &Video) -> Result<bool> {
         self.save_saying_yes(t, video, None)
     }
 
-    /// Save a finished transcript, if it's been said to keep them. `late`: it
+    /// Save a finished transcript, if it's been said to keep them, and whether
+    /// it was. `late`: it
     /// was said to in this run, but that couldn't be written down. It's written
     /// down with it, unless something's been said since.
     pub fn save_saying_yes(
@@ -386,7 +483,7 @@ impl History {
         t: &Transcript,
         video: &Video,
         late: Option<&Late>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.save_made(t, video, late, None)
     }
 
@@ -399,7 +496,7 @@ impl History {
         video: &Video,
         late: Option<&Late>,
         made: Made,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.save_made(t, video, late, Some(made))
     }
 
@@ -445,14 +542,22 @@ impl History {
         video: &Video,
         late: Option<&Late>,
         made: Option<Made>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let made_at = made.map(|m| m.at);
-        let (place, language) = match &t.source {
-            Source::Captions(l) => (Place::Captions, l.as_str()),
-            Source::AutoCaptions(l) => (Place::Auto, l.as_str()),
-            Source::Parakeet => (Place::Here, "en"),
+        let joined = match t.source {
+            Source::Joined(files) => Some(transcribe::joined_model(files)),
+            _ => None,
         };
-        let model = (place == Place::Here).then_some(transcribe::MODEL);
+        let (place, language, model) = match &t.source {
+            Source::Captions(l) => (Place::Captions.name(), l.as_str(), None),
+            Source::AutoCaptions(l) => (Place::Auto.name(), l.as_str(), None),
+            Source::Parakeet => (Place::Here.name(), "en", Some(transcribe::MODEL)),
+            // It takes the place of listening here, but wasn't done here.
+            Source::Online { model, language } => {
+                ("online", language.as_str(), Some(model.as_str()))
+            }
+            Source::Joined(_) => ("joined", "", joined.as_deref()),
+        };
         let body = serde_json::to_string(&t.blocks).map_err(|e| Trouble(e.to_string()))?;
         let words: Vec<&str> = t.blocks.iter().map(Block::words).collect();
         let had_nothing: Vec<&str> = video.had_nothing.iter().map(|p| p.name()).collect();
@@ -481,7 +586,7 @@ impl History {
                     [late.at],
                 )?;
             }
-            _ => return Ok(()),
+            _ => return Ok(false),
         }
         // The newest is the one to use, until another is chosen. One saved
         // late undoes only the choice there was when it was made: another
@@ -513,7 +618,7 @@ impl History {
                     video.channel_id,
                     t.duration,
                     format!("+{later} seconds"),
-                    place.name(),
+                    place,
                     model,
                     language.trim_end_matches("-orig"),
                     t.words() as i64,
@@ -531,13 +636,30 @@ impl History {
             .map(insert)
             .find(|done| !matches!(done, Err(e) if taken(e)))
             .unwrap_or(Err(rusqlite::Error::InvalidQuery))?;
+        let id = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO transcript_search (rowid, title, text) VALUES (?1, ?2, ?3)",
-            params![tx.last_insert_rowid(), t.title, words.join(BREAK)],
+            params![id, t.title, words.join(BREAK)],
         )?;
+        if !t.spoken.is_empty() {
+            tx.execute(
+                "INSERT INTO spoken (id, words) VALUES (?1, ?2)",
+                params![id, t.spoken.written()],
+            )?;
+        }
         tx.commit()?;
         open.all_in_one_file();
-        Ok(())
+        Ok(true)
+    }
+
+    /// Whether the transcript that's number `id` says just what `t` does.
+    pub fn says(&self, id: i64, t: &Transcript) -> Result<bool> {
+        let body = serde_json::to_string(&t.blocks).map_err(|e| Trouble(e.to_string()))?;
+        Ok(self.lock().db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transcripts WHERE id = ?1 AND body = ?2)",
+            params![id, body],
+            |r| r.get(0),
+        )?)
     }
 
     /// Whether new transcripts are kept: only once it's been said to.
@@ -637,6 +759,13 @@ impl History {
         )
     }
 
+    /// How much room the file takes, with what SQLite keeps beside it.
+    pub fn bytes(&self) -> u64 {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let wal = self.path.with_extension("db-wal");
+        size(&self.path) + size(&wal)
+    }
+
     /// The videos pinned to the top of Recent, the last pinned first. Kept
     /// as a setting, so the file needs nothing an older Transclip lacks.
     /// Only those with a transcript: one deleted elsewhere, or by an older
@@ -689,24 +818,11 @@ impl History {
         Ok(out)
     }
 
-    /// How many words there are in all, and when the last was made.
-    pub fn totals(&self) -> Result<(usize, Option<When>)> {
-        let open = self.lock();
-        let (words, last): (i64, Option<String>) = open.db.query_row(
-            "SELECT coalesce(sum(words), 0),
-               strftime('%Y-%m-%d %H:%M', max(transcribed_at), 'localtime')
-             FROM transcripts",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok((words.max(0) as usize, last.as_deref().and_then(When::read)))
-    }
-
-    /// How much room the file takes, with what SQLite keeps beside it.
-    pub fn bytes(&self) -> u64 {
-        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-        let wal = self.path.with_extension("db-wal");
-        size(&self.path) + size(&wal)
+    /// How many words there are in all.
+    pub fn words(&self) -> Result<usize> {
+        let sum = "SELECT coalesce(sum(words), 0) FROM transcripts";
+        let words: i64 = self.lock().db.query_row(sum, [], |r| r.get(0))?;
+        Ok(words.max(0) as usize)
     }
 
     /// Every video, newest first, each with its copies (newest first) and
@@ -723,19 +839,21 @@ impl History {
                 return Ok(None);
             };
             let key: String = r.get(4)?;
+            let link = cleaned(r, 5)?;
             let listed = Listed {
                 id: r.get(0)?,
                 title: cleaned(r, 1)?,
                 words: r.get::<_, i64>(2)?.max(0) as usize,
                 when,
-                site: VideoKey(key.clone()).site(&cleaned(r, 5)?),
+                site: VideoKey(key.clone()).site(&link),
+                own: VideoKey(key.clone()).own(&link),
             };
             let chosen: i64 = r.get(6)?;
             let length: Option<f64> = r.get(7)?;
             let channel: Option<String> = r.get(8)?;
             let from = match r.get::<_, String>(9)?.as_str() {
                 "captions" if listed.site.is_podcasts() => PUBLISHERS.into(),
-                "this_computer" => {
+                "this_computer" | "online" | "joined" => {
                     transcribe::made_locally(r.get::<_, Option<String>>(10)?.as_deref())
                 }
                 "youtube_auto" => "Automatic captions".into(),
@@ -784,6 +902,7 @@ impl History {
                     Ok(Mark {
                         id: r.get(0)?,
                         mark: r.get(1)?,
+                        binned: 0,
                     })
                 },
             )
@@ -896,12 +1015,14 @@ impl History {
                 return Ok(None);
             };
             let key = VideoKey(r.get(4)?);
+            let link = cleaned(r, 5)?;
             Ok(Some(Listed {
                 id: r.get(0)?,
                 title: cleaned(r, 1)?,
                 words: r.get::<_, i64>(2)?.max(0) as usize,
                 when,
-                site: key.site(&cleaned(r, 5)?),
+                site: key.site(&link),
+                own: key.own(&link),
             }))
         })?;
         known(rows)
@@ -960,7 +1081,7 @@ impl History {
             .query_row(
                 "SELECT video_id, link, title, channel, length_seconds, source, language, model,
                    body, strftime('%Y-%m-%d %H:%M', transcribed_at, 'localtime'), mark,
-                   video_language
+                   video_language, (SELECT words FROM spoken WHERE spoken.id = transcripts.id)
                  FROM transcripts WHERE id = ?1",
                 [id],
                 |r| {
@@ -970,6 +1091,10 @@ impl History {
                     let language = text::strip_controls(&language);
                     let place = Place::named(&r.get::<_, String>(5)?);
                     let body: String = r.get(8)?;
+                    let model = r
+                        .get::<_, Option<String>>(7)?
+                        .map(|m| text::strip_controls(&m));
+                    let made_with = model.clone();
                     Ok((
                         body,
                         Saved {
@@ -983,21 +1108,31 @@ impl History {
                                 source: match place {
                                     Place::Captions => Source::Captions(language),
                                     Place::Auto => Source::AutoCaptions(language),
-                                    Place::Here => Source::Parakeet,
+                                    Place::Here => match model {
+                                        Some(model) if crate::scribe::who(&model).is_some() => {
+                                            Source::Online { model, language }
+                                        }
+                                        Some(model) if transcribe::joined(&model).is_some() => {
+                                            Source::Joined(transcribe::joined(&model).unwrap_or(0))
+                                        }
+                                        _ => Source::Parakeet,
+                                    },
                                 },
                                 blocks: Vec::new(),
+                                spoken: r
+                                    .get::<_, Option<String>>(12)?
+                                    .map_or_else(Spoken::default, |words| Spoken::read(&words)),
                             },
                             place,
                             when: when(r, 9)?.ok_or(rusqlite::Error::InvalidQuery)?,
-                            model: r
-                                .get::<_, Option<String>>(7)?
-                                .map(|m| text::strip_controls(&m)),
+                            model: made_with,
                             video_language: r
                                 .get::<_, Option<String>>(11)?
                                 .map(|l| text::strip_controls(&l)),
                             mark: Mark {
                                 id,
                                 mark: r.get(10)?,
+                                binned: 0,
                             },
                         },
                     ))
@@ -1011,8 +1146,41 @@ impl History {
         Ok(Some(saved))
     }
 
+    /// Call what's under this another name.
+    pub fn rename(&self, video: &VideoKey, was: &str, name: &str) -> Result<()> {
+        let mut open = self.lock_to_write()?;
+        let tx = open
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut found =
+            tx.prepare("SELECT id, body FROM transcripts WHERE video_id = ?1 AND title = ?2")?;
+        let read = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+        let all = found.query_map([video.as_str(), was], read)?;
+        let all = all.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(found);
+        for table in ["transcripts", "bin"] {
+            tx.execute(
+                &format!("UPDATE {table} SET title = ?2 WHERE video_id = ?1 AND title = ?3"),
+                params![video.as_str(), name, was],
+            )?;
+        }
+        for (id, body) in all {
+            let paragraphs = blocks(&body)?;
+            let words: Vec<&str> = paragraphs.iter().map(Block::words).collect();
+            tx.execute("DELETE FROM transcript_search WHERE rowid = ?1", [id])?;
+            tx.execute(
+                "INSERT INTO transcript_search (rowid, title, text) VALUES (?1, ?2, ?3)",
+                params![id, name, words.join(BREAK)],
+            )?;
+        }
+        tx.commit()?;
+        open.all_in_one_file();
+        Ok(())
+    }
+
     /// Delete one for good, from the search as well. One that has gone already
     /// is no trouble.
+    #[cfg(test)]
     pub fn delete(&self, mark: &Mark) -> Result<()> {
         let mut open = self.lock_to_write()?;
         let tx = open
@@ -1052,11 +1220,15 @@ impl History {
                     Ok(Mark {
                         id: r.get(0)?,
                         mark: r.get(1)?,
+                        binned: 0,
                     })
                 },
             )
             .optional()?;
-        Ok((n as usize, last))
+        let binned = open
+            .db
+            .query_row("SELECT COALESCE(max(id), 0) FROM bin", [], |r| r.get(0))?;
+        Ok((n as usize, last.map(|last| Mark { binned, ..last })))
     }
 
     /// Every transcript up to and including `last`, wiped as one is by
@@ -1093,6 +1265,8 @@ impl History {
             )?;
         }
         tx.execute("DELETE FROM transcripts WHERE id <= ?1", [last.id])?;
+        // All of it is meant, so what was deleted before goes too.
+        tx.execute("DELETE FROM bin WHERE id <= ?1", [last.id.max(last.binned)])?;
         tx.execute("DELETE FROM transcript_search WHERE rowid <= ?1", [last.id])?;
         tx.execute(
             "INSERT INTO transcript_search (transcript_search) VALUES ('optimize')",
@@ -1451,6 +1625,7 @@ mod tests {
             duration: Some(900.0),
             source,
             blocks,
+            spoken: Default::default(),
         }
     }
 
@@ -1788,6 +1963,8 @@ mod tests {
             let (place, got) = match &saved.t.source {
                 Source::Captions(l) => (Place::Captions, Some(l.as_str())),
                 Source::AutoCaptions(l) => (Place::Auto, Some(l.as_str())),
+                Source::Joined(_) => (Place::Here, None),
+                Source::Online { language, .. } => (Place::Here, Some(language.as_str())),
                 Source::Parakeet => (Place::Here, None),
             };
             assert_eq!(got, language);
@@ -1795,6 +1972,47 @@ mod tests {
             assert_eq!(saved.model.as_deref(), here.then_some(transcribe::MODEL));
         }
         assert!(history.saved(99).unwrap().is_none());
+    }
+
+    /// The same files in the same order are the same one, and it's their own.
+    #[test]
+    fn what_is_joined_is_known_by_what_it_is_from() {
+        let (one, two) = (
+            VideoKey::file("a1"),
+            VideoKey::youtube("abc123XYZ_0").unwrap(),
+        );
+        let key = VideoKey::joined(&[one.clone(), two.clone()]);
+        assert_eq!(key, VideoKey::joined(&[one.clone(), two.clone()]));
+        assert_ne!(key, VideoKey::joined(&[two, one]));
+        assert!(key.as_str().starts_with("joined ") && key.as_str().len() == 31);
+        assert_eq!(key.site(""), Site::Own);
+        // What it is goes by where it was, for a mark in the lists.
+        for (place, is) in [
+            ("~/Movies/Beach day.MP4", Strand::Video),
+            ("/Films/memo.m4a", Strand::Audio),
+            ("Beach day 1, Walk home", Strand::Words),
+        ] {
+            assert_eq!(VideoKey::file("a1").own(place), Some(is), "{place}");
+        }
+        assert_eq!(VideoKey::youtube("abc123XYZ_0").unwrap().own(""), None);
+        let (_dir, history) = new();
+        let t = transcript("Beach day", Source::Joined(3), vec![para(0.0, "words")]);
+        let video = Video {
+            id: key.clone(),
+            link: String::new(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
+        };
+        history.save(&t, &video).unwrap();
+        let copy = history.copies(&key).unwrap().remove(0);
+        let saved = history.saved(copy.id).unwrap().unwrap();
+        assert!(matches!(saved.t.source, Source::Joined(3)));
+        assert_eq!(history.videos().unwrap()[0].copies[0].title, "Beach day");
+        assert_eq!(
+            transcribe::made_locally(saved.model.as_deref()),
+            "Put together from 3 files"
+        );
     }
 
     #[test]
@@ -1879,7 +2097,7 @@ mod tests {
         assert_eq!(history.pins().unwrap(), Vec::<String>::new());
         history.set_pins(&pinned).unwrap();
         drop(history);
-        // Opened again, as an older Transclip would find it: the same version.
+        // Pinning by itself doesn't change the file's version.
         let again = History::open(&dir.path().join("transclip.db")).unwrap();
         assert_eq!(again.pins().unwrap(), pinned);
         let version: i64 = again
@@ -1887,7 +2105,7 @@ mod tests {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, STEPS.len() as i64);
     }
 
     /// Each video once, newest first, with its copies newest first, the one
@@ -1943,16 +2161,13 @@ mod tests {
             used.iter().map(|l| l.id).collect::<Vec<_>>(),
             [first, other]
         );
-        let (words, last) = history.totals().unwrap();
-        assert_eq!(words, 3 + 2 + 2);
-        assert!(last.is_some());
-        assert!(history.bytes() > 0);
+        assert_eq!(history.words().unwrap(), 3 + 2 + 2);
 
         history.delete_ids(&[first, -1, second]).unwrap();
         let videos = history.videos().unwrap();
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].key, "def456UVW_1");
-        assert_eq!(history.totals().unwrap().0, 2);
+        assert_eq!(history.words().unwrap(), 2);
     }
 
     /// A video with nothing left is unpinned, however its transcripts went,
@@ -2581,6 +2796,136 @@ mod tests {
         assert_eq!(left, ["transclip.db"]);
     }
 
+    fn finds(history: &History, words: &str) -> Vec<i64> {
+        history
+            .search(words)
+            .unwrap()
+            .map_or(vec![], |(_, ids)| ids)
+    }
+
+    #[test]
+    fn one_in_the_bin_is_out_of_the_way_and_comes_back_as_it_was() {
+        let (_dir, history) = new();
+        let kept = put(&history, "def456UVW_1", "Arches", "keystones");
+        let id = put(&history, "abc123XYZ_0", "Bridges", "cables and towers");
+        history.set_pins(&["abc123XYZ_0".to_string()]).unwrap();
+        let before = history.saved(id).unwrap().unwrap();
+        history.bin(&history.mark(id).unwrap().unwrap()).unwrap();
+        assert_eq!(history.count().unwrap(), 1);
+        assert!(history.saved(id).unwrap().is_none());
+        assert!(finds(&history, "cables").is_empty());
+        assert_eq!(finds(&history, "keystones"), [kept]);
+        assert!(history.pins().unwrap().is_empty());
+        let binned = history.binned_of(&yt("abc123XYZ_0")).unwrap().unwrap();
+        assert_eq!((binned.id, binned.title.as_str()), (id, "Bridges"));
+        assert_eq!(binned.when.day, history.today().unwrap());
+        assert_eq!(history.binned_of(&yt("def456UVW_1")).unwrap(), None);
+        // A number that's in the bin isn't given to another.
+        let next = put(&history, "abc123XYZ_0", "Bridges again", "decks");
+        assert!(next > id);
+
+        history.restore(&[id]).unwrap();
+        let after = history.saved(id).unwrap().unwrap();
+        assert_eq!(after.mark, before.mark);
+        assert!(after.when <= before.when);
+        assert_eq!(after.t.blocks, before.t.blocks);
+        assert_eq!(finds(&history, "cables"), [id]);
+        assert_eq!(history.pins().unwrap(), ["abc123XYZ_0"]);
+        assert!(history.binned().unwrap().is_empty());
+        // Neither way does anything to one that isn't there.
+        history.restore(&[id, 999]).unwrap();
+        history.bin_ids(&[999]).unwrap();
+        assert_eq!(history.count().unwrap(), 3);
+    }
+
+    #[test]
+    fn the_bin_is_cleared_when_the_time_is_up_and_not_before() {
+        let (_dir, history) = new();
+        let days = [40, 31, 30, 29, 0];
+        let mut ids = Vec::new();
+        for (i, ago) in days.into_iter().enumerate() {
+            let id = put(&history, &format!("abc123XYZ_{i}"), "One", "words");
+            history.bin_ids(&[id]).unwrap();
+            let back = format!("-{ago} days");
+            let aged = "UPDATE bin SET deleted_at =
+                strftime('%Y-%m-%dT%H:%M:%SZ', deleted_at, ?2) WHERE id = ?1";
+            history.lock().db.execute(aged, params![id, back]).unwrap();
+            ids.push(id);
+        }
+        let never = Keeping {
+            days: 0,
+            ..Keeping::default()
+        };
+        assert_eq!(history.clear_out(&never).unwrap(), 0);
+        assert_eq!(history.clear_out(&Keeping::default()).unwrap(), 3);
+        let left: Vec<i64> = history.binned().unwrap().iter().map(|b| b.id).collect();
+        assert_eq!(left, [ids[4], ids[3]]);
+        let until = |day| Keeping {
+            until: Some(day),
+            ..never
+        };
+        let today = history.today().unwrap();
+        assert_eq!(history.clear_out(&until(today.plus(1, 0, 0))).unwrap(), 0);
+        // Not what was deleted on that day or after it: that has its thirty.
+        assert_eq!(history.clear_out(&until(today)).unwrap(), 1);
+        let left: Vec<i64> = history.binned().unwrap().iter().map(|b| b.id).collect();
+        assert_eq!(left, [ids[4]]);
+        let late = until(today.plus(0, 0, 0)).goes(today);
+        assert_eq!(late, Some(today.plus(30, 0, 0)));
+    }
+
+    /// Wiped, or with all the rest: its words are nowhere in the file.
+    #[test]
+    fn what_leaves_the_bin_for_good_leaves_the_file() {
+        for all in [false, true] {
+            let (dir, history) = new();
+            put(&history, "def456UVW_1", "Arches", "keystones");
+            let id = put(&history, "abc123XYZ_0", "Bridges", "xylophonequartz");
+            let (_, last) = history.kept_so_far().unwrap();
+            history.bin_ids(&[id]).unwrap();
+            if all {
+                let last = last.filter(|_| false).or(history.kept_so_far().unwrap().1);
+                put(&history, "ghi789RST_2", "Later", "after");
+                let last_now = history.kept_so_far().unwrap().1;
+                history
+                    .delete_up_to(&last_now.or(last).unwrap(), None)
+                    .unwrap();
+            } else {
+                history.wipe(&[id]).unwrap();
+            }
+            assert!(history.binned().unwrap().is_empty());
+            drop(history);
+            for file in std::fs::read_dir(dir.path()).unwrap() {
+                let bytes = std::fs::read(file.unwrap().path()).unwrap();
+                let has = |w: &[u8]| bytes.windows(w.len()).any(|b| b.eq_ignore_ascii_case(w));
+                assert!(!has(b"xylophonequartz"), "all: {all}");
+            }
+        }
+    }
+
+    /// A file from 0.7.0, with nothing lost and room for a bin.
+    #[test]
+    fn a_file_from_before_the_bin_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transclip.db");
+        let db = database::open(&path, &STEPS[..1]).unwrap();
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('history', 'on', '2026-12-01T00:00:00Z');
+             INSERT INTO transcripts (video_id, link, title, transcribed_at, source, words,
+               transclip_version, body)
+             VALUES ('abc123XYZ_0', 'https://youtu.be/abc123XYZ_0', 'Old', '2026-12-01T10:00:00Z',
+               'captions', 1, '0.7.0', '[]');",
+        )
+        .unwrap();
+        drop(db);
+        let history = History::open(&path).unwrap();
+        assert_eq!(history.count().unwrap(), 1);
+        history.bin_ids(&[1]).unwrap();
+        assert_eq!(history.binned().unwrap()[0].title, "Old");
+        history.restore(&[1]).unwrap();
+        assert_eq!(history.count().unwrap(), 1);
+    }
+
     #[test]
     fn one_made_by_a_newer_transclip_is_left_alone() {
         let (dir, history) = new();
@@ -3000,5 +3345,80 @@ mod tests {
         println!("deleting {}: {:?}", half.len(), started.elapsed());
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(history.count().unwrap(), 999 - half.len());
+    }
+
+    /// When each word is said is kept for as long as the transcript is, in the
+    /// bin as well, and no longer.
+    #[test]
+    fn when_each_word_is_said_stays_with_its_transcript() {
+        let (_dir, history) = new();
+        history.turn(true, 1).unwrap();
+        let id = VideoKey::file("a");
+        let mut t = transcript("Beach day", Source::Parakeet, vec![para(0.0, "Is it on?")]);
+        t.spoken =
+            Spoken::read(r#"{"people":[],"words":[["Is",50,70],["it",80,90],["on?",90,99]]}"#);
+        assert_eq!(t.spoken.words.len(), 3);
+        history.save(&t, &elsewhere(id.clone(), "/a.mp4")).unwrap();
+        let number = history.copies(&id).unwrap()[0].id;
+        let read = || history.saved(number).unwrap().map(|s| s.t.spoken);
+        assert_eq!(read(), Some(t.spoken.clone()));
+        let kept = || -> i64 {
+            let sql = "SELECT count(*) FROM spoken";
+            history.lock().db.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        history.bin_ids(&[number]).unwrap();
+        assert_eq!(kept(), 1);
+        history.restore(&[number]).unwrap();
+        assert_eq!(read(), Some(t.spoken.clone()));
+        history.bin_ids(&[number]).unwrap();
+        history.wipe(&[number]).unwrap();
+        assert_eq!(kept(), 0);
+        history.save(&t, &elsewhere(id.clone(), "/a.mp4")).unwrap();
+        let number = history.copies(&id).unwrap()[0].id;
+        history.delete_ids(&[number]).unwrap();
+        assert_eq!(kept(), 0);
+        // One that hasn't any is as before.
+        t.spoken = Spoken::default();
+        history.save(&t, &elsewhere(id, "/a.mp4")).unwrap();
+        assert_eq!(kept(), 0);
+    }
+
+    #[test]
+    fn a_new_name_is_searched_for_and_the_words_still_found() {
+        let (_dir, history) = new();
+        history.turn(true, 1).unwrap();
+        let id = VideoKey::file("a");
+        let t = transcript(
+            "Beach day",
+            Source::Parakeet,
+            vec![para(0.0, "A crab ran off")],
+        );
+        history.save(&t, &elsewhere(id.clone(), "/a.mp4")).unwrap();
+        history.rename(&id, "Another", "Not this").unwrap();
+        assert_eq!(history.copies(&id).unwrap()[0].title, "Beach day");
+        history.rename(&id, "Beach day", "Summer 2026").unwrap();
+        assert_eq!(history.copies(&id).unwrap()[0].title, "Summer 2026");
+        let found = |words: &str| history.search(words).unwrap().unwrap().1.len();
+        assert_eq!((found("summer"), found("crab"), found("beach")), (1, 1, 0));
+    }
+
+    /// All of it is meant, whichever was made last.
+    #[test]
+    fn deleting_all_of_it_leaves_nothing_in_the_bin() {
+        let (_dir, history) = new();
+        history.turn(true, 1).unwrap();
+        for name in ["a", "b"] {
+            let t = transcript(name, Source::Parakeet, vec![para(0.0, "Private")]);
+            history
+                .save(&t, &elsewhere(VideoKey::file(name), "/a.mp4"))
+                .unwrap();
+        }
+        let last = history.copies(&VideoKey::file("b")).unwrap()[0].id;
+        history.bin_ids(&[last]).unwrap();
+        let (n, all) = history.kept_so_far().unwrap();
+        assert_eq!(n, 1);
+        history.delete_up_to(&all.unwrap(), None).unwrap();
+        assert_eq!(history.kept_so_far().unwrap().0, 0);
+        assert!(history.binned().unwrap().is_empty());
     }
 }

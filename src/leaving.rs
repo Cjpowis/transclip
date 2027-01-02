@@ -30,7 +30,7 @@ use ratatui::text::Span;
 
 use crate::falling::{Code, Falling, Ink, seen};
 use crate::rain::{Dial, Dials};
-use crate::{cleanup, settings};
+use crate::{cleanup, look, settings};
 
 /// Between frames.
 const FRAME: Duration = Duration::from_millis(16);
@@ -77,7 +77,7 @@ pub fn preview(terminal: &mut DefaultTerminal, dials: Dials) -> std::io::Result<
     }
     // Whatever cut it short was only for that.
     while event::poll(Duration::ZERO)? {
-        event::read()?;
+        crate::typing::read()?;
     }
     cleanup::on_screen(|| {
         cleanup::listen_again();
@@ -101,7 +101,11 @@ fn rain(terminal: &mut DefaultTerminal, after: &str, dials: Dials) -> Option<Vec
     let told = rows.is_some();
     let speed = dials.at(Dial::Speed) / 100.0;
     let given = (std::process::id(), dials, Ink::now());
-    let falling = Falling::new(given, (width, height), cleanup::last_drawn(), rows);
+    let mut page = cleanup::last_drawn();
+    if let Some(page) = &mut page {
+        look::unpaint(page);
+    }
+    let falling = Falling::new(given, (width, height), page, rows);
     let mut shown = vec![None; width * height];
     let mut frame = Vec::new();
     let whole = each_frame(falling.ends(), speed, |ms| {
@@ -136,14 +140,19 @@ fn wipe() -> std::io::Result<()> {
     queue!(out, MoveTo(0, 0))
 }
 
-/// Put the prompt that was written on the row the cursor's on, or else code
-/// for a moment, if the rain fell. The last thing before the program ends: the
-/// shell's own goes on this row.
+/// Put the prompt that was written on the row the cursor's on, if the rain fell.
+/// Where nothing under the full screen can be told it's code for a moment; where
+/// only the prompt can't, as when a launcher started this, the row's left empty,
+/// as code would come after all the rest has landed. The last thing before the
+/// program ends: the shell's own goes on this row.
 pub fn leave_prompt() {
     let fell = FELL.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Some(prompt) = fell else {
         return;
     };
+    if prompt.is_empty() && sees_under() {
+        return;
+    }
     // These write over the whole row as they put their prompt there, so it
     // doesn't blink. Others might leave the end of a longer one showing.
     let shell = std::env::var_os("SHELL").unwrap_or_default();

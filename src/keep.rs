@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::Transcript;
 use crate::again::{self, Choice, Now};
 use crate::dates::Day;
-use crate::history::{self, History, Late, Listed, Made, Mark, Trouble, Video, VideoKey};
+use crate::history::{self, History, Keeping, Late, Listed, Made, Mark, Trouble, Video, VideoKey};
 use crate::home::{RECENT, Recent};
 use crate::platform::Site;
 use crate::progress::{AMBER, RESET};
@@ -27,6 +27,9 @@ pub struct Keep {
     /// Transcripts that couldn't be saved yet: another copy of Transclip may
     /// have been saving. Each is tried once more at the end.
     unsaved: Mutex<Vec<Unsaved>>,
+    /// What's in the bin to be wiped once the next one of the same video is
+    /// saved in its place, and which that is.
+    replacing: Mutex<Option<(VideoKey, Vec<i64>)>>,
 }
 
 struct Unsaved {
@@ -34,6 +37,13 @@ struct Unsaved {
     video: Video,
     /// When it was made: it's kept as it would have been then.
     made: Made,
+}
+
+impl Unsaved {
+    /// Whether it's `t`, of `video`: the same words at the same times.
+    fn is(&self, video: &VideoKey, t: &Transcript) -> bool {
+        self.video.id == *video && self.t.source == t.source && self.t.blocks == t.blocks
+    }
 }
 
 /// The first of each, from what matters most. One of them is said.
@@ -61,8 +71,21 @@ impl Keep {
                 answer: None,
                 wrong: Mutex::default(),
                 unsaved: Mutex::default(),
+                replacing: Mutex::default(),
             },
             _ => Keep::open(),
+        }
+    }
+
+    /// Nowhere, so that a test can't open this person's own.
+    #[cfg(test)]
+    pub fn none() -> Keep {
+        Keep {
+            history: None,
+            answer: None,
+            wrong: Mutex::default(),
+            unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         }
     }
 
@@ -72,6 +95,7 @@ impl Keep {
             answer: None,
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         keep.history = history::path()
             .and_then(|path| keep.unless("Couldn't open your history", History::open(&path)));
@@ -236,7 +260,7 @@ impl Keep {
                 stopped = true;
                 return Err(String::new());
             }
-            self.try_to_save(&u.t, &u.video, Some(u.made))
+            self.try_to_save(&u.t, &u.video, Some(u.made)).map(drop)
         });
         if let Err(words) = tried {
             // Why it can't be now, which may not be why it couldn't be.
@@ -256,6 +280,7 @@ impl Keep {
     /// it's tried again at the end (see `finish`), and until then it's said
     /// that it couldn't be.
     pub fn save(&self, t: &Transcript, video: &Video) {
+        let asked = &video.id;
         let video = &Video {
             id: self.key_for(&video.id, &t.url),
             ..video.clone()
@@ -263,7 +288,20 @@ impl Keep {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        if let Err(words) = self.try_to_save(t, video, None) {
+        // Only for the video it was said of.
+        let replacing = self
+            .replacing()
+            .take_if(|(key, _)| key == asked || *key == video.id);
+        let saved = self.try_to_save(t, video, None);
+        // Not if it isn't kept, as when that's been turned off meanwhile.
+        if saved == Ok(true)
+            && let Some((_, ids)) = replacing
+            && !ids.is_empty()
+            && let Some(history) = self.kept()
+        {
+            self.changed_to(history.wipe(&ids));
+        }
+        if let Err(words) = saved {
             self.wrong().not_saved.get_or_insert(words);
             // Reading isn't held up by another copy saving. If it can't be
             // read, no choice is undone.
@@ -279,14 +317,19 @@ impl Keep {
         }
     }
 
-    /// Saved, or not to be; or what to say about why it couldn't be. `made`:
+    /// Whether it was saved, or isn't to be; or what to say about why it couldn't be. `made`:
     /// it's being tried again, and was made then. If whether they're kept
     /// can't be told, it's one that couldn't be saved.
-    fn try_to_save(&self, t: &Transcript, video: &Video, made: Option<Made>) -> Result<(), String> {
+    fn try_to_save(
+        &self,
+        t: &Transcript,
+        video: &Video,
+        made: Option<Made>,
+    ) -> Result<bool, String> {
         let couldnt = |e: &dyn std::fmt::Display| format!("Couldn't save to your history: {e}");
         let history = match self.keeping() {
             Ok(Some(history)) => history,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(e) => return Err(couldnt(&e)),
         };
         // A yes said in this run that couldn't be written down yet.
@@ -296,12 +339,107 @@ impl Keep {
             Some(made) => history.save_made_at(t, video, late.as_ref(), made),
         };
         match saved {
-            Ok(()) if late.is_some() && self.read(history.on()) == Some(true) => {
-                self.wrong().not_written = None;
-                Ok(())
+            Ok(kept) => {
+                if late.is_some() && self.read(history.on()) == Some(true) {
+                    self.wrong().not_written = None;
+                }
+                Ok(kept)
             }
-            Ok(()) => Ok(()),
             Err(e) => Err(couldnt(&e)),
+        }
+    }
+
+    fn replacing(&self) -> MutexGuard<'_, Option<(VideoKey, Vec<i64>)>> {
+        self.replacing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put one back from the bin. Whether it could be.
+    pub fn restore(&self, id: i64) -> bool {
+        self.kept().is_some_and(|history| {
+            let done = history.restore(&[id]);
+            let ok = done.is_ok();
+            self.changed_to(done);
+            ok
+        })
+    }
+
+    /// The next one saved takes the place of those of `video` in the bin.
+    pub fn replace_binned(&self, video: &VideoKey) {
+        let ids = self
+            .kept()
+            .and_then(|history| self.read(history.binned_ids(video)));
+        *self.replacing() = Some((video.clone(), ids.unwrap_or_default()));
+    }
+
+    /// They went back instead, or it's being done another way.
+    pub fn replace_nothing(&self) {
+        *self.replacing() = None;
+    }
+
+    /// Try to save those that couldn't be when they were made. Whether there
+    /// are none left. If one still can't be, the others wait with it.
+    pub fn save_waiting(&self) -> bool {
+        let mut waiting = self.unsaved();
+        if waiting.is_empty() {
+            return true;
+        }
+        // Saving one would make the file again.
+        if self.deleted() {
+            return false;
+        }
+        while let Some(u) = waiting.first() {
+            if let Err(words) = self.try_to_save(&u.t, &u.video, Some(u.made)) {
+                self.wrong().not_saved = Some(words);
+                return false;
+            }
+            waiting.remove(0);
+        }
+        let mut wrong = self.wrong();
+        if !wrong.lost {
+            wrong.not_saved = None;
+        }
+        true
+    }
+
+    /// The transcripts of a video that are still to be saved.
+    pub fn waiting(&self, video: &VideoKey) -> Vec<Transcript> {
+        let of_it = |u: &&Unsaved| u.video.id == *video;
+        self.unsaved()
+            .iter()
+            .filter(of_it)
+            .map(|u| u.t.clone())
+            .collect()
+    }
+
+    /// The number of one that's in History, by what it's of and what it says.
+    /// None, if it isn't there yet.
+    pub fn number_of(&self, video: &VideoKey, t: &Transcript) -> Option<i64> {
+        let history = self.on()?;
+        let video = self.key_for(video, &t.url);
+        if self.unsaved().iter().any(|u| u.is(&video, t)) {
+            return None;
+        }
+        let copies = history.copies(&video).ok()?;
+        let same = |c: &&history::Copy| {
+            let model = c.model.as_deref();
+            let sent = model.and_then(crate::scribe::who).is_some();
+            let joined = model.and_then(crate::transcribe::joined).is_some();
+            c.words == t.words()
+                && sent == matches!(t.source, crate::Source::Online { .. })
+                && joined == matches!(t.source, crate::Source::Joined(_))
+                && history.says(c.id, t).unwrap_or(false)
+        };
+        copies.iter().filter(same).map(|c| c.id).max()
+    }
+
+    /// One that's still to be saved isn't wanted any more.
+    pub fn drop_waiting(&self, video: &VideoKey, t: &Transcript) {
+        let video = self.key_for(video, &t.url);
+        let mut waiting = self.unsaved();
+        if let Some(at) = waiting.iter().rposition(|u| u.is(&video, t)) {
+            waiting.remove(at);
         }
     }
 
@@ -329,7 +467,6 @@ impl Keep {
                         .into_iter()
                         .filter(|r| !ids.contains(&r.id))
                         .collect();
-                    let (words, last) = history.totals()?;
                     let ids: Vec<i64> = pinned.iter().chain(rows.iter()).map(|r| r.id).collect();
                     let copies = history.copy_counts(&ids)?;
                     Ok(Recent {
@@ -337,9 +474,11 @@ impl Keep {
                         rows,
                         count: history.count()?,
                         today: Some(history.today()?),
-                        words,
+                        words: history.words()?,
                         bytes: history.bytes(),
-                        last,
+                        last: history.recent(1)?.first().map(|r| r.when),
+                        files: Vec::new(),
+                        cleared: false,
                         copies,
                     })
                 })())
@@ -357,6 +496,40 @@ impl Keep {
     pub fn delete_ids(&self, ids: &[i64]) {
         if let Some(history) = self.kept() {
             self.changed_to(history.delete_ids(ids));
+        }
+    }
+
+    /// Put one copy in the bin, and no other. Whether it could be.
+    pub fn bin_copy(&self, id: i64) -> bool {
+        self.bin(|_| Ok(vec![id]))
+    }
+
+    /// Put just this transcript of a video in the bin; or if it's still to be
+    /// saved, don't save it. Never another of the same video.
+    pub fn bin_this(&self, video: &VideoKey, t: &Transcript) -> bool {
+        match self.number_of(video, t) {
+            Some(id) => self.bin_copy(id),
+            None => {
+                self.drop_waiting(video, t);
+                true
+            }
+        }
+    }
+
+    fn bin(&self, which: impl Fn(&History) -> Result<Vec<i64>, Trouble>) -> bool {
+        let Some(history) = self.kept() else {
+            return false;
+        };
+        let done = which(history).and_then(|ids| history.bin_ids(&ids));
+        let ok = done.is_ok();
+        self.changed_to(done);
+        ok
+    }
+
+    /// Wipe what's been in the bin for long enough.
+    pub fn clear_out(&self, keeping: &Keeping) {
+        if let Some(history) = self.kept() {
+            self.changed_to(history.clear_out(keeping).map(|_| ()));
         }
     }
 
@@ -393,31 +566,6 @@ impl Keep {
         self.changed_to(done);
     }
 
-    /// Pin the video a transcript is of to the top of Recent, or unpin it.
-    pub fn pin(&self, id: i64, most: usize) -> Pinned {
-        let Some(history) = self.kept() else {
-            return Pinned::Nothing;
-        };
-        let done = (|| {
-            let Some(video) = history.video_of(id)? else {
-                return Ok(Pinned::Nothing);
-            };
-            let mut pins = history.pins()?;
-            if let Some(at) = pins.iter().position(|v| *v == video) {
-                pins.remove(at);
-                history.set_pins(&pins)?;
-                return Ok(Pinned::Removed);
-            }
-            if pins.len() >= most {
-                return Ok(Pinned::Full);
-            }
-            pins.insert(0, video);
-            history.set_pins(&pins)?;
-            Ok(Pinned::Added)
-        })();
-        self.changed_to(done).unwrap_or(Pinned::Nothing)
-    }
-
     fn changed_to<T>(&self, done: Result<T, Trouble>) -> Option<T> {
         self.unless("Couldn't change your history", done)
     }
@@ -439,13 +587,16 @@ impl Keep {
         site: &Site,
         now: impl FnOnce(Day) -> Now,
         back: bool,
+        keeping: &Keeping,
     ) -> Option<(Question, Vec<Choice>)> {
+        self.replace_nothing();
         let history = self.on()?;
         let copies = self.read(history.copies(video))?;
-        if copies.is_empty() {
-            return None;
-        }
         let today = self.read(history.today())?;
+        if copies.is_empty() {
+            let old = self.read(history.binned_of(video))??;
+            return Some(again::in_the_bin(&old, keeping, today, back));
+        }
         again::question(&copies, link, site, now(today), back)
     }
 
@@ -491,6 +642,7 @@ mod tests {
             answer: Some(false),
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         keep.wrong().other = Some("Couldn't read your history: smaller".into());
         keep.wrong().not_written = Some(("Couldn't save your answer: busy".into(), LATE));
@@ -511,6 +663,7 @@ mod tests {
             answer: None,
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         assert!(keep.on().is_none());
         keep.turn(true);
@@ -537,6 +690,7 @@ mod tests {
                 start: 0.0,
                 text: "cables".into(),
             }],
+            spoken: Default::default(),
         };
         let video = Video {
             id: VideoKey::youtube("abc123XYZ_0").unwrap(),
@@ -554,6 +708,165 @@ mod tests {
         (dir, path)
     }
 
+    fn words_of(key: &str, words: &str) -> (Transcript, Video) {
+        let t = Transcript {
+            title: "Beach day".into(),
+            channel: None,
+            url: "~/Movies/Beach day.mp4".into(),
+            duration: None,
+            source: crate::Source::Parakeet,
+            blocks: vec![crate::text::Block::Para {
+                start: 0.0,
+                text: words.into(),
+            }],
+            spoken: Default::default(),
+        };
+        let video = Video {
+            id: VideoKey::file(key),
+            link: t.url.clone(),
+            channel_id: None,
+            language: None,
+            had_nothing: Vec::new(),
+        };
+        (t, video)
+    }
+
+    fn keeping_at(path: &std::path::Path) -> Keep {
+        let history = History::open(path).unwrap();
+        history.turn(true, LATE.at).unwrap();
+        Keep {
+            history: Some(history),
+            answer: None,
+            wrong: Mutex::default(),
+            unsaved: Mutex::default(),
+            replacing: Mutex::default(),
+        }
+    }
+
+    /// Another program has History, so the new one's still waiting to be saved
+    /// when it's deleted. The old one isn't what was meant.
+    #[test]
+    fn deleting_one_that_is_still_to_be_saved_leaves_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transclip.db");
+        let keep = keeping_at(&path);
+        let (old, video) = words_of("a", "the good one");
+        let (new, _) = words_of("a", "the bad one");
+        keep.save(&old, &video);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        keep.save(&new, &video);
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(keep.waiting(&video.id).len(), 1);
+        assert!(keep.bin_this(&video.id, &new));
+        keep.save_waiting();
+        let history = keep.kept().unwrap();
+        assert!(history.binned().unwrap().is_empty());
+        assert_eq!(history.copies(&video.id).unwrap().len(), 1);
+        assert!(keep.number_of(&video.id, &old).is_some());
+        // And once it's there, it's that one.
+        keep.save(&new, &video);
+        assert!(keep.bin_this(&video.id, &new));
+        assert!(keep.number_of(&video.id, &old).is_some());
+        assert!(keep.number_of(&video.id, &new).is_none());
+    }
+
+    /// "Delete the old one" is said of one video, and is only ever for that.
+    #[test]
+    fn only_the_one_it_was_said_of_is_replaced_in_the_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = keeping_at(&dir.path().join("transclip.db"));
+        let ((a, of_a), (b, of_b)) = (words_of("a", "one"), words_of("b", "two"));
+        keep.save(&a, &of_a);
+        assert!(keep.bin_this(&of_a.id, &a));
+        let binned = || keep.kept().unwrap().binned().unwrap().len();
+        // Another's made first: they went back, and chose that.
+        keep.replace_binned(&of_a.id);
+        keep.save(&b, &of_b);
+        assert_eq!(binned(), 1);
+        // Going back undoes it.
+        keep.replace_nothing();
+        keep.save(&a, &of_a);
+        assert_eq!(binned(), 1);
+        keep.replace_binned(&of_a.id);
+        keep.save(&a, &of_a);
+        assert_eq!(binned(), 0);
+    }
+
+    /// History's turned off in another Transclip meanwhile: the new one isn't
+    /// kept, so the old one has to be.
+    #[test]
+    fn the_old_one_is_only_wiped_once_the_new_one_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transclip.db");
+        let keep = keeping_at(&path);
+        let (t, video) = words_of("a", "one");
+        keep.save(&t, &video);
+        assert!(keep.bin_this(&video.id, &t));
+        keep.replace_binned(&video.id);
+        let other = History::open(&path).unwrap();
+        other.turn(false, LATE.at + 1000).unwrap();
+        keep.save(&t, &video);
+        let history = keep.kept().unwrap();
+        assert!(history.copies(&video.id).unwrap().is_empty());
+        assert_eq!(history.binned().unwrap().len(), 1);
+    }
+
+    /// Two transcripts of a video can have as many words as each other.
+    #[test]
+    fn one_waiting_is_never_taken_for_another_as_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transclip.db");
+        let keep = keeping_at(&path);
+        let ((old, video), (new, _)) = (words_of("a", "one two"), words_of("a", "six ten"));
+        keep.save(&old, &video);
+        let first = keep.number_of(&video.id, &old);
+        assert!(first.is_some());
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        keep.save(&new, &video);
+        assert_eq!(keep.number_of(&video.id, &new), None);
+        // Nor is one that says just the same, until it's there.
+        keep.save(&old, &video);
+        assert_eq!(keep.number_of(&video.id, &old), None);
+        // And the one that isn't wanted is the one that's dropped.
+        keep.drop_waiting(&video.id, &old);
+        other.execute_batch("COMMIT").unwrap();
+        assert!(keep.save_waiting());
+        assert_eq!(keep.number_of(&video.id, &old), first);
+        let second = keep.number_of(&video.id, &new);
+        assert!(second.is_some() && second != first);
+    }
+
+    /// Another program has the file for a while: what's made meanwhile is still
+    /// known of, and saved as soon as it can be.
+    #[test]
+    fn what_cannot_be_saved_yet_waits_and_is_known_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transclip.db");
+        let keep = keeping_at(&path);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (t, video) = words_of("a", "one two");
+        let (unwanted, _) = words_of("a", "three");
+        keep.save(&t, &video);
+        keep.save(&unwanted, &video);
+        assert_eq!(keep.waiting(&video.id).len(), 2);
+        assert!(keep.waiting(&VideoKey::file("b")).is_empty());
+        assert!(!keep.save_waiting() && !keep.trouble().is_empty());
+        keep.drop_waiting(&video.id, &unwanted);
+        other.execute_batch("COMMIT").unwrap();
+        assert!(keep.save_waiting() && keep.trouble().is_empty());
+        assert!(keep.waiting(&video.id).is_empty());
+        let copies = keep.kept().unwrap().copies(&video.id).unwrap();
+        assert_eq!(copies.iter().map(|c| c.words).collect::<Vec<_>>(), [2]);
+        assert_eq!(keep.number_of(&video.id, &t), Some(copies[0].id));
+        assert_eq!(keep.number_of(&video.id, &unwanted), None);
+        // Not made again by a run that ends.
+        keep.finish();
+        assert_eq!(keep.kept().unwrap().copies(&video.id).unwrap().len(), 1);
+    }
+
     /// "Delete them", with a No not yet written down: it's written with them.
     #[test]
     fn deleting_them_writes_down_a_late_no() {
@@ -563,6 +876,7 @@ mod tests {
             answer: Some(false),
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         keep.wrong().not_written = Some(("Couldn't save your answer: busy".into(), LATE));
         let (n, last) = keep.kept_so_far().unwrap();
@@ -584,6 +898,7 @@ mod tests {
             answer: Some(true),
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         keep.wrong().not_written = Some(("Couldn't save your answer: busy".into(), LATE));
         // Said before anything smaller.
@@ -608,6 +923,7 @@ mod tests {
                 start: 0.0,
                 text: "cables".into(),
             }],
+            spoken: Default::default(),
         };
         let video = Video {
             id: VideoKey::youtube("abc123XYZ_0").unwrap(),
@@ -629,6 +945,7 @@ mod tests {
             answer: None,
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         (dir, path, keep)
     }
@@ -816,6 +1133,7 @@ mod tests {
             answer: None,
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         let other = rusqlite::Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -954,6 +1272,7 @@ mod tests {
             answer: Some(true),
             wrong: Mutex::default(),
             unsaved: Mutex::default(),
+            replacing: Mutex::default(),
         };
         keep.wrong().not_written = Some(("Couldn't save your answer: busy".into(), LATE));
         let t = Transcript {
@@ -966,6 +1285,7 @@ mod tests {
                 start: 0.0,
                 text: "cables".into(),
             }],
+            spoken: Default::default(),
         };
         let video = Video {
             id: VideoKey::youtube("abc123XYZ_0").unwrap(),
@@ -980,14 +1300,4 @@ mod tests {
         assert!(again.on().unwrap());
         assert_eq!(keep.trouble(), "");
     }
-}
-
-/// What pinning did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Pinned {
-    Added,
-    Removed,
-    /// As many are pinned as Options allows.
-    Full,
-    Nothing,
 }

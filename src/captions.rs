@@ -97,7 +97,7 @@ pub fn parse(raw: &str) -> Result<Vec<Timed>> {
             start,
             end,
             text,
-            turn: false,
+            ..Timed::default()
         });
     }
     Ok(out)
@@ -184,7 +184,7 @@ pub fn published(raw: &str) -> Result<Vec<Timed>> {
                         start,
                         end,
                         text,
-                        turn: false,
+                        ..Timed::default()
                     }));
                 }
             }
@@ -401,7 +401,7 @@ impl Read {
             start,
             end,
             text,
-            turn: false,
+            ..Timed::default()
         });
         self.last_lines.len() - again
     }
@@ -632,7 +632,7 @@ mod tests {
             start: 0.0,
             end: 1.0,
             text: text.into(),
-            turn: false,
+            ..Timed::default()
         }
     }
 

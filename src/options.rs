@@ -1,23 +1,27 @@
-//! Options, from the home screen: a live preview at the top of what the
-//! chosen setting changes, and the settings under it, scrolling.
+//! Options, from the home screen: six groups, each a short page of its own,
+//! with what the chosen setting does said at the bottom.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::colours::{self, Colours};
+use crate::dates::Day;
+use crate::field::{self, Field};
 use crate::home::{Home, Recent};
-use crate::look::{self, AMBER, ENTER, INK, LINK, MUTED, boxed, capped, green, keys_on_edge};
-use crate::settings::{Item, Settings};
+use crate::look::{self, AMBER, ENTER, Hint, INK, LINK, MORE, MUTED, RED, capped, green, marker};
+use crate::scribe::Model;
+use crate::settings::{Copied, GROUPS, Group, Item, Settings};
 use crate::text;
 use crate::typing::{self, typed};
-use crate::{cleanup, leaving, platform, rain_page, sources, viewer};
+use crate::{HERE, cleanup, leaving, platform, rain_page, sources, viewer};
+use crate::{keeping, saving, service};
 
 /// What's known beside the settings, for Your data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +39,8 @@ pub struct Info {
     pub podcasts: Option<usize>,
     /// How many there are altogether.
     pub sources: Option<usize>,
+    /// How much room what's been saved takes, if that's known.
+    pub used: Option<u64>,
 }
 
 /// What's been chosen here about remembering podcasts, and not done yet.
@@ -97,8 +103,13 @@ enum Step {
 
 pub struct Options {
     settings: Settings,
-    /// Which of `Item::ALL` is chosen.
-    chosen: usize,
+    /// Which of `GROUPS` is open. None: it's the page they're listed on.
+    group: Option<usize>,
+    /// Which row of the page is chosen.
+    at: usize,
+    /// A size or a folder being typed.
+    typing: Option<Field>,
+    help: bool,
     /// What the preview shows: a made-up one, before there's anything.
     recent: Recent,
     /// How many transcripts there really are, and words in them.
@@ -115,12 +126,21 @@ pub struct Options {
     done: Option<String>,
     /// Podcast sources is to be opened.
     opening: bool,
+    /// So is the page of saved colours, with a code begun if one was typed.
+    choosing: Option<String>,
+    /// So is the one for how long the bin keeps things.
+    keeping: bool,
+    /// The page to open for what transcribes.
+    serving: Option<Item>,
+    today: Day,
+    /// When what the preview shows moving began.
+    began: Instant,
     /// Rain on exit is to be.
     opening_rain: bool,
 }
 
-/// The preview's height inside its box, at most.
-const PREVIEW: usize = 15;
+/// How tall a preview is, at least, for it to show anything.
+const PREVIEW: usize = 8;
 
 impl Options {
     pub fn new(settings: Settings, recent: Recent, info: Info) -> Options {
@@ -134,7 +154,10 @@ impl Options {
             tidy_was: settings.tidy,
             remember_was: settings.remember,
             settings,
-            chosen: 0,
+            group: None,
+            at: 0,
+            typing: None,
+            help: false,
             recent,
             count,
             words,
@@ -143,6 +166,11 @@ impl Options {
             step: None,
             done: None,
             opening: false,
+            choosing: None,
+            keeping: false,
+            serving: None,
+            today: Day::today(),
+            began: Instant::now(),
             opening_rain: false,
         }
     }
@@ -153,14 +181,51 @@ impl Options {
         loop {
             cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
-                if event::poll(Duration::from_millis(250))? {
-                    let first = event::read()?;
+                // The copied link's preview moves.
+                let copied = [Item::AutoFill, Item::CopiedLook, Item::OnePress];
+                let moving =
+                    self.settings.auto_fill && self.item().is_some_and(|i| copied.contains(&i));
+                let wait = match moving {
+                    true => Duration::from_millis(100),
+                    false => field::stays_for(None),
+                };
+                if event::poll(wait)? {
+                    let first = typing::read()?;
                     waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                 }
                 continue;
             };
             if let Some(left) = self.take(event, alone) {
                 return Ok(left);
+            }
+            if let Some(mut begun) = self.choosing.take() {
+                // The rest of a code that came as so many keys.
+                while let Some((Event::Key(k), _)) = waiting.front()
+                    && let Some(c) = typed(k).filter(char::is_ascii_hexdigit)
+                {
+                    begun.push(c);
+                    waiting.pop_front();
+                }
+                let begun = Some(begun.as_str()).filter(|b| !b.is_empty());
+                let left = Colours::new(&mut self.settings, begun).ask(terminal)?;
+                if left == colours::Left::Quit {
+                    return Ok(self.left(false));
+                }
+            }
+            if let Some(item) = self.serving.take() {
+                let left = match item {
+                    Item::Model => service::choose(terminal, &mut self.settings),
+                    _ => service::open(terminal, &mut self.settings),
+                }?;
+                if left == service::Left::Quit {
+                    return Ok(self.left(false));
+                }
+            }
+            if std::mem::take(&mut self.keeping) {
+                let left = keeping::Page::new(&mut self.settings, self.today).ask(terminal)?;
+                if left == keeping::Left::Quit {
+                    return Ok(self.left(false));
+                }
             }
             if std::mem::take(&mut self.opening_rain) {
                 let rain = &mut self.settings.rain;
@@ -189,23 +254,79 @@ impl Options {
         }
     }
 
-    fn item(&self) -> Item {
-        Item::ALL[self.chosen]
+    fn open_group(&self) -> Option<&'static Group> {
+        self.group.map(|g| &GROUPS[g])
+    }
+
+    /// The groups that there's anything in, here.
+    fn groups() -> Vec<usize> {
+        let any = |g: &Group| {
+            g.parts
+                .iter()
+                .any(|(_, all)| all.iter().any(|i| i.is_here()))
+        };
+        (0..GROUPS.len()).filter(|g| any(&GROUPS[*g])).collect()
+    }
+
+    /// The rows of a group that do anything, as they're set.
+    fn items(&self, group: &Group) -> Vec<Item> {
+        let all = group.parts.iter().flat_map(|(_, items)| *items);
+        all.copied().filter(|i| self.settings.uses(*i)).collect()
+    }
+
+    /// The setting that's chosen, once a group is open.
+    fn item(&self) -> Option<Item> {
+        self.items(self.open_group()?).get(self.at).copied()
+    }
+
+    /// How many rows the page has.
+    fn rows(&self) -> usize {
+        match self.open_group() {
+            Some(group) => self.items(group).len(),
+            None => Options::groups().len(),
+        }
     }
 
     /// Whether letters typed now are words, not keys.
     fn typing(&self) -> bool {
-        self.item() == Item::PinLabel || matches!(self.step, Some(Step::AllType(_)))
+        self.typing.is_some()
+            || self.item() == Some(Item::PinLabel)
+            || matches!(self.step, Some(Step::AllType(_)))
+    }
+
+    /// Whether this begins what's typed on a row.
+    fn begins(&self, c: char) -> bool {
+        match self.item() {
+            Some(Item::AskAbove) => c.is_ascii_digit(),
+            Some(Item::Folder) => matches!(c, '/' | '~'),
+            _ => false,
+        }
     }
 
     /// `alone`: whether it came on its own, as a key that's pressed does.
     fn take(&mut self, event: Event, alone: bool) -> Option<Left> {
+        let item = self.item().filter(|_| self.step.is_none());
         match event {
             Event::Paste(text) if self.typing() => {
                 self.type_in(&text);
                 None
             }
+            Event::Paste(text) if item == Some(Item::TextColour) => {
+                self.choosing = Some(text);
+                None
+            }
+            Event::Paste(text) if matches!(item, Some(Item::AskAbove | Item::Folder)) => {
+                let mut field = Field::new();
+                field.insert(text.trim());
+                self.typing = Some(field);
+                None
+            }
+            // One pasted as so many keys starts so too.
+            Event::Key(k) if item == Some(Item::TextColour) && typed(&k) == Some('#') => {
+                self.key(&k)
+            }
             Event::Key(k) if alone || typed(&k).is_none() || self.typing() => self.key(&k),
+            Event::Key(k) if typed(&k).is_some_and(|c| self.begins(c)) => self.key(&k),
             _ => None,
         }
     }
@@ -214,6 +335,11 @@ impl Options {
         let words = text.chars().filter(|c| !c.is_control());
         match &mut self.step {
             Some(Step::AllType(typed)) => typed.extend(words.take(20)),
+            _ if self.typing.is_some() => {
+                if let Some(field) = &mut self.typing {
+                    field.insert(text.trim());
+                }
+            }
             _ => {
                 for c in words {
                     if self.settings.pin_label.chars().count() < 20 {
@@ -248,20 +374,59 @@ impl Options {
         if self.step.is_some() {
             return self.step_key(k);
         }
+        if self.typing.is_some() {
+            self.typing_key(k);
+            return None;
+        }
+        if std::mem::take(&mut self.help) {
+            return None;
+        }
         self.done = None;
-        let rains = self.settings.rain.count();
-        let last = Item::ALL.len() - 1;
-        let item = self.item();
+        self.began = Instant::now();
+        let last = self.rows().saturating_sub(1);
         match (k.code, typed(k)) {
+            (KeyCode::Esc, _) if self.group.is_some() => {
+                let was = self.group.take();
+                let at = Options::groups().iter().position(|g| Some(*g) == was);
+                self.at = at.unwrap_or(0);
+                return None;
+            }
             (KeyCode::Esc, _) if self.tidy_asks() => {
                 self.step = Some(Step::Tidy);
                 return None;
             }
             (KeyCode::Esc, _) => return Some(self.left(true)),
-            (KeyCode::Up, _) => self.chosen = self.chosen.saturating_sub(1),
-            (KeyCode::Down, _) => self.chosen = (self.chosen + 1).min(last),
-            (KeyCode::Home, _) => self.chosen = 0,
-            (KeyCode::End, _) => self.chosen = last,
+            (KeyCode::Up, _) => self.at = self.at.saturating_sub(1),
+            (KeyCode::Down, _) => self.at = (self.at + 1).min(last),
+            (KeyCode::Home, _) => self.at = 0,
+            (KeyCode::End, _) => self.at = last,
+            (_, Some('?')) if self.item() != Some(Item::PinLabel) && !typing::held(k) => {
+                self.help = true;
+            }
+            (KeyCode::Enter | KeyCode::Right, _) if self.group.is_none() => {
+                self.group = Options::groups().get(self.at).copied();
+                self.at = 0;
+            }
+            _ => {
+                if let Some(item) = self.item() {
+                    let rains = self.settings.rain.count();
+                    self.item_key(k, item);
+                    // Changing how fast it rains can keep what wasn't saved.
+                    if self.done.is_none() {
+                        self.done = self.settings.rain.says_kept(rains);
+                    }
+                }
+            }
+        }
+        // Colours and the clock show at once, here too. What it does waits
+        // until Options is left.
+        self.settings.apply_look();
+        None
+    }
+
+    /// A key that's for the setting that's chosen.
+    fn item_key(&mut self, k: &KeyEvent, item: Item) {
+        match (k.code, typed(k)) {
             (KeyCode::Left | KeyCode::Right, _) if item == Item::KeepHistory => {
                 let on = !self.keep_on();
                 self.asks.keep_on = Some(on);
@@ -274,7 +439,11 @@ impl Options {
             (KeyCode::Enter, _) => match item {
                 Item::Restore => self.settings.reset(item),
                 Item::Podcasts => self.opening = true,
+                Item::TextColour => self.choosing = Some(String::new()),
+                Item::Bin => self.keeping = true,
+                Item::Model | Item::Service => self.serving = Some(item),
                 Item::Rain => self.opening_rain = true,
+                Item::AskAbove | Item::Folder => self.typing = Some(Field::new()),
                 Item::DeleteAll if self.count > 0 && !self.asks.delete_all => {
                     self.step = Some(Step::AllSure)
                 }
@@ -282,11 +451,19 @@ impl Options {
                 Item::SpeechModel if self.info.model.is_some() => self.step = Some(Step::Model),
                 _ => {}
             },
+            (KeyCode::Char('#'), _) if item == Item::TextColour => {
+                self.choosing = Some("#".into());
+            }
             (KeyCode::Backspace, _) if item == Item::PinLabel => {
                 self.settings.pin_label.pop();
             }
             (_, Some(c)) if item == Item::PinLabel && !typing::held(k) => {
                 self.type_in(&c.to_string());
+            }
+            (_, Some(c)) if self.begins(c) => {
+                let mut field = Field::new();
+                field.insert(&c.to_string());
+                self.typing = Some(field);
             }
             (_, Some('r' | 'R')) if !typing::held(k) && item == Item::RememberPodcasts => {
                 if self.settings.remember == Some(true) {
@@ -296,14 +473,51 @@ impl Options {
             (_, Some('r' | 'R')) if !typing::held(k) => self.settings.reset(item),
             _ => {}
         }
-        // Changing how fast it rains can keep what wasn't saved.
-        if self.done.is_none() {
-            self.done = self.settings.rain.says_kept(rains);
+        // Turning one off can take away rows that did nothing without it.
+        self.at = self.at.min(self.rows().saturating_sub(1));
+    }
+
+    /// A key while a size or a folder is typed.
+    fn typing_key(&mut self, k: &KeyEvent) {
+        let item = self.item();
+        let Some(field) = &mut self.typing else {
+            return;
+        };
+        self.done = None;
+        match (k.code, typed(k)) {
+            (KeyCode::Esc, _) => self.typing = None,
+            (KeyCode::Enter, _) => {
+                let words = field.text().trim().to_string();
+                let saving = &mut self.settings.saving;
+                let wrong = match item {
+                    _ if words.is_empty() => None,
+                    Some(Item::AskAbove) => match saving::Size::read(&words) {
+                        Some(size) => {
+                            saving.above = Some(size);
+                            None
+                        }
+                        None => Some("Type a size like 750mb or 1.5gb."),
+                    },
+                    _ => match saving::folder_typed(&words) {
+                        Some(folder) => {
+                            saving.folder = Some(folder);
+                            None
+                        }
+                        None => Some("Type a whole folder, like ~/Movies/Transclip."),
+                    },
+                };
+                match wrong {
+                    Some(why) => self.done = Some(why.into()),
+                    None => self.typing = None,
+                }
+            }
+            (_, Some(c)) => {
+                field.insert(&c.to_string());
+            }
+            _ => {
+                field.key(k);
+            }
         }
-        // Colours and the clock show at once, here too. What it does waits
-        // until Options is left.
-        self.settings.apply_look();
-        None
     }
 
     /// Whether tidying up, newly chosen, would delete some on leaving: that's
@@ -425,131 +639,225 @@ impl Options {
         }
     }
 
-    /// Whether Enter does something on a row, rather than ←→.
-    fn action(item: Item) -> bool {
-        matches!(
-            item,
-            Item::DeleteAll | Item::OlderCopies | Item::SpeechModel | Item::Restore
-        )
+    /// The keys at the bottom, and what Esc does.
+    fn keys(&self) -> (Vec<Hint<'static>>, Hint<'static>) {
+        if let Some(step) = &self.step {
+            let go = match step {
+                Step::AllType(t) if t == "DELETE ALL" => (ENTER, "Delete everything"),
+                Step::AllType(_) => ("A–Z", "Type DELETE ALL"),
+                Step::AllSure => (ENTER, "Yes, go on"),
+                Step::Tidy => (ENTER, "Delete them and leave"),
+                Step::Forget => (ENTER, "Forget them"),
+                Step::Copies | Step::Model => (ENTER, "Delete"),
+            };
+            return (vec![go], ("Esc", "Keep them"));
+        }
+        let back = ("Esc", "Back");
+        if self.typing.is_some() {
+            return (vec![(ENTER, "Keep it")], back);
+        }
+        let Some(item) = self.item() else {
+            return (vec![(ENTER, "Open"), MORE], back);
+        };
+        let change = ("←→", "Change");
+        let mut keys = match item {
+            Item::PinLabel => return (vec![("A–Z", "Type")], back),
+            Item::TextColour => vec![change, (ENTER, "Your colours")],
+            Item::Rain => vec![change, (ENTER, "Open")],
+            Item::AskAbove => vec![(ENTER, "Type a size"), change],
+            Item::Folder => vec![(ENTER, "Type one")],
+            Item::Podcasts | Item::Model | Item::Service | Item::Bin => vec![(ENTER, "Open")],
+            Item::DeleteAll | Item::OlderCopies | Item::SpeechModel => vec![(ENTER, "Delete…")],
+            Item::Restore => vec![(ENTER, "Restore")],
+            _ => vec![change],
+        };
+        keys.push(MORE);
+        (keys, back)
+    }
+
+    /// What every key here does, in plain words.
+    fn what_keys_do(&self) -> Vec<look::Keys<'static>> {
+        let anywhere = |says| ("Anywhere", vec![("Esc", says)]);
+        if self.group.is_none() {
+            let page = vec![("↑↓", "Choose a page"), (ENTER, "Open it")];
+            return vec![("On this page", page), anywhere("Back to the front page")];
+        }
+        let page = vec![
+            ("↑↓", "Choose a setting"),
+            ("←→", "Change it"),
+            (ENTER, "Open or type it, where that's what it says"),
+            ("R", "Put it back as it started"),
+        ];
+        vec![("On this page", page), anywhere("Back to the six pages")]
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = capped(f.area());
-        let left: Vec<(&str, &str)> = match (&self.step, self.item()) {
-            (Some(Step::AllType(t)), _) if t == "DELETE ALL" => vec![(ENTER, "Delete everything")],
-            (Some(Step::AllType(_)), _) => vec![("A–Z", "Type DELETE ALL")],
-            (Some(Step::AllSure), _) => vec![(ENTER, "Yes, go on")],
-            (Some(Step::Tidy), _) => vec![(ENTER, "Delete them and leave")],
-            (Some(Step::Forget), _) => vec![(ENTER, "Forget them")],
-            (Some(_), _) => vec![(ENTER, "Delete")],
-            (None, Item::PinLabel) => vec![("↑↓", "Choose"), ("a–z", "Type")],
-            (None, Item::Restore) => vec![("↑↓", "Choose"), (ENTER, "Restore")],
-            (None, Item::Podcasts) => vec![("↑↓", "Choose"), (ENTER, "Open")],
-            (None, Item::Rain) => vec![("←→", "On/off"), (ENTER, "Open")],
-            (None, Item::DeleteAll) => vec![("↑↓", "Choose"), (ENTER, "Delete all…")],
-            (None, Item::OlderCopies | Item::SpeechModel) => {
-                vec![("↑↓", "Choose"), (ENTER, "Delete")]
+        let whole = capped(f.area());
+        if self.help {
+            return look::more(f, whole, &self.what_keys_do());
+        }
+        let area = look::above_keys(whole);
+        let width = area.width.saturating_sub(4) as usize;
+        let room = area.height.saturating_sub(2) as usize;
+        let note = self.open_group().map(|g| g.name.to_string());
+        let (keys, way_out) = self.keys();
+        let frame = look::boxed("Options", note);
+        let frame = look::edges(f, area, frame, &keys, way_out);
+        let lines = match (&self.step, self.open_group()) {
+            // A question takes the page, so nothing's deleted without saying
+            // what.
+            (Some(step), _) => {
+                let mut lines = vec![Line::default(); usize::from(room > 8)];
+                lines.extend(self.question(step, width));
+                lines
             }
-            _ => vec![("↑↓", "Choose"), ("←→", "Change"), ("r", "Reset")],
+            (None, Some(group)) => self.group_lines(group, width, room),
+            (None, None) => self.all_groups(width, room),
         };
-        let right = if self.step.is_some() {
-            ("Esc", "Keep them")
-        } else {
-            ("Esc", "Done")
-        };
-        let mut done = look::keys(&[right], 0).spans;
-        done.extend([
-            Span::raw(" "),
-            Span::styled("─", Style::new().fg(look::quiet())),
-        ]);
-        let frame = boxed("OPTIONS", None)
-            .title_bottom(keys_on_edge(&left))
-            .title_bottom(Line::from(done).right_aligned());
-        let inner = frame.inner(area);
-        f.render_widget(frame, area);
-        if inner.height < 4 {
-            return;
-        }
-        // The preview, if there's room for it and a few settings.
-        let preview = PREVIEW.min((inner.height as usize).saturating_sub(10));
-        // Without that room, a question before deleting takes the settings'
-        // place, so nothing is deleted without saying what.
-        if preview < 8 && self.step.is_some() {
-            let width = inner.width.saturating_sub(2) as usize;
-            let rect = Rect {
-                x: inner.x + 1,
-                width: inner.width.saturating_sub(2),
-                ..inner
-            };
-            f.render_widget(Paragraph::new(self.about(width)), rect);
-            return;
-        }
-        let mut y = inner.y + 1;
-        if preview >= 8 {
-            f.render_widget(
-                Paragraph::new(Line::styled(
-                    "  LIVE PREVIEW",
-                    Style::new().fg(look::faint()),
-                )),
-                Rect {
-                    y,
-                    height: 1,
-                    ..inner
-                },
-            );
-            y += 1;
-            let rect = Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: preview as u16 + 2,
-            };
-            let width = rect.width.saturating_sub(4) as usize;
-            let lines = match self.item().section() {
-                // A question, wherever it was asked from.
-                _ if self.step.is_some() => self.about(width),
-                Some("Transcripts") if self.item() != Item::Podcasts => self.copied(width),
-                Some("Transcripts") => self.about(width),
-                Some("Your data") => self.about(width),
-                _ if matches!(self.item(), Item::Rain | Item::RainSpeed) => self.about(width),
-                _ => {
-                    let mut home = Home::new();
-                    home.set_settings(self.settings.clone());
-                    home.show_recent(self.recent.clone());
-                    home.choose_first();
-                    home.page(width, preview, None, true)
-                }
-            };
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(look::quiet()))
-                .padding(Padding::horizontal(1));
-            f.render_widget(Paragraph::new(lines).block(block), rect);
-            y += rect.height + 1;
-        }
-        let list = Rect {
-            y,
-            height: (inner.y + inner.height).saturating_sub(y),
-            ..inner
-        };
-        self.draw_list(f, list, area);
+        f.render_widget(Paragraph::new(lines).block(frame), area);
     }
 
-    /// For Transcripts: a sample of what's copied, as the settings make it.
+    /// The page that all of them are on.
+    fn all_groups(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let groups = Options::groups();
+        // On a short screen without the gaps, and then without what's on each.
+        let about = room > groups.len() * 2;
+        let gaps = room > groups.len() * 3;
+        let mut lines = vec![Line::default(); usize::from(about)];
+        let mut chosen = 0;
+        for (i, g) in groups.iter().enumerate() {
+            if i > 0 && gaps {
+                lines.push(Line::default());
+            }
+            let on = i == self.at;
+            if on {
+                chosen = lines.len();
+            }
+            let (name, says) = (GROUPS[*g].name, GROUPS[*g].about);
+            let style = if on { picked() } else { look::text().bold() };
+            let pad = " ".repeat(width.saturating_sub(4 + Span::raw(name).width()));
+            let end = if on { picked() } else { Style::new().fg(MUTED) };
+            let spans = vec![
+                marker(on),
+                Span::raw(" "),
+                Span::styled(name, style),
+                Span::styled(format!("{pad}› "), end),
+            ];
+            lines.push(look::banded(spans, on));
+            if about {
+                let says = look::cut(says, width.saturating_sub(2));
+                lines.push(Line::styled(format!("  {says}"), Style::new().fg(MUTED)));
+            }
+        }
+        let skip = (chosen + 1).saturating_sub(room.max(1));
+        lines.drain(..skip);
+        lines
+    }
+
+    /// One group: its settings under their headings, then what the one that's
+    /// chosen does, and how that looks if there's room to show it.
+    fn group_lines(&self, group: &Group, width: usize, room: usize) -> Vec<Line<'static>> {
+        let mut list = Vec::new();
+        let mut chosen = 0;
+        let mut n = 0;
+        for (heading, items) in group.parts {
+            let items = items.iter().filter(|i| self.settings.uses(**i));
+            let mut items = items.peekable();
+            if items.peek().is_none() {
+                continue;
+            }
+            if !list.is_empty() {
+                list.push(Line::default());
+            }
+            if !heading.is_empty() {
+                list.push(Line::from(Span::styled(
+                    format!(" {} ", look::cut(heading, width.saturating_sub(2))),
+                    look::label_style(),
+                )));
+            }
+            for item in items {
+                if n == self.at {
+                    chosen = list.len();
+                }
+                list.push(self.row(*item, n == self.at, width));
+                n += 1;
+            }
+        }
+        let gap = usize::from(room > 8);
+        let mut under = vec![Line::default(); gap];
+        under.push(look::rule(width));
+        under.extend(self.under(width));
+        // The list comes first on a short screen, around the one chosen.
+        if room < under.len() + 4 + gap {
+            under.clear();
+        }
+        let view = room.saturating_sub(under.len() + gap).max(1);
+        let from = (chosen + 2).min(list.len()).saturating_sub(view);
+        let mut lines = vec![Line::default(); gap];
+        lines.extend(list.into_iter().skip(from).take(view));
+        lines.extend(under);
+        let left = room.saturating_sub(lines.len() + 1);
+        lines.extend(self.preview(width, left));
+        lines
+    }
+
+    /// What the setting that's chosen does, or what's just been done.
+    fn under(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(item) = self.item() else {
+            return Vec::new();
+        };
+        let (words, style) = match (&self.done, &self.typing) {
+            (Some(done), Some(_)) => (done.clone(), Style::new().fg(RED)),
+            (Some(done), None) => (done.clone(), Style::new().fg(AMBER)),
+            _ => (self.says(item), look::text()),
+        };
+        let lines = textwrap::wrap(&words, width.saturating_sub(4).max(1));
+        lines
+            .into_iter()
+            .map(|l| Line::styled(format!("  {l}"), style))
+            .collect()
+    }
+
+    /// How it looks as it's set, for what can be seen, in `room` lines.
+    fn preview(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let Some(item) = self.item() else {
+            return Vec::new();
+        };
+        let mut lines = vec![Line::default()];
+        match item {
+            Item::Accent
+            | Item::TextColour
+            | Item::TextOn
+            | Item::TextBold
+            | Item::Icons
+            | Item::SpaceBetween
+            | Item::Shown
+            | Item::PinsMost
+            | Item::PinLabel
+                if room >= PREVIEW =>
+            {
+                let mut home = Home::new();
+                home.set_settings(self.settings.clone());
+                home.show_recent(self.recent.clone());
+                home.choose_first();
+                lines.extend(home.page(width, room, None, true));
+            }
+            Item::AutoFill | Item::CopiedLook | Item::OnePress if room >= 3 => {
+                lines.extend(Home::sample_box(&self.settings, self.began, width));
+            }
+            Item::Copy | Item::Stamps if room >= PREVIEW => lines.extend(self.copied(width)),
+            _ => return Vec::new(),
+        }
+        lines.truncate(room + 1);
+        lines
+    }
+
+    /// A sample of what's copied, as the settings make it.
     fn copied(&self, width: usize) -> Vec<Line<'static>> {
         let s = &self.settings;
         let faint = Style::new().fg(look::faint());
         let words = look::text();
         let mut lines = vec![
-            Line::styled(
-                if s.copy {
-                    "  What's copied when it's ready"
-                } else {
-                    "  Copied only when you press c"
-                },
-                faint,
-            ),
-            Line::default(),
             Line::styled("  Model 7 is out of control...", words.bold()),
             Line::styled("  https://youtu.be/kX3nB9aQ2", Style::new().fg(LINK)),
             Line::default(),
@@ -605,31 +913,11 @@ impl Options {
             }
             lines.push(Line::default());
         }
-        let tick = Style::new().fg(green());
-        match self.settings.save_folder() {
-            Some(_) => lines.push(Line::from(vec![
-                Span::styled(concat!("  ", tick!(), " "), tick),
-                Span::styled(
-                    format!("Also saved to {}", self.settings.value(Item::SaveTo)),
-                    faint,
-                ),
-            ])),
-            None => lines.push(Line::default()),
-        }
-        lines.push(Line::styled(
-            if s.here {
-                "  Words from: this computer, always"
-            } else {
-                "  Words from: captions first, else this computer"
-            },
-            faint,
-        ));
         lines
     }
 
-    /// For Your data: what the setting does, and any step before deleting.
-    fn about(&self, width: usize) -> Vec<Line<'static>> {
-        let bold = look::text().bold();
+    /// What's asked before something's deleted.
+    fn question(&self, step: &Step, width: usize) -> Vec<Line<'static>> {
         let faint = Style::new().fg(look::faint());
         let wrap = |s: &str, style: Style| -> Vec<Line<'static>> {
             textwrap::wrap(s, width.saturating_sub(4))
@@ -639,8 +927,8 @@ impl Options {
         };
         let count = text::thousands(self.count);
         let mut lines = Vec::new();
-        match (&self.step, self.item()) {
-            (Some(Step::AllSure), _) => {
+        match step {
+            Step::AllSure => {
                 lines.push(Line::styled(
                     "  Are you sure?",
                     Style::new().fg(AMBER).bold(),
@@ -651,7 +939,7 @@ impl Options {
                     look::text(),
                 ));
             }
-            (Some(Step::AllType(typed)), _) => {
+            Step::AllType(typed) => {
                 lines.push(Line::from(vec![
                     Span::styled("  Type ", look::text()),
                     Span::styled("DELETE ALL", Style::new().fg(AMBER).bold()),
@@ -675,7 +963,7 @@ impl Options {
                     faint,
                 ));
             }
-            (Some(Step::Copies), _) => {
+            Step::Copies => {
                 lines.push(Line::styled(
                     "  Delete the older copies?",
                     Style::new().fg(AMBER).bold(),
@@ -689,7 +977,7 @@ impl Options {
                     look::text(),
                 ));
             }
-            (Some(Step::Tidy), _) => {
+            Step::Tidy => {
                 lines.push(Line::styled(
                     format!(
                         "  Delete {} older than {}?",
@@ -707,7 +995,7 @@ impl Options {
                     look::text(),
                 ));
             }
-            (Some(Step::Forget), _) => {
+            Step::Forget => {
                 let question = format!("Forget {}?", self.used_podcasts());
                 lines.extend(wrap(&question, Style::new().fg(AMBER).bold()));
                 lines.push(Line::default());
@@ -716,7 +1004,7 @@ impl Options {
                     look::text(),
                 ));
             }
-            (Some(Step::Model), _) => {
+            Step::Model => {
                 lines.push(Line::styled(
                     "  Delete the speech model?",
                     Style::new().fg(AMBER).bold(),
@@ -727,171 +1015,215 @@ impl Options {
                     look::text(),
                 ));
             }
-            (None, item) => {
-                lines.push(Line::styled(format!("  {}", item.name()), bold));
-                lines.push(Line::default());
-                let (what, more) = match item {
-                    Item::KeepHistory => (
-                        format!("{count} transcripts kept on this computer."),
-                        "On: each new transcript is kept, to open, search and pin later. Off: new ones aren't kept; the ones you have stay until you delete them.",
-                    ),
-                    Item::Podcasts => (
-                        "Where Transclip looks for transcripts that podcasts publish themselves.".into(),
-                        "Found automatically when you paste an episode. Open this to see them, test one or turn one off.",
-                    ),
-                    Item::RememberPodcasts => (
-                        "Keep a list of the podcasts you use, and where each one publishes its transcripts.".into(),
-                        "It's separate from History. Podcasts you add yourself are always kept.",
-                    ),
-                    Item::Rain => (
-                        "Green code rains Transclip away as you leave it.".into(),
-                        "Open this to change how it looks, play it, and save profiles of your own.",
-                    ),
-                    Item::RainSpeed => (
-                        "How fast it rains as you leave. Higher is faster.".into(),
-                        "To see it, open Rain on exit and press p.",
-                    ),
-                    Item::Undo => (
-                        "How long you can bring back what you've just deleted in History.".into(),
-                        "Leaving History before then finishes deleting it.",
-                    ),
-                    Item::DeleteAll => (
-                        format!(
-                            "{count} transcripts · {} words",
-                            text::thousands(self.words)
-                        ),
-                        "Deletes every transcript on this computer, pinned ones too. Your settings and podcasts stay.",
-                    ),
-                    Item::Tidy if self.older() > 0 && self.settings.tidy != self.tidy_was => (
-                        format!(
-                            "{} older than this, asked about as you leave Options.",
-                            match self.older() {
-                                1 => "1 transcript is".to_string(),
-                                n => format!("{} transcripts are", text::thousands(n)),
-                            }
-                        ),
-                        "Then those older than this are deleted each time Transclip starts. Pinned videos are never tidied away.",
-                    ),
-                    Item::Tidy => (
-                        "Delete transcripts older than this, each time Transclip starts.".into(),
-                        "Pinned videos are never tidied away.",
-                    ),
-                    Item::OlderCopies => (
-                        format!(
-                            "{} copies that aren't a video's ⭐ default.",
-                            self.info.copies
-                        ),
-                        "When you've done a video more than once, this keeps the copy you use and deletes the rest.",
-                    ),
-                    _ => (
-                        self.info.model.map_or("Not downloaded.".into(), |b| {
-                            format!("Parakeet · {} MB · on this computer", b / 1_000_000)
-                        }),
-                        "Used when a video has no captions to use. Deleting frees the space; it downloads again the next time a video needs it.",
-                    ),
-                };
-                lines.extend(wrap(&what, look::text()));
-                lines.push(Line::default());
-                lines.extend(wrap(more, faint));
-            }
-        }
-        if let Some(done) = &self.done {
-            lines.push(Line::default());
-            lines.extend(wrap(done, Style::new().fg(AMBER)));
         }
         lines
     }
 
-    /// The settings, close together, scrolled to keep the one chosen in
-    /// sight, with a bar on the frame's right edge saying where they are.
-    fn draw_list(&self, f: &mut Frame, list: Rect, area: Rect) {
-        let width = list.width as usize;
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        let mut at = 0;
-        let mut section = None;
-        for (i, item) in Item::ALL.into_iter().enumerate() {
-            if item.section() != section {
-                if !lines.is_empty() {
-                    lines.push(Line::default());
-                }
-                if let Some(name) = item.section() {
-                    lines.push(heading(name, width));
-                }
-                section = item.section();
+    /// What a setting does, in plain words.
+    fn says(&self, item: Item) -> String {
+        let s = &self.settings;
+        let count = match self.count {
+            1 => "1 transcript".to_string(),
+            n => format!("{} transcripts", text::thousands(n)),
+        };
+        match item {
+            Item::Accent => "What's lit: keys, headings and the row you're on.".into(),
+            Item::TextColour => {
+                "The colour of text that isn't lit. Return keeps colours of your own, by their codes."
+                    .into()
             }
-            if i == self.chosen {
-                at = lines.len();
+            Item::TextOn => "Which text has that colour.".into(),
+            Item::TextBold => "Thicker letters, which are easier to read on some screens.".into(),
+            Item::Icons => {
+                "What shows where each one's from. Small and Spaced need an icon font (a Nerd Font). Badges work in any."
+                    .into()
             }
-            lines.push(self.row(item, i == self.chosen, width));
+            Item::SpaceBetween => "An empty line between the ones listed on the front page.".into(),
+            Item::Shown => "How many the front page lists, under any that are pinned.".into(),
+            Item::PinsMost => {
+                "How many you can pin to the top of the front page with P. At 0 there's no pinning."
+                    .into()
+            }
+            Item::PinLabel => "What it says over the pinned ones. Leave it empty for nothing.".into(),
+            Item::Keys => {
+                "Whether a key is lit in its word, under the page, or beside it on the frame.".into()
+            }
+            Item::Time => "How times are shown.".into(),
+            Item::Rain => {
+                "Green code rains Transclip away as you leave it. Return opens a page to change how it looks and play it."
+                    .into()
+            }
+            Item::RainSpeed => {
+                "How fast it rains as you leave. Higher is faster. To see it, open Rain on exit and press P."
+                    .into()
+            }
+            Item::CaptionsFirst if s.here => format!(
+                "Off: everything is transcribed on {HERE} with {}, even when it has words of its own.",
+                Model::Parakeet.name()
+            ),
+            Item::CaptionsFirst => {
+                "A video's own captions, or a podcast's own transcript, are quicker and free. It's only transcribed when there are none."
+                    .into()
+            }
+            Item::Model | Item::Service if s.here && s.model.usable() == Model::ElevenLabs => {
+                "Not used just now, as \"Use captions first\" is off, which always uses the local model."
+                    .into()
+            }
+            Item::Model => {
+                format!("Parakeet runs on {HERE}, free and private. ElevenLabs is online and paid, and always says the price before anything is sent.")
+            }
+            Item::Service => {
+                "Your key, and what to ask ElevenLabs for: the language, who's speaking, and names to get right."
+                    .into()
+            }
+            Item::Podcasts => {
+                "Where Transclip looks for transcripts that podcasts publish themselves. Open it to see them, test one, add one or turn one off."
+                    .into()
+            }
+            Item::Copy if s.copy => "They're ready to paste as soon as the transcript is made.".into(),
+            Item::Copy => "They're only copied when you press C.".into(),
+            Item::Stamps => {
+                "A time in front of each paragraph or sentence, in what's copied and in text files."
+                    .into()
+            }
+            Item::SaveTo => {
+                "A text file of each link's words, as well as in History. Your own files have their own, below."
+                    .into()
+            }
+            Item::PaperText => {
+                "A text file of the words, in the same folder as what Transclip makes of your file."
+                    .into()
+            }
+            Item::PaperSubtitles => {
+                "The words with their times (.srt), for a video player or an editor such as iMovie or Final Cut."
+                    .into()
+            }
+            Item::PaperOriginal => {
+                "All that ElevenLabs answers with (.json), just as it sent it. It's paid for, so it's worth keeping."
+                    .into()
+            }
+            Item::AutoFill => {
+                "Looks at this Mac's clipboard every second while the front page is open and the box is empty. A link copied on an iPhone nearby counts. Nothing is kept, or started by itself."
+                    .into()
+            }
+            Item::OnePress if s.one_press => {
+                "One Return pastes the link and starts it, so you won't see the link first. Esc stops it."
+                    .into()
+            }
+            Item::OnePress => "Return puts the link in the box. Return again starts it.".into(),
+            Item::CopiedLook if s.copied == Copied::Link => {
+                "You can see the link, so one Return starts it.".into()
+            }
+            Item::CopiedLook => "How the box says there's a copied link.".into(),
+            Item::KeepHistory => format!(
+                "{count} kept on {HERE}. On: each new one is kept, to open, search and pin. Off: new ones aren't, and those you have stay until you delete them."
+            ),
+            Item::RememberPodcasts => {
+                "Keep a list of the podcasts you use, and where each one publishes its transcripts. It's separate from your history. Podcasts you add yourself are always kept."
+                    .into()
+            }
+            Item::KeepVideo => {
+                "Whether to keep the video of a link as well as its words. Its audio is chosen on the front page."
+                    .into()
+            }
+            Item::AskAbove => {
+                "Something bigger than this isn't kept from a link without asking. Type a size like 750mb or 1.5gb."
+                    .into()
+            }
+            Item::Quality => "The biggest picture to get. Bigger ones take more room.".into(),
+            Item::Bin => {
+                "How long what you delete stays in the bin, to put back. In days, months and years, or until a date."
+                    .into()
+            }
+            Item::Tidy if self.older() > 0 && s.tidy != self.tidy_was => format!(
+                "{} older than this, asked about as you leave Options. After that they're deleted each time Transclip starts. Pinned ones never are.",
+                match self.older() {
+                    1 => "1 transcript is".to_string(),
+                    n => format!("{} transcripts are", text::thousands(n)),
+                }
+            ),
+            Item::Tidy => {
+                "Deletes transcripts older than this each time Transclip starts. Pinned ones never are."
+                    .into()
+            }
+            Item::Folder => {
+                let used = self.info.used.filter(|used| *used > 0);
+                let used = used.map(|used| format!(" {} so far.", saving::size(used)));
+                format!(
+                    "Audio, videos and what's made of your own files go in here.{} What's been saved already stays where it is.",
+                    used.unwrap_or_default()
+                )
+            }
+            Item::DeleteAll => format!(
+                "{count}, {} words. This deletes every one of them, pinned ones too. Your settings and podcasts stay.",
+                text::thousands(self.words)
+            ),
+            Item::OlderCopies => format!(
+                "{} copies that aren't the one you use. When you've done something more than once, this keeps that one and deletes the rest.",
+                self.info.copies
+            ),
+            Item::SpeechModel => match self.info.model {
+                None => "It isn't downloaded. It's only used when something has no captions.".into(),
+                Some(bytes) => format!(
+                    "Parakeet, {} MB on {HERE}. Deleting it frees the space. It downloads again the next time it's needed.",
+                    bytes / 1_000_000
+                ),
+            },
+            Item::Restore => {
+                "Puts every setting back as it started. Your history, files, colours and key stay, and how long the bin keeps things."
+                    .into()
+            }
         }
-        let view = list.height as usize;
-        let start = at.saturating_sub(3).min(lines.len().saturating_sub(view));
-        let shown: Vec<Line<'static>> = lines.iter().skip(start).take(view).cloned().collect();
-        f.render_widget(Paragraph::new(shown), list);
-        look::scroll_bar(f, area, list.y, view, start, lines.len());
     }
 
     fn row(&self, item: Item, chosen: bool, width: usize) -> Line<'static> {
-        let mark = if chosen {
-            Span::styled("▌", Style::new().fg(green()))
-        } else {
-            Span::raw(" ")
-        };
+        let name = item.name();
         if item == Item::Restore {
             let style = if chosen {
                 picked()
             } else {
                 Style::new().fg(LINK)
             };
-            return banded(
-                vec![
-                    mark,
-                    Span::raw("  "),
-                    Span::styled(format!("› {}", item.name()), style),
-                ],
-                chosen,
-                width,
-            );
+            let pad = " ".repeat(width.saturating_sub(4 + name.len()));
+            let spans = vec![
+                marker(chosen),
+                Span::raw(" "),
+                Span::styled(name, style),
+                Span::styled(format!("{pad}› "), style),
+            ];
+            return look::banded(spans, chosen);
         }
-        let name_style = if chosen { picked() } else { look::text() };
-        let mut value = self.value(item);
-        if item == Item::Rain {
-            // A profile's name can be long, on a phone.
-            value = look::cut(&value, width.saturating_sub(item.name().len() + 16));
-        }
-        let right: Vec<Span<'static>> = match (item, chosen) {
-            (Item::PinLabel, true) => vec![
-                Span::styled(value, picked()),
-                Span::styled(" ", Style::new().fg(INK).bg(green())),
-            ],
-            (Item::PinLabel, false) if value.is_empty() => {
-                vec![Span::styled("none", Style::new().fg(MUTED))]
-            }
-            (i, true) if Options::action(i) => vec![
-                Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
-                Span::styled(format!("{ENTER} Delete"), picked()),
-            ],
-            (Item::Podcasts | Item::Rain, true) => vec![
-                Span::styled(format!("{value}  "), Style::new().fg(MUTED)),
-                Span::styled(format!("{ENTER} Open"), picked()),
-            ],
-            (_, true) => vec![
-                Span::styled("‹", Style::new().fg(MUTED)),
-                Span::styled(format!("  {value}  "), picked()),
-                Span::styled("›", Style::new().fg(MUTED)),
-            ],
-            (_, false) => vec![Span::styled(value, Style::new().fg(MUTED))],
+        let (style, muted) = match chosen {
+            true => (picked(), picked()),
+            false => (look::text(), Style::new().fg(MUTED)),
         };
-        let used = 4 + item.name().len() + right.iter().map(Span::width).sum::<usize>() + 1;
-        let gap = width.saturating_sub(used);
+        let room = width.saturating_sub(4 + Span::raw(name).width() + 1);
+        let cursor = Span::styled(" ", Style::new().fg(INK).bg(green()));
+        let right: Vec<Span<'static>> = match (&self.typing, item) {
+            (Some(field), _) if chosen => {
+                let typed = look::cut_start(field.text(), room.saturating_sub(1));
+                vec![Span::styled(typed, picked()), cursor]
+            }
+            (_, Item::PinLabel) if chosen => vec![Span::styled(self.value(item), picked()), cursor],
+            (_, Item::PinLabel) if self.value(item).is_empty() => vec![Span::styled("None", muted)],
+            (_, Item::Folder) => {
+                vec![Span::styled(
+                    look::cut_start(&self.value(item), room),
+                    muted,
+                )]
+            }
+            _ => vec![Span::styled(look::cut(&self.value(item), room), muted)],
+        };
+        let used = 3 + Span::raw(name).width() + right.iter().map(Span::width).sum::<usize>();
         let mut spans = vec![
-            mark,
-            Span::raw("   "),
-            Span::styled(item.name().to_string(), name_style),
-            Span::raw(" ".repeat(gap)),
+            marker(chosen),
+            Span::raw(" "),
+            Span::styled(name, style),
+            Span::raw(" ".repeat(width.saturating_sub(used))),
         ];
         spans.extend(right);
-        banded(spans, chosen, width)
+        spans.push(Span::raw(" "));
+        look::banded(spans, chosen)
     }
 }
 
@@ -942,6 +1274,7 @@ mod tests {
             older: [3, 1, 0],
             podcasts: Some(41),
             sources: Some(43),
+            used: Some(2_610_000_000),
         };
         Options::new(Settings::default(), Recent::sample(), info)
     }
@@ -956,7 +1289,6 @@ mod tests {
         assert_eq!(o.value(Item::RememberPodcasts), "Off");
         let shown = screen(&o, 80, 45);
         assert!(shown.contains("Keep a list of the podcasts you use, and where each one"));
-        assert!(shown.contains("It's separate from History."));
         press(&mut o, KeyCode::Right);
         assert_eq!(o.value(Item::RememberPodcasts), "On");
         assert_eq!(o.step, None);
@@ -968,13 +1300,14 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("Podcasts you've added or changed stay. History stays too."));
-        assert!(shown.contains("⏎  Forget them") || cfg!(windows), "{shown}");
-        assert!(shown.contains("Esc  Keep them"));
+        assert!(shown.contains("⏎ Forget them") || cfg!(windows), "{shown}");
+        assert!(shown.contains("Esc Keep them"));
         press(&mut o, KeyCode::Esc);
-        let Some(Left::Done(settings, asks)) = press(&mut o, KeyCode::Esc) else {
+        let Left::Done(settings, asks) = leave(&mut o) else {
             panic!("not left");
         };
         assert_eq!((settings.remember, asks), (Some(false), Asks::default()));
+        go_to(&mut o, Item::RememberPodcasts);
         // Off, and forgotten.
         press(&mut o, KeyCode::Right);
         press(&mut o, KeyCode::Right);
@@ -1067,6 +1400,13 @@ mod tests {
         o.take(Event::Key(code.into()), true)
     }
 
+    /// Back to the page they're all on, and out of that.
+    fn leave(o: &mut Options) -> Left {
+        assert_eq!(press(o, KeyCode::Esc), None);
+        assert!(o.group.is_none());
+        press(o, KeyCode::Esc).expect("it wasn't left")
+    }
+
     fn type_in(o: &mut Options, words: &str) {
         for c in words.chars() {
             assert_eq!(press(o, KeyCode::Char(c)), None);
@@ -1074,7 +1414,11 @@ mod tests {
     }
 
     fn go_to(o: &mut Options, item: Item) {
-        o.chosen = Item::ALL.iter().position(|i| *i == item).unwrap();
+        let has = |g: &Group| g.parts.iter().any(|(_, all)| all.contains(&item));
+        let group = GROUPS.iter().position(has).unwrap();
+        o.group = Some(group);
+        let at = o.items(&GROUPS[group]).iter().position(|i| *i == item);
+        o.at = at.unwrap_or_else(|| panic!("{item:?} isn't shown"));
     }
 
     fn screen(o: &Options, w: u16, h: u16) -> String {
@@ -1118,11 +1462,8 @@ mod tests {
             o.done.as_deref(),
             Some("All 5 transcripts will be deleted as you leave Options.")
         );
-        let Some(Left::Done(_, asks)) = press(&mut o, KeyCode::Esc) else {
-            panic!("not left");
-        };
         assert_eq!(
-            asks,
+            leave(&mut o).asks(),
             Asks {
                 delete_all: true,
                 ..Asks::default()
@@ -1187,6 +1528,8 @@ mod tests {
         assert!(screen(&o, 80, 44).contains("3 transcripts are older than this"));
         go_to(&mut o, Item::SpaceBetween);
         assert_eq!(press(&mut o, KeyCode::Esc), None);
+        assert_eq!(o.step, None, "not until Options is left");
+        assert_eq!(press(&mut o, KeyCode::Esc), None);
         assert_eq!(o.step, Some(Step::Tidy));
         // Shown wherever it was asked from.
         let asked = screen(&o, 80, 44);
@@ -1218,7 +1561,7 @@ mod tests {
         go_to(&mut o, Item::Tidy);
         press(&mut o, KeyCode::Left);
         assert_eq!(o.value(Item::Tidy), "1 year");
-        let Some(Left::Done(chosen, asks)) = press(&mut o, KeyCode::Esc) else {
+        let Left::Done(chosen, asks) = leave(&mut o) else {
             panic!("not left");
         };
         assert_eq!((chosen.tidy, asks.tidy), (365, false));
@@ -1229,6 +1572,7 @@ mod tests {
     #[test]
     fn the_made_up_preview_is_only_a_preview() {
         let mut o = Options::new(Settings::default(), Recent::default(), Info::default());
+        go_to(&mut o, Item::Accent);
         assert!(screen(&o, 80, 44).contains("Your newest video"));
         go_to(&mut o, Item::DeleteAll);
         assert_eq!(o.value(Item::DeleteAll), "0 transcripts");
@@ -1244,7 +1588,7 @@ mod tests {
         let mut o = options();
         go_to(&mut o, Item::Rain);
         let shown = screen(&o, 80, 45);
-        assert!(shown.contains("On · Default  ⏎ Open"), "{shown}");
+        assert!(shown.contains("On · Default  "), "{shown}");
         assert!(shown.contains("Green code rains Transclip away"), "{shown}");
         press(&mut o, KeyCode::Right);
         assert_eq!(o.value(Item::Rain), "Off");
@@ -1255,7 +1599,7 @@ mod tests {
         // Said whole on a phone, however long the profile's name.
         o.settings.rain.turn(crate::rain::Dial::Up, true);
         o.settings.rain.save("My very long storm of it").unwrap();
-        assert!(screen(&o, 43, 30).contains("…  ⏎ Open"));
+        assert!(screen(&o, 43, 30).contains("My very long"));
     }
 
     #[cfg(not(windows))]
@@ -1264,8 +1608,8 @@ mod tests {
         let mut o = options();
         go_to(&mut o, Item::RainSpeed);
         let shown = screen(&o, 43, 30);
-        assert!(shown.contains("‹  105%  ›"), "{shown}");
-        assert!(shown.contains("Higher is faster."), "{shown}");
+        assert!(shown.contains("105%"), "{shown}");
+        assert!(shown.contains("Higher is"), "{shown}");
         press(&mut o, KeyCode::Right);
         assert_eq!(o.value(Item::RainSpeed), "110%");
         let speed = |o: &Options| o.settings.rain.dials().at(crate::rain::Dial::Speed);
@@ -1306,31 +1650,167 @@ mod tests {
     }
 
     /// Each section's preview, and the settings under it in sections.
+    /// The same row at any size, on the page itself.
     #[test]
-    fn each_section_has_its_preview() {
+    fn keys_can_be_shown_in_their_words_and_it_changes_at_once() {
         let mut o = options();
-        let front = screen(&o, 80, 44);
-        assert!(front.contains("LIVE PREVIEW"), "{front}");
-        assert!(front.contains("Your newest video"), "{front}");
-        assert!(front.contains("─ Front screen ─"), "{front}");
+        go_to(&mut o, Item::Keys);
+        assert_eq!(o.value(Item::Keys), "In the word");
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::Keys), "Beside the word");
+        assert!(screen(&o, 59, 40).contains("←→  Change"));
+        press(&mut o, KeyCode::Right);
+        for (w, h) in [(59, 40), (59, 12), (30, 10), (120, 50)] {
+            let s = screen(&o, w, h);
+            let last = s.lines().last().unwrap();
+            assert!(last.trim_end().ends_with("Esc"), "{s}");
+            assert!(w < 40 || last.contains(" Change "), "{s}");
+        }
+        // What Esc does is still said where something would be deleted.
+        go_to(&mut o, Item::OlderCopies);
+        press(&mut o, KeyCode::Enter);
+        assert!(screen(&o, 59, 40).contains("Esc Keep them"));
+    }
+
+    #[test]
+    fn a_code_typed_or_pasted_on_text_colour_opens_the_saved_colours() {
+        let mut o = options();
+        go_to(&mut o, Item::TextColour);
+        press(&mut o, KeyCode::Enter);
+        assert_eq!(o.choosing.take(), Some("".into()));
+        press(&mut o, KeyCode::Char('#'));
+        assert_eq!(o.choosing.take(), Some("#".into()));
+        o.take(Event::Paste("#8FD6BD".into()), true);
+        assert_eq!(o.choosing.take(), Some("#8FD6BD".into()));
+        go_to(&mut o, Item::Accent);
+        o.take(Event::Paste("#8FD6BD".into()), true);
+        press(&mut o, KeyCode::Char('#'));
+        assert_eq!(o.choosing, None);
+    }
+
+    #[test]
+    fn there_are_six_pages_and_each_says_what_is_on_it() {
+        let mut o = options();
+        let shown = screen(&o, 59, 34);
+        for g in &GROUPS {
+            assert!(shown.contains(g.name) && shown.contains(g.about), "{shown}");
+        }
+        // Return opens one, and Esc comes back to it.
+        press(&mut o, KeyCode::End);
+        press(&mut o, KeyCode::Enter);
+        let shown = screen(&o, 59, 34);
+        assert!(shown.contains("Options  Start again"), "{shown}");
+        assert!(shown.contains(" DELETE ") && shown.contains("Delete the speech model"));
+        assert!(shown.contains("5 transcripts, "), "{shown}");
+        press(&mut o, KeyCode::Esc);
+        assert_eq!((o.group, o.at), (None, Options::groups().len() - 1));
+        press(&mut o, KeyCode::Char('?'));
+        assert!(screen(&o, 59, 34).contains("Choose a page"));
+        assert_eq!(press(&mut o, KeyCode::Esc), None);
+        assert!(press(&mut o, KeyCode::Esc).is_some());
+    }
+
+    #[test]
+    fn what_can_be_seen_has_a_preview_if_there_is_room() {
+        let mut o = options();
+        go_to(&mut o, Item::Icons);
+        assert!(screen(&o, 80, 44).contains("Your newest video"));
+        assert!(!screen(&o, 80, 20).contains("Your newest video"));
+        // Off, nothing's waiting; on, each look shows as it's chosen.
+        if crate::clipboard::CAN_READ {
+            go_to(&mut o, Item::AutoFill);
+            assert!(!screen(&o, 59, 44).contains(" Paste │"));
+            press(&mut o, KeyCode::Right);
+            assert!(screen(&o, 59, 44).contains(" Paste │"));
+            go_to(&mut o, Item::OnePress);
+            press(&mut o, KeyCode::Right);
+            assert!(screen(&o, 59, 44).contains("Paste & go │"));
+            go_to(&mut o, Item::CopiedLook);
+            press(&mut o, KeyCode::Left);
+            assert!(screen(&o, 59, 44).contains("youtu.be"));
+        }
         go_to(&mut o, Item::Stamps);
         press(&mut o, KeyCode::Right);
         let copied = screen(&o, 80, 44);
         assert!(copied.contains("[0:00]"), "{copied}");
-        assert!(copied.contains("─ Transcripts ─"), "{copied}");
-        go_to(&mut o, Item::SpeechModel);
-        let data = screen(&o, 80, 44);
-        assert!(data.contains("5 transcripts"), "{data}");
-        // Too short for a preview, the list alone, still in sight.
-        let short = screen(&o, 80, 14);
-        assert!(!short.contains("LIVE PREVIEW"), "{short}");
-        assert!(short.contains("Speech model"), "{short}");
-        // But a question before deleting is always shown.
+        // But a question before deleting is always shown, however short.
         go_to(&mut o, Item::OlderCopies);
         press(&mut o, KeyCode::Enter);
         for h in [6, 10, 14] {
             let asked = screen(&o, 80, h);
             assert!(asked.contains("Delete the older copies?"), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_size_and_a_folder_are_typed_on_their_rows() {
+        let mut o = options();
+        go_to(&mut o, Item::AskAbove);
+        assert_eq!(o.value(Item::AskAbove), "500 MB");
+        type_in(&mut o, "750mb");
+        assert!(screen(&o, 59, 40).contains("750mb"));
+        press(&mut o, KeyCode::Enter);
+        assert_eq!(o.value(Item::AskAbove), "750 MB");
+        type_in(&mut o, "7xb");
+        press(&mut o, KeyCode::Enter);
+        assert!(screen(&o, 59, 40).contains("like 750mb or 1.5gb"));
+        press(&mut o, KeyCode::Esc);
+        assert_eq!(o.value(Item::AskAbove), "750 MB");
+        o.take(Event::Paste("1.5gb".into()), true);
+        press(&mut o, KeyCode::Enter);
+        assert_eq!(o.value(Item::AskAbove), "1.5 GB");
+        press(&mut o, KeyCode::Left);
+        assert_eq!(o.value(Item::AskAbove), "Never ask");
+        press(&mut o, KeyCode::Char('r'));
+        assert_eq!(o.value(Item::AskAbove), "500 MB");
+        go_to(&mut o, Item::Folder);
+        assert!(words(&o, 80).contains("2.6 GB so far."));
+        type_in(&mut o, "~/Movies/Clips");
+        press(&mut o, KeyCode::Enter);
+        assert_eq!(o.value(Item::Folder), "~/Movies/Clips");
+        press(&mut o, KeyCode::Enter);
+        type_in(&mut o, "Movies");
+        press(&mut o, KeyCode::Enter);
+        assert!(screen(&o, 80, 40).contains("Type a whole folder"));
+        press(&mut o, KeyCode::Esc);
+        assert_eq!(o.value(Item::Folder), "~/Movies/Clips");
+    }
+
+    /// Rows that do nothing as things are set aren't there, and come back.
+    #[test]
+    fn turning_one_off_takes_what_needs_it_away() {
+        let mut o = options();
+        go_to(&mut o, Item::KeepVideo);
+        assert!(!screen(&o, 59, 40).contains("Best picture"));
+        press(&mut o, KeyCode::Right);
+        assert_eq!(o.value(Item::KeepVideo), "Ask me");
+        assert!(screen(&o, 59, 40).contains("Best picture"));
+    }
+
+    #[test]
+    fn every_page_fits_any_screen_with_the_row_chosen_in_sight() {
+        for in_word in [false, true] {
+            look::set_words(look::Words {
+                in_word,
+                ..look::words()
+            });
+            let mut o = options();
+            o.settings.keys_in_word = in_word;
+            for (w, h) in [(59, 40), (59, 12), (30, 9), (12, 5), (4, 2), (150, 60)] {
+                for group in Options::groups() {
+                    (o.group, o.at) = (None, group);
+                    let shown = screen(&o, w, h);
+                    let name = GROUPS[group].name;
+                    assert!(w < 30 || shown.contains(name), "{name} {w}x{h}\n{shown}");
+                    o.group = Some(group);
+                    for (at, item) in o.items(&GROUPS[group]).into_iter().enumerate() {
+                        o.at = at;
+                        let shown = screen(&o, w, h);
+                        let name = &item.name()[..8.min(item.name().len())];
+                        assert!(w < 59 || shown.contains(name), "{name} {w}x{h}\n{shown}");
+                    }
+                }
+            }
         }
     }
 }

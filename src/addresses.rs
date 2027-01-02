@@ -14,7 +14,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::checking::{self, Checking, Closed, Ending, Verdict};
 use crate::dates::Day;
-use crate::field::{Field, Look};
+use crate::field::{self, Field, Look};
 use crate::look::{
     self, AMBER, ENTER, LINK, MUTED, RED, banded, boxed, capped, cut, green, marker,
 };
@@ -41,9 +41,9 @@ pub enum For {
 impl For {
     fn label(&self) -> &'static str {
         match self {
-            For::First => "CHANGE ADDRESS",
-            For::Another => "ADD AN ADDRESS",
-            For::Again(_) => "RESTORE ADDRESS",
+            For::First => "Change address",
+            For::Another => "Add an address",
+            For::Again(_) => "Restore address",
         }
     }
 
@@ -215,7 +215,7 @@ pub enum Added {
 /// Ask for a podcast by its link, look it up, and keep it if that's what's
 /// wanted.
 pub fn add(terminal: &mut DefaultTerminal, podcasts: &Podcasts) -> Result<Added> {
-    const LABEL: &str = "ADD A PODCAST";
+    const LABEL: &str = "Add a podcast";
     let mut asking = Asking {
         label: LABEL,
         name: String::new(),
@@ -385,7 +385,7 @@ impl<T> Asking<'_, T> {
             cleanup::draw(terminal, |f| self.draw(f, cursor))?;
             let event = match next.take() {
                 Some(event) => event,
-                None if event::poll(Duration::from_millis(250))? => event::read()?,
+                None if event::poll(field::stays_for(Some(&self.field)))? => typing::read()?,
                 None => continue,
             };
             let (asked, behind) = self.take(event, &mut typing::right_behind);
@@ -484,17 +484,17 @@ impl<T> Asking<'_, T> {
         let field = Look {
             label: "",
             placeholder: self.placeholder,
-            mark: None,
-            hint: "",
             key: Some(ENTER),
+            glow: Default::default(),
             focus: typing,
+            ..Look::default()
         };
         lines.extend(self.field.lines(width, &field));
         lines
     }
 
     fn draw(&self, f: &mut Frame, cursor: bool) {
-        let area = capped(f.area());
+        let area = look::above_keys(capped(f.area()));
         let width = area.width.saturating_sub(4).max(10) as usize;
         let mut lines = self.above(width, Some(cursor));
         if let Some(wrong) = self.wrong {
@@ -504,7 +504,13 @@ impl<T> Asking<'_, T> {
         let room = (area.height as usize).saturating_sub(2);
         lines.drain(..lines.len().saturating_sub(room));
         let frame = boxed(self.label, None);
-        let frame = look::edges(frame, &[(ENTER, self.does)], ("Esc", self.esc), area.width);
+        let frame = look::edges(
+            f,
+            look::fitting(area, lines.len()),
+            frame,
+            &[(ENTER, self.does)],
+            ("Esc", self.esc),
+        );
         look::fitted(f, area, frame, lines);
     }
 }
@@ -572,8 +578,8 @@ impl Page {
         loop {
             cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
-                if event::poll(Duration::from_millis(250))? {
-                    let first = event::read()?;
+                if event::poll(field::stays_for(None))? {
+                    let first = typing::read()?;
                     waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                 }
                 continue;
@@ -705,7 +711,7 @@ impl Page {
             {
                 self.moving = Some(self.podcast.now.clone());
             }
-            (KeyCode::Char('x' | 'X'), _, Some(source)) => match self.which {
+            (KeyCode::Char('r' | 'R' | 'x' | 'X'), _, Some(source)) => match self.which {
                 Which::Earlier => self.forgetting = Some(source.id),
                 Which::Now if source.whose == Whose::You => {
                     let done = "It's in Earlier addresses, if you want it back.";
@@ -748,15 +754,15 @@ impl Page {
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = capped(f.area());
+        let area = look::above_keys(capped(f.area()));
         let width = area.width.saturating_sub(4).max(10) as usize;
         let (label, about) = match self.which {
             Which::Now => (
-                "OTHER ADDRESSES",
+                "Other addresses",
                 "Tried in this order, until one has the episode.",
             ),
             Which::Earlier => (
-                "EARLIER ADDRESSES",
+                "Earlier addresses",
                 "Addresses this podcast used before. Restoring one checks it first, like a new one.",
             ),
         };
@@ -806,7 +812,7 @@ impl Page {
         };
         let frame = boxed(label, None);
         let (left, esc) = self.keys();
-        let frame = look::edges(frame, &left, ("Esc", esc), area.width);
+        let frame = look::edges(f, area, frame, &left, ("Esc", esc));
         let shown: Vec<_> = lines.into_iter().skip(from).collect();
         f.render_widget(Paragraph::new(shown).block(frame), area);
     }
@@ -820,11 +826,11 @@ impl Page {
             );
         }
         if self.forgetting.is_some() {
-            return (vec![(ENTER, "Forget it")], "Keep it");
+            return (vec![(ENTER, "Remove it")], "Keep it");
         }
         let keys = match (self.which, row) {
             (_, None) => vec![],
-            (Which::Earlier, _) => vec![(ENTER, "Restore"), ("x", "Forget")],
+            (Which::Earlier, _) => vec![(ENTER, "Restore"), ("r", "Remove")],
             (_, Some(Row::Add)) => vec![(ENTER, "Add")],
             (_, Some(Row::Automatic)) => vec![(ENTER, "Go back")],
             (_, Some(Row::Address(i))) => {
@@ -833,7 +839,7 @@ impl Page {
                     keys.push(("m", "Move"));
                 }
                 if self.sources()[i].whose == Whose::You {
-                    keys.push(("x", "Remove"));
+                    keys.push(("r", "Remove"));
                 }
                 keys
             }
@@ -891,7 +897,7 @@ impl Page {
         };
         let (under, under_style) = match self.forgetting == Some(source.id) {
             true => (
-                "Forget it for good? It can't be restored after that.".to_string(),
+                "Remove it for good? It can't be restored after that.".to_string(),
                 Style::new().fg(AMBER),
             ),
             false => (under, Style::new().fg(look::faint())),
@@ -1016,7 +1022,7 @@ mod tests {
         for w in [59, 100] {
             let now = shown(&page(&podcasts, Which::Now), w, 34);
             for words in [
-                "OTHER ADDRESSES",
+                "Other addresses",
                 "Tried in this order, until one has the episode.",
                 "▌ 1  mine.com/private/…/feed.xml?…",
                 "Set by you, today · not confirmed",
@@ -1028,20 +1034,20 @@ mod tests {
                 "From Apple Podcasts · confirmed",
                 "› Add another address",
                 "› Go back to the automatic address",
-                "m  Move   x  Remove",
+                "m  Move   r  Remove",
                 "Esc  Back",
             ] {
                 assert!(now.contains(words), "{words}: {now}");
             }
             let earlier = shown(&page(&podcasts, Which::Earlier), w, 34);
             for words in [
-                "EARLIER ADDRESSES",
+                "Earlier addresses",
                 "Restoring one",
                 "▌ old.com/feed",
                 "Until today · set by you",
                 "  feeds.good1.com/1.xml",
                 "Until today · from Apple Podcasts",
-                "x  Forget",
+                "r  Remove",
             ] {
                 assert!(earlier.contains(words), "{words}: {earlier}");
             }
@@ -1136,7 +1142,7 @@ mod tests {
         press(&mut page, &podcasts, KeyCode::Char('x'));
         let asks = shown(&page, 59, 34);
         assert!(
-            asks.contains("Forget it for good?") && asks.contains("Keep it"),
+            asks.contains("Remove it for good?") && asks.contains("Keep it"),
             "{asks}"
         );
         press(&mut page, &podcasts, KeyCode::Char('x'));
@@ -1274,8 +1280,8 @@ mod tests {
         let left = page.take(Event::Key(KeyCode::Esc.into()), &mut |_| None).0;
         assert_eq!(left, Some(Asked::Back));
         for (what, words) in [
-            (For::First, ["CHANGE ADDRESS", "Esc  Keep old"]),
-            (For::Another, ["ADD AN ADDRESS", "Esc  Back"]),
+            (For::First, ["Change address", "Esc  Keep old"]),
+            (For::Another, ["Add an address", "Esc  Back"]),
         ] {
             let page = Asking::for_address(&podcast, &what);
             let shown = drawn(59, 24, |f| page.draw(f, true));
