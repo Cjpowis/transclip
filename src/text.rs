@@ -3,13 +3,56 @@
 use serde::{Deserialize, Serialize};
 
 /// A piece of text with its position in the video, in seconds.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Timed {
     pub start: f32,
     pub end: f32,
     pub text: String,
     /// Someone else starts speaking here, where that's known.
     pub turn: bool,
+    /// When each of its words starts and ends, where that's known.
+    pub words: Vec<(f32, f32)>,
+}
+
+/// About how fast people talk.
+const WORDS_A_SECOND: f32 = 2.5;
+
+/// The words of several files in one, in their order: each file's name is a
+/// heading, and the times run on from one to the next. `length` is how long
+/// each is, in seconds, if that's known.
+pub fn together(files: &[(String, Option<f64>, Vec<Block>)]) -> Vec<Block> {
+    let mut all = Vec::new();
+    for ((name, _, blocks), from) in files.iter().zip(starts(files)) {
+        all.push(Block::Heading(name.clone()));
+        all.extend(blocks.iter().map(|block| match block {
+            Block::Heading(words) => Block::Heading(words.clone()),
+            Block::Para { start, text } => Block::Para {
+                start: (from + f64::from(*start)) as f32,
+                text: text.clone(),
+            },
+        }));
+    }
+    all
+}
+
+/// How many seconds in each of them starts, one after another.
+pub fn starts(files: &[(String, Option<f64>, Vec<Block>)]) -> Vec<f64> {
+    let mut from = 0.0_f64;
+    let mut all = Vec::new();
+    for (_, length, blocks) in files {
+        all.push(from);
+        // When the last thing's said, and about when that's over.
+        let (mut last, mut over) = (0.0_f32, 0.0_f32);
+        for block in blocks {
+            if let Block::Para { start, text } = block {
+                let said = text.split_whitespace().count() as f32 / WORDS_A_SECOND;
+                (last, over) = (last.max(*start), over.max(*start + said));
+            }
+        }
+        // With no length, the next can't start before the last thing said.
+        from += length.unwrap_or(f64::from(over)).max(f64::from(last));
+    }
+    all
 }
 
 /// Drop control characters (terminal escape codes and the like) from text
@@ -52,6 +95,7 @@ fn without_closing(s: &str) -> &str {
 }
 
 /// A chapter of the video: where it starts, in seconds, and its title.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chapter {
     pub start: f32,
     pub title: String,
@@ -231,6 +275,7 @@ fn split(it: &Timed, byte: usize) -> (Timed, Timed) {
         end,
         text: text.trim().to_string(),
         turn,
+        words: Vec::new(),
     };
     (
         part(it.start, middle, &it.text[..byte], it.turn),
@@ -329,6 +374,14 @@ pub fn clock(secs: f64) -> String {
     }
 }
 
+/// "today" -> "Today"
+pub fn capital(s: &str) -> String {
+    let mut letters = s.chars();
+    letters.next().map_or(String::new(), |c| {
+        c.to_uppercase().collect::<String>() + letters.as_str()
+    })
+}
+
 /// 12345 -> "12,345"
 pub fn thousands(n: usize) -> String {
     let s = n.to_string();
@@ -345,6 +398,57 @@ pub fn thousands(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_of_several_run_on_with_each_name_over_them() {
+        let para = |start, text: &str| Block::Para {
+            start,
+            text: text.into(),
+        };
+        let all = together(&[
+            (
+                "One".into(),
+                Some(60.0),
+                vec![para(1.5, "a"), para(30.0, "b")],
+            ),
+            (
+                "Two".into(),
+                None,
+                vec![
+                    Block::Heading("Intro".into()),
+                    para(0.0, "c"),
+                    para(12.0, "d and on for ten words that take four seconds"),
+                ],
+            ),
+            // Shorter than what's said in it, which can't be.
+            ("Three".into(), Some(2.0), vec![para(5.0, "e")]),
+            ("Four".into(), Some(9.0), vec![para(1.0, "f")]),
+        ]);
+        let said: Vec<(&str, Option<f32>)> = all
+            .iter()
+            .map(|b| match b {
+                Block::Heading(h) => (h.as_str(), None),
+                Block::Para { start, text } => (text.as_str(), Some(*start)),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("One", None),
+                ("a", Some(1.5)),
+                ("b", Some(30.0)),
+                ("Two", None),
+                ("Intro", None),
+                ("c", Some(60.0)),
+                ("d and on for ten words that take four seconds", Some(72.0),),
+                ("Three", None),
+                ("e", Some(81.0)),
+                ("Four", None),
+                ("f", Some(82.0)),
+            ]
+        );
+        assert!(together(&[]).is_empty());
+    }
 
     #[test]
     fn colours_are_left_out_and_nothing_else() {
@@ -371,7 +475,7 @@ mod tests {
             start,
             end,
             text: text.to_string(),
-            turn: false,
+            ..Timed::default()
         }
     }
 

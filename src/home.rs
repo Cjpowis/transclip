@@ -1,38 +1,33 @@
 //! The home screen: one frame with a box to paste a link in, what there is to
 //! say about the last thing that was pasted, and the newest transcripts.
 
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::dates::{Day, When};
-use crate::field::{Edit, Field, Look};
+use crate::field::{self, Edit, Field, Glow, Look};
 use crate::history::Listed;
 use crate::icons::Icons;
-use crate::look::{self, ENTER, LINK, MUTED, RED, boxed, capped, cut, green, keys_on_edge};
+use crate::look::{self, ENTER, MUTED, RED, Strand, capped, green};
+use crate::map::Stop;
 use crate::progress::CROSS;
-use crate::settings::Settings;
+use crate::settings::{Copied, Get, Settings};
 use crate::typing::{Run, right_behind, typed};
 use crate::{Plain, cleanup, text, viewer};
 
-pub const HEADING: &str = "Get the words from video and audio";
-/// The same, for a screen too narrow for that.
-const HEADING_SHORT: &str = "Words from video and audio";
 pub const PLACEHOLDER: &str = "Paste a link…";
-/// After that, fainter: the kind of link that goes in.
-const EXAMPLE: &str = "YouTube, Facebook or podcasts";
+/// In its place when the box is for files of their own.
+const CHOOSE: &str = "Choose files, or drop them here";
 
 /// How many of the newest transcripts are read, at most: more than a
 /// screen holds.
 pub const RECENT: usize = 100;
-
-/// How many Recent showed before it filled the screen: Overview shows only
-/// beside at least as many.
-const RECENT_BEFORE: usize = 5;
 
 /// What's said under the box.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,14 +46,22 @@ enum Under {
 enum Act {
     Nothing,
     Go,
-    /// A transcript, by its place in Recent.
+    /// A row of the list, by its place in it.
     Open(usize),
-    /// Pin or unpin one, by its place in Recent.
-    Pin(usize),
-    /// Its search.
-    History,
+    /// Clear the list of their own files, or put it back.
+    Clear,
+    PutBack,
     /// Its list, where letters are keys.
     HistoryList,
+    Bin,
+    Audio,
+    Videos,
+    /// Choose a file, in place of a link.
+    Files,
+    /// The map of it all.
+    Map,
+    /// The link that's on this Mac's clipboard, for the box.
+    CopiedLink,
     Options,
     Quit,
 }
@@ -66,26 +69,57 @@ enum Act {
 /// What was asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
+    /// Nothing: something that was with ElevenLabs is done, and is to be saved.
+    Done,
     /// What's in the box.
     Link(String),
+    /// The same, only to keep its audio.
+    AudioOf(String),
+    /// To choose a file of their own, or the one that was dropped here.
+    Files(Vec<std::path::PathBuf>),
+    Audio,
+    Videos,
     /// A transcript from Recent.
     Open(i64),
-    /// Pin or unpin a transcript's video.
-    Pin(i64),
+    /// The page of a file of their own, by what History knows it by.
+    Own(String),
+    /// Clear the list of their own files, or put back what was.
+    Clear,
+    PutBack,
     /// Its search.
     History,
     /// Its list, where letters are keys.
     HistoryList,
+    Bin,
     Options,
     Quit,
+    /// The map, from what the box is for now.
+    Map(Stop),
 }
 
-/// A row of Recent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Chosen {
-    One(usize),
-    /// The way to the rest.
-    History,
+/// What can go in the box.
+const EXAMPLE: &str = "YouTube, Facebook or podcasts";
+
+/// What the box is for. Tab goes from one to the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Link,
+    Files,
+}
+
+impl Tab {
+    const NAMES: [&str; 2] = ["Link", "My files"];
+}
+
+/// A person's own file, or one that's made from theirs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Yours {
+    /// What History knows it by.
+    pub key: String,
+    pub title: String,
+    pub strand: Strand,
+    pub length: Option<f64>,
 }
 
 /// The newest transcripts, and how many there are altogether.
@@ -95,14 +129,17 @@ pub struct Recent {
     pub pinned: Vec<Listed>,
     /// The rest, newest first.
     pub rows: Vec<Listed>,
+    /// How many there are altogether, and the words in them.
     pub count: usize,
-    pub today: Option<Day>,
-    /// Words in all of them.
     pub words: usize,
-    /// How much room the history takes.
+    /// How much room they take, and when the last was made.
     pub bytes: u64,
-    /// When the last was made.
-    pub last: Option<When>,
+    pub last: Option<crate::dates::When>,
+    pub today: Option<Day>,
+    /// Their own files, newest first, and whether that list has been cleared, so
+    /// that there's something to put back.
+    pub files: Vec<Yours>,
+    pub cleared: bool,
     /// How many copies there are of each one's video, by its id.
     pub copies: std::collections::HashMap<i64, usize>,
 }
@@ -118,6 +155,7 @@ impl Recent {
             words,
             when: at(when),
             site: site.clone(),
+            own: None,
         };
         Recent {
             pinned: vec![row(1, "One you've pinned", 2410, "2026-01-01 09:00")],
@@ -128,24 +166,27 @@ impl Recent {
                 row(5, "And another", 512, "2025-12-28 10:00"),
             ],
             count: 5,
-            today: Some(at("2026-01-01 12:00").day),
-            words: 8807,
             bytes: 240_000,
             last: Some(at("2026-01-01 11:00")),
+            words: 8807,
+            today: Some(at("2026-01-01 12:00").day),
+            files: Vec::new(),
+            cleared: false,
             copies: Default::default(),
         }
     }
 }
 
 pub struct Home {
+    tab: Tab,
     field: Field,
     under: Under,
     /// Read while looking for the rest of a paste, but not part of it.
     next: Option<Event>,
     recent: Recent,
-    /// What's chosen in Recent. None while typing goes in the box.
-    chosen: Option<Chosen>,
-    /// How many transcripts there was room to show, pinned ones included.
+    /// What's chosen in the list. None while typing goes in the box.
+    chosen: Option<usize>,
+    /// How many rows there was room to show, pinned ones included.
     shown: usize,
     /// How many of those are pinned ones.
     pins_shown: usize,
@@ -153,11 +194,23 @@ pub struct Home {
     settings: Settings,
     /// Every key, shown over the screen.
     help: bool,
+    /// A copied link shown in the empty box, and since when.
+    offer: Option<(String, Instant)>,
+    /// The last link started, which isn't offered again.
+    used: Option<String>,
+    /// A look at the clipboard that's under way, and when the last one ended.
+    looking: Option<Receiver<Option<String>>>,
+    looked: Option<Instant>,
+    /// How many are with ElevenLabs, and when that was last looked at.
+    going: Option<(usize, Instant)>,
+    /// When something was last pressed.
+    pressed: Instant,
 }
 
 impl Home {
     pub fn new() -> Home {
         Home {
+            tab: Tab::default(),
             field: Field::new(),
             under: Under::Nothing,
             next: None,
@@ -167,23 +220,54 @@ impl Home {
             pins_shown: 0,
             settings: Settings::default(),
             help: false,
+            offer: None,
+            used: None,
+            looking: None,
+            looked: None,
+            going: None,
+            pressed: Instant::now(),
         }
     }
 
     /// The first in Recent chosen, as a preview shows it.
     pub fn choose_first(&mut self) {
-        self.chosen = Some(Chosen::One(0));
+        self.chosen = Some(0);
+    }
+
+    /// What to get of a link, as it was last changed here.
+    pub fn get(&self) -> Get {
+        self.settings.get
     }
 
     /// What Options says, from now on.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        if !self.settings.auto_fill {
+            self.offer = None;
+        }
         self.recent = folded(std::mem::take(&mut self.recent), self.settings.pins_most);
     }
 
     /// A quiet note under the box, leaving what's in it and what's chosen.
     pub fn tell(&mut self, note: &str) {
         self.under = Under::Note(note.to_string());
+    }
+
+    /// Their own files have been cleared from the list, or put back.
+    pub fn cleared(&mut self, is: bool) {
+        self.chosen = None;
+        self.tell(match is {
+            true => "Cleared. No files were deleted. U puts the list back.",
+            false => "The list is back.",
+        });
+    }
+
+    /// How many there are to list, whether there's room for them or not.
+    fn listed(&self) -> usize {
+        match self.tab {
+            Tab::Link => self.recent.pinned.len() + self.recent.rows.len(),
+            Tab::Files => self.recent.files.len(),
+        }
     }
 
     /// The transcript at a place in Recent: the pinned ones first.
@@ -193,11 +277,6 @@ impl Home {
         } else {
             self.recent.rows.get(i - self.pins_shown)
         }
-    }
-
-    /// Whether the one at a place in Recent is pinned.
-    pub fn pinned_at(&self, i: usize) -> bool {
-        i < self.pins_shown
     }
 
     /// How many pinned ones Recent shows, of those there are.
@@ -257,7 +336,8 @@ impl Home {
         let recent = folded(recent, self.settings.pins_most);
         // It may not be where it was, if another has been saved elsewhere,
         // or it's been pinned.
-        if let Some(Chosen::One(at)) = self.chosen
+        if self.tab == Tab::Link
+            && let Some(at) = self.chosen
             && let Some(was) = self.at(at).map(|r| r.id)
         {
             let pins = self.pins_wanted(&recent);
@@ -270,13 +350,30 @@ impl Home {
                     .map(|i| pins + i),
             };
             if let Some(now) = now {
-                self.chosen = Some(Chosen::One(now));
+                self.chosen = Some(now);
             }
         }
         self.recent = recent;
-        if self.recent.rows.is_empty() && self.recent.pinned.is_empty() {
+        if self.listed() == 0 {
             self.chosen = None;
         }
+    }
+
+    /// So many are with ElevenLabs, so it's to say when one's done.
+    pub fn watch(&mut self, going: usize) {
+        self.going = (going > 0).then(|| (going, Instant::now()));
+    }
+
+    /// Whether one that was with ElevenLabs is done.
+    fn one_is_done(&mut self) -> bool {
+        let Some((going, looked)) = &mut self.going else {
+            return false;
+        };
+        if looked.elapsed() < WATCHES {
+            return false;
+        }
+        *looked = Instant::now();
+        crate::paid::going() < *going
     }
 
     /// Show the home screen until something's asked for.
@@ -284,37 +381,271 @@ impl Home {
         self.field.touch();
         self.drop_what_was_for_a_video();
         loop {
+            if self.one_is_done() {
+                return Ok(Asked::Done);
+            }
+            self.look_for_a_link();
             let cursor = self.field.blink();
             cleanup::draw(terminal, |f| self.draw(f, cursor))?;
+            let mut wait = field::stays_for(self.chosen.is_none().then_some(&self.field));
+            if self.moving() {
+                wait = wait.min(Duration::from_millis(100));
+            }
+            if self.going.is_some() {
+                wait = wait.min(WATCHES);
+            }
             let event = match self.next.take() {
                 Some(event) => event,
-                None if event::poll(Duration::from_millis(250))? => event::read()?,
+                None if event::poll(wait)? => crate::typing::read()?,
                 None => continue,
             };
-            match self.take(event, &mut right_behind) {
+            self.pressed = Instant::now();
+            let get = self.settings.get;
+            let act = self.take(event, &mut right_behind);
+            if self.settings.get != get {
+                // For next time, if it can be. It's as it was changed here anyway.
+                let _ = cleanup::deliver(|| Settings::keep_get(self.settings.get));
+            }
+            match act {
                 Act::Nothing => {}
-                Act::Go => return Ok(Asked::Link(self.field.text().to_string())),
+                Act::Go => return Ok(self.go()),
                 // Ctrl-C came right behind, so that's what's wanted.
-                Act::Open(_) | Act::Pin(_) | Act::History | Act::HistoryList | Act::Options
+                Act::Open(_)
+                | Act::Clear
+                | Act::PutBack
+                | Act::HistoryList
+                | Act::Bin
+                | Act::Audio
+                | Act::Videos
+                | Act::Files
+                | Act::Map
+                | Act::Options
                     if self.quitting() =>
                 {
                     return Ok(Asked::Quit);
+                }
+                Act::Open(at) if self.tab == Tab::Files => {
+                    if let Some(file) = self.recent.files.get(at) {
+                        return Ok(Asked::Own(file.key.clone()));
+                    }
                 }
                 Act::Open(at) => {
                     if let Some(row) = self.at(at) {
                         return Ok(Asked::Open(row.id));
                     }
                 }
-                Act::Pin(at) => {
-                    if let Some(row) = self.at(at) {
-                        return Ok(Asked::Pin(row.id));
+                Act::Clear => return Ok(Asked::Clear),
+                Act::PutBack => return Ok(Asked::PutBack),
+                Act::CopiedLink => {
+                    self.note("Getting the copied link…");
+                    cleanup::draw(terminal, |f| self.draw(f, false))?;
+                    self.fill_in(crate::clipboard::link_here());
+                    // Enter pressed again before the link could be seen
+                    // doesn't start it.
+                    while event::poll(Duration::ZERO)? {
+                        match crate::typing::read()? {
+                            Event::Key(k) if k.code == KeyCode::Enter => {}
+                            other => {
+                                self.next = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    // The one last started isn't started again so: that's
+                    // likelier to be a press too many.
+                    let link = self.field.text();
+                    let new = !link.is_empty() && self.used.as_deref() != Some(link);
+                    if self.settings.starts_in_one() && new {
+                        return Ok(self.go());
                     }
                 }
-                Act::History => return Ok(Asked::History),
                 Act::HistoryList => return Ok(Asked::HistoryList),
+                Act::Bin => return Ok(Asked::Bin),
+                Act::Audio => return Ok(Asked::Audio),
+                Act::Videos => return Ok(Asked::Videos),
+                Act::Files => return Ok(Asked::Files(Vec::new())),
+                Act::Map => {
+                    return Ok(Asked::Map(match self.tab {
+                        Tab::Link => Stop::Link,
+                        Tab::Files => Stop::MyFiles,
+                    }));
+                }
                 Act::Options => return Ok(Asked::Options),
                 Act::Quit => return Ok(Asked::Quit),
             }
+        }
+    }
+
+    /// Change what the box is for, as from the map.
+    pub fn go_to(&mut self, stop: Stop) {
+        self.clear();
+        self.tab = match stop {
+            Stop::MyFiles => Tab::Files,
+            _ => Tab::Link,
+        };
+    }
+
+    /// What's in the box is to be started.
+    fn go(&mut self) -> Asked {
+        let link = self.field.text().to_string();
+        // Files dropped on the window, or where they are, pasted.
+        let files = crate::picker::pasted_paths(&link);
+        if !files.is_empty() {
+            return Asked::Files(files);
+        }
+        self.offer = None;
+        self.used = Some(link.clone());
+        match self.settings.get {
+            Get::Audio => Asked::AudioOf(link),
+            Get::Words | Get::Both => Asked::Link(link),
+        }
+    }
+
+    /// With "Auto-fill copied links" on and the box empty, look now and then at
+    /// what's been copied. On a thread, as Apple can take a while to fetch it
+    /// from another device, and typing never waits for it.
+    fn look_for_a_link(&mut self) {
+        let wanted = self.settings.auto_fill && self.field.is_empty() && self.chosen.is_none();
+        if !crate::clipboard::CAN_READ || !wanted {
+            return;
+        }
+        if let Some(looking) = &self.looking {
+            let found = match looking.try_recv() {
+                Ok(found) => found,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            self.looking = None;
+            // If that took a while, it isn't asked again straight away.
+            if self.looked.is_some_and(|at| at.elapsed() >= LOOKS) {
+                self.looked = Some(Instant::now());
+            }
+            self.offer(found);
+            return;
+        }
+        // Less often once it's been left alone.
+        let every = match self.pressed.elapsed() < LEFT_ALONE {
+            true => LOOKS,
+            false => Duration::from_secs(10),
+        };
+        if self.looked.is_none_or(|at| at.elapsed() >= every) {
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tell.send(crate::clipboard::link_here()));
+            self.looking = Some(told);
+            self.looked = Some(Instant::now());
+        }
+    }
+
+    /// Show the link that's on the clipboard, if it isn't the one last started.
+    fn offer(&mut self, link: Option<String>) {
+        if self.used != link {
+            self.used = None;
+        }
+        let link = link.filter(|link| self.used.as_ref() != Some(link));
+        if link.as_ref() != self.offer.as_ref().map(|(shown, _)| shown) {
+            self.offer = link.map(|link| (link, Instant::now()));
+        }
+    }
+
+    /// Whether something about the box is moving, to say there's a link. It's
+    /// still once it's been left alone, rather than drawing all night.
+    fn moving(&self) -> bool {
+        self.offer.as_ref().is_some_and(|(_, since)| {
+            let since = since.elapsed();
+            match self.settings.copied {
+                Copied::Flashes | Copied::Link => since < FLASHES,
+                _ => since < LEFT_ALONE || self.pressed.elapsed() < LEFT_ALONE,
+            }
+        })
+    }
+
+    /// The box, as it is with a copied link waiting since `since`, for Options.
+    pub fn sample_box(settings: &Settings, since: Instant, width: usize) -> [Line<'static>; 3] {
+        let mut home = Home::new();
+        home.set_settings(settings.clone());
+        if settings.auto_fill {
+            home.offer = Some(("https://youtu.be/kX3nB9aQ2Zw".into(), since));
+        }
+        home.the_box(width, Some(false))
+    }
+
+    /// The box for a link. Its key says what Enter would do: Go, with a link
+    /// that can be started in it, and with a copied one waiting, as Options says.
+    fn the_box(&self, width: usize, focus: Option<bool>) -> [Line<'static>; 3] {
+        let mut look = Look {
+            label: "",
+            placeholder: match self.tab {
+                Tab::Link => PLACEHOLDER,
+                Tab::Files => CHOOSE,
+            },
+            mark: match self.tab {
+                Tab::Link => self.settings.icons.link_mark(),
+                Tab::Files => None,
+            },
+            hint: match self.tab {
+                Tab::Link => EXAMPLE,
+                Tab::Files => "",
+            },
+            key: Some(ENTER),
+            glow: Glow::default(),
+            focus,
+        };
+        let key = |word: &str| format!("{ENTER} {word}");
+        let (go, paste, both) = (key("Go"), key("Paste"), key("Paste & go"));
+        let waiting = self
+            .offer
+            .as_ref()
+            .filter(|_| focus.is_some() && self.tab != Tab::Files);
+        if !self.field.is_empty() {
+            if crate::links::read(self.field.text()).is_ok() {
+                look.key = Some(&go);
+            }
+        } else if let Some((link, since)) = waiting {
+            let ms = since.elapsed().as_millis() as f32;
+            let moving = self.moving();
+            // Up and down, once every `every` thousandths of a second.
+            let wave = |every: f32| match moving {
+                true => (1.0 - (ms / every * std::f32::consts::TAU).cos()) / 2.0,
+                false => 1.0,
+            };
+            let accent = look::green();
+            let lit = |part: f32| {
+                let low = look::mix(look::INK, accent, 0.5);
+                Some(look::label_style().bg(look::mix(low, accent, part)))
+            };
+            match self.settings.copied {
+                Copied::Button => {
+                    let one = self.settings.one_press;
+                    look.key = Some(if one { &both } else { &paste });
+                    look.glow.key = lit(wave(1800.0));
+                }
+                Copied::Pulse => look.glow.key = lit(wave(1800.0)),
+                Copied::Edge => {
+                    look.glow.edge = Some(look::mix(look::quiet(), accent, wave(2200.0)));
+                }
+                Copied::Sweep => look.glow.words = sweep(moving.then_some(ms)),
+                Copied::Flashes => {
+                    look.key = Some(&paste);
+                    look.glow.key = lit(wave(700.0));
+                }
+                Copied::Link => {
+                    look.placeholder = link;
+                    look.key = Some(&go);
+                    look.glow.key = lit(wave(700.0));
+                }
+            }
+        } else if self.tab == Tab::Link && self.settings.auto_fill && crate::clipboard::CAN_READ {
+            // Nothing to paste, so nothing for it to do.
+            look.glow.key = Some(field::unlit());
+        }
+        self.field.lines(width, &look)
+    }
+
+    /// Put a copied link in the box, for Enter to start.
+    fn fill_in(&mut self, link: Option<String>) {
+        match link {
+            Some(link) => self.paste(&link),
+            None => self.answer(NO_LINK),
         }
     }
 
@@ -324,13 +655,28 @@ impl Home {
 
     /// `behind` gives the event that follows within a time, if one does.
     fn take(&mut self, event: Event, behind: &mut impl FnMut(Duration) -> Option<Event>) -> Act {
-        if self.help && matches!(&event, Event::Key(k) if k.kind == KeyEventKind::Press) {
+        if self.help
+            && let Event::Key(k) = &event
+            && k.kind == KeyEventKind::Press
+        {
             self.help = false;
-            return Act::Nothing;
+            return match k.code {
+                KeyCode::Char('?') => Act::Map,
+                _ if viewer::is_ctrl_c(k) => Act::Quit,
+                _ => Act::Nothing,
+            };
         }
         match event {
             Event::Paste(pasted) => {
                 self.paste(&pasted);
+                Act::Nothing
+            }
+            Event::Key(k) if k.kind == KeyEventKind::Press && k.code == KeyCode::Tab => {
+                self.tab = match self.tab {
+                    Tab::Link => Tab::Files,
+                    Tab::Files => Tab::Link,
+                };
+                (self.under, self.chosen) = (Under::Nothing, None);
                 Act::Nothing
             }
             Event::Key(k) if k.kind == KeyEventKind::Press => match typed(&k) {
@@ -349,29 +695,32 @@ impl Home {
         if run.next.is_some() {
             self.next = run.next.clone();
         }
-        // O on its own, where it wouldn't go in the box. Not a word typed
-        // too fast for a person: that's a paste without its markers.
-        if self.o_opens_options() && !run.enter && matches!(run.words.as_str(), "o" | "O") {
-            return Act::Options;
+        // A letter on its own, where it wouldn't go in the box, is a key. Not a
+        // word typed too fast for a person: that's a paste without its markers;
+        // and H knows the rest of a link when one follows.
+        if self.letters_are_keys() && !run.enter {
+            match run.words.as_str() {
+                "o" | "O" => return Act::Options,
+                "/" | "h" | "H" => return Act::HistoryList,
+                "c" | "C" if self.clears() => return Act::Clear,
+                "u" | "U" if self.puts_back() => return Act::PutBack,
+                "a" | "A" => return Act::Audio,
+                "v" | "V" => return Act::Videos,
+                "b" | "B" => return Act::Bin,
+                "?" => {
+                    self.help = true;
+                    return Act::Nothing;
+                }
+                _ => {}
+            }
         }
-        // The same for H and History, which knows the rest of a link when one
-        // follows; ? and every key, / and History's search, and P for pinning.
-        if self.o_opens_options() && !run.enter && matches!(run.words.as_str(), "h" | "H") {
-            return Act::HistoryList;
-        }
-        if self.o_opens_options() && !run.enter && run.words == "?" {
-            self.help = true;
-            return Act::Nothing;
-        }
-        if self.o_opens_options() && !run.enter && run.words == "/" {
-            return Act::History;
-        }
-        if let Some(Chosen::One(at)) = self.chosen
-            && self.settings.pins_most > 0
-            && !run.enter
-            && matches!(run.words.as_str(), "p" | "P")
+        if run.enter
+            && run.words.is_empty()
+            && self.tab == Tab::Files
+            && self.chosen.is_none()
+            && self.field.is_empty()
         {
-            return Act::Pin(at);
+            return Act::Files;
         }
         if run.is_a_link() {
             self.paste(&run.words);
@@ -381,16 +730,28 @@ impl Home {
             } else if !run.enter {
                 Act::Nothing
             } else {
-                match at {
-                    Chosen::One(at) => Act::Open(at),
-                    Chosen::History => Act::History,
-                }
+                Act::Open(at)
             };
         } else {
             self.insert(&run.words);
         }
         if run.enter && !self.field.text().trim().is_empty() {
             Act::Go
+        } else if run.enter
+            && self.field.is_empty()
+            && let Some((link, since)) = self.offer.take()
+        {
+            self.paste(&link);
+            // It goes in the box, for the next Enter to start, unless it was
+            // there to be read (not just as it appeared), or Options says to.
+            let read = self.settings.copied == Copied::Link && since.elapsed() >= SEEN;
+            if read || self.settings.starts_in_one() {
+                Act::Go
+            } else {
+                Act::Nothing
+            }
+        } else if run.enter && self.field.is_empty() && crate::clipboard::CAN_READ {
+            Act::CopiedLink
         } else {
             Act::Nothing
         }
@@ -403,14 +764,13 @@ impl Home {
         }
         if let Some(at) = self.chosen {
             let last = self.shown.saturating_sub(1);
-            self.chosen = match (k.code, at) {
-                (KeyCode::Up, Chosen::One(0)) => None,
-                (KeyCode::Up, Chosen::One(at)) => Some(Chosen::One(at - 1)),
-                (KeyCode::Up, Chosen::History) => Some(Chosen::One(last)),
-                (KeyCode::Down, Chosen::One(at)) if at < last => Some(Chosen::One(at + 1)),
-                (KeyCode::Down | KeyCode::End, _) => Some(Chosen::History),
-                (KeyCode::Home, _) => Some(Chosen::One(0)),
-                (KeyCode::Esc | KeyCode::Backspace, _) => None,
+            self.chosen = match k.code {
+                KeyCode::Up if at == 0 => None,
+                KeyCode::Up => Some(at - 1),
+                KeyCode::Down => Some(last.min(at + 1)),
+                KeyCode::End => Some(last),
+                KeyCode::Home => Some(0),
+                KeyCode::Esc => None,
                 _ => Some(at),
             };
             self.field.touch();
@@ -419,7 +779,14 @@ impl Home {
         match k.code {
             KeyCode::Esc if self.field.is_empty() => return Act::Quit,
             KeyCode::Esc => self.clear(),
-            KeyCode::Down if self.shown > 0 => self.chosen = Some(Chosen::One(0)),
+            KeyCode::Down if self.shown > 0 => self.chosen = Some(0),
+            KeyCode::Left if self.tab == Tab::Link && self.field.is_empty() => {
+                self.settings.get = self.settings.get.next(false);
+            }
+            // At the end of a link, where it has nowhere to go, as well.
+            KeyCode::Right if self.tab == Tab::Link && self.field.at_end() => {
+                self.settings.get = self.settings.get.next(true);
+            }
             _ => {
                 if self.field.key(k) == Edit::Changed {
                     self.under = Under::Nothing;
@@ -429,9 +796,20 @@ impl Home {
         Act::Nothing
     }
 
-    /// Whether O on its own opens Options: not once it would go in the box.
-    fn o_opens_options(&self) -> bool {
+    /// Whether a letter on its own is a key: not once it would go in the box.
+    fn letters_are_keys(&self) -> bool {
         self.chosen.is_some() || self.field.is_empty()
+    }
+
+    /// Whether C clears the list that's showing: only that of their own files.
+    /// What's in Recent is as it is in History.
+    fn clears(&self) -> bool {
+        self.tab == Tab::Files && !self.recent.files.is_empty()
+    }
+
+    /// Whether U puts back what C cleared.
+    fn puts_back(&self) -> bool {
+        self.tab == Tab::Files && self.recent.cleared
     }
 
     /// A whole paste, which is for the box wherever it lands. What's in there
@@ -453,63 +831,78 @@ impl Home {
 
     /// `cursor`: whether it's showing just now, as it blinks.
     fn draw(&mut self, f: &mut Frame, cursor: bool) {
-        let area = capped(f.area());
+        let whole = capped(f.area());
+        if self.help {
+            return look::more(f, whole, &self.what_keys_do());
+        }
+        let area = look::above_keys(whole);
         let width = area.width.saturating_sub(4).max(10) as usize;
         let height = area.height.saturating_sub(2) as usize;
         let lines = self.page(width, height, Some(cursor), false);
-        let keys: Vec<(&str, &str)> = match self.chosen {
-            Some(Chosen::One(at)) if self.settings.pins_most > 0 => vec![
-                ("↑↓", "Choose"),
-                (ENTER, "Open"),
-                ("P", if self.pinned_at(at) { "Unpin" } else { "Pin" }),
-                ("Esc", "Back"),
-            ],
-            Some(_) => vec![("↑↓", "Choose"), (ENTER, "Open"), ("Esc", "Back")],
-            None if self.shown > 0 => vec![(ENTER, "Go"), ("↓", "Recent"), ("Esc", "Quit")],
-            None => vec![(ENTER, "Go"), ("Esc", "Quit")],
-        };
-        // History and Options on the right, closer together on a phone, or
-        // else Options, if there's room beside the other keys.
-        let roomy = keys_on_edge(&keys);
-        let both = [("H", "History"), OPTIONS];
-        let mut choices = Vec::new();
-        if self.recent.count > 0 {
-            choices.push((roomy.clone(), on_edge(&both)));
-            choices.extend([false, true].map(|close| closer(&keys, &both, close)));
-        }
-        choices.push((roomy.clone(), on_edge(&[OPTIONS])));
-        let fits =
-            |(left, right): &(Line, Line)| left.width() + right.width() + 3 <= area.width as usize;
-        let found = choices.into_iter().find(fits);
-        let frame = boxed("TRANSCLIP", None);
-        let frame = match found.filter(|_| self.o_opens_options()) {
-            Some((left, right)) => frame.title_bottom(left).title_bottom(right.right_aligned()),
-            None => frame.title_bottom(roomy),
-        };
         // The whole window, whatever's in it.
+        let frame = look::tabbed(&Tab::NAMES, self.tab as usize, area.width);
+        let way_out = match self.chosen {
+            Some(_) => ("Esc", "Back"),
+            None => ("Esc", "Quit"),
+        };
+        let frame = look::edges(f, area, frame, &self.hints(), way_out);
         f.render_widget(ratatui::widgets::Paragraph::new(lines).block(frame), area);
-        if self.help {
-            look::key_help(
-                f,
-                area,
-                &[
-                    (ENTER, "Get the words from the link in the box"),
-                    ("↓", "Go into Recent"),
-                    ("↑↓", "Choose a video"),
-                    (ENTER, "Open the one chosen"),
-                    ("P", "Pin it to the top, or unpin it"),
-                    ("H", "History: all your transcripts, to sort and more"),
-                    ("/", "Search all your transcripts"),
-                    ("O", "Options"),
-                    ("Esc", "Back, or quit"),
-                ],
-            );
+    }
+
+    /// The keys said under the page. The box's own button says what Enter does
+    /// there, and what else can be done with a transcript is for History.
+    fn hints(&self) -> Vec<look::Hint<'static>> {
+        if self.chosen.is_some() {
+            vec![(ENTER, "Open"), look::MORE]
+        } else if self.letters_are_keys() {
+            vec![("/", "History"), ("O", "Options"), look::MORE]
+        } else {
+            Vec::new()
         }
     }
 
+    /// What every key here does, in plain words.
+    fn what_keys_do(&self) -> Vec<look::Keys<'static>> {
+        let mut page = vec![("Tab", "Change between Link and My files")];
+        match self.tab {
+            Tab::Link => {
+                page.push(("←→", "Change what to get"));
+                page.push((ENTER, "Start with the link in the box"));
+                if crate::clipboard::CAN_READ {
+                    page.push((ENTER, "With an empty box: paste the link you copied"));
+                }
+            }
+            Tab::Files => page.push((ENTER, "Choose files")),
+        }
+        let mut list = vec![("↓", "Go into the list"), (ENTER, "Open the one chosen")];
+        if self.tab == Tab::Files {
+            list.push(("C", "Clear the list. No files are deleted"));
+        }
+        if self.puts_back() {
+            list.push(("U", "Put back all that was cleared"));
+        }
+        let library = vec![
+            ("/", "History: search, sort, pin and delete"),
+            ("A", "Audio"),
+            ("V", "Videos"),
+            ("B", "The bin"),
+        ];
+        let anywhere = vec![
+            ("O", "Options"),
+            ("?", "Again: a map of it all, to go anywhere"),
+            ("Esc", "Back, or quit"),
+        ];
+        vec![
+            ("On this page", page),
+            ("In the list", list),
+            ("In the library", library),
+            ("Anywhere", anywhere),
+        ]
+    }
+
     /// What's in the frame, `width` by `height`. `focus`: whether the box has
-    /// it, and if so whether its cursor is showing. A preview, for Options,
-    /// has no heading, no message, no way to History and a short Overview.
+    /// it, and if so whether its cursor is showing. A preview, for Options, has
+    /// no message.
     pub fn page(
         &mut self,
         width: usize,
@@ -517,18 +910,9 @@ impl Home {
         focus: Option<bool>,
         preview: bool,
     ) -> Vec<Line<'static>> {
-        let field = Look {
-            label: "",
-            placeholder: PLACEHOLDER,
-            mark: self.settings.icons.link_mark(),
-            hint: EXAMPLE,
-            key: Some(ENTER),
-            focus: focus.filter(|_| self.chosen.is_none()),
-        };
-        let field = self.field.lines(width, &field);
-        // The box always shows. On a short screen what goes first is
-        // Overview, then Recent, from its end, then the heading, then the end
-        // of a long message.
+        let field = self.the_box(width, focus.filter(|_| self.chosen.is_none()));
+        // The box always shows. On a short screen what goes first is the list,
+        // from its end, then what to get, then the end of a long message.
         let mut room = height.saturating_sub(field.len());
         let mut under = if preview {
             Vec::new()
@@ -543,206 +927,157 @@ impl Home {
             fits
         };
         let under_gap = !under.is_empty() && spare(1);
-        let heading = !preview && spare(2);
+        let choice = self.tab == Tab::Link && spare(2);
         let mut lines = Vec::new();
-        if heading {
-            lines.extend([self.heading(width), Line::default()]);
+        // A gap over it too, on all but a short screen.
+        if room >= ROOMY {
+            room -= 1;
+            // What it takes, at the right, over the end of the box.
+            let marks = match self.tab {
+                Tab::Link => self.settings.icons.spans(),
+                Tab::Files => self.settings.icons.own(),
+            };
+            let used: usize = marks.iter().map(Span::width).sum();
+            let gap = width.saturating_sub(used + 1);
+            lines.push(Line::from(
+                [vec![Span::raw(" ".repeat(gap))], marks].concat(),
+            ));
         }
         lines.extend(field);
         if under_gap {
             lines.push(Line::default());
         }
         lines.extend(under);
-        let (list, bottom) = self.recent_lines(width, room, preview);
-        lines.extend(list);
-        // What's left goes between the list and Overview; a preview's short
-        // Overview stays right under the list.
-        let after = if preview { 0 } else { bottom.len() };
-        if preview {
-            lines.extend(bottom.iter().cloned());
+        if choice {
+            lines.extend([Line::default(), self.what_to_get(width)]);
         }
-        while lines.len() + after < height {
-            lines.push(Line::default());
-        }
-        if !preview {
-            lines.extend(bottom);
-        }
+        lines.extend(match self.tab {
+            Tab::Link => self.recent_lines(width, room),
+            Tab::Files => self.file_lines(width, room),
+        });
         lines
     }
 
-    /// The heading, with the icons chosen in Options at the right if they fit.
-    fn heading(&self, width: usize) -> Line<'static> {
-        let heading = match Span::raw(HEADING) {
-            whole if whole.width() <= width => whole.bold(),
-            _ => Span::raw(HEADING_SHORT).bold(),
+    /// What to get of a link, the one that's chosen lit.
+    fn what_to_get(&self, width: usize) -> Line<'static> {
+        let quiet = Style::new().fg(MUTED);
+        let line = |gap: usize, names: usize, label: &str| {
+            let mut spans = vec![Span::raw("  ")];
+            if !label.is_empty() {
+                spans.push(Span::styled(format!("{label}{}", " ".repeat(gap)), quiet));
+            }
+            for (i, get) in Get::ALL.into_iter().enumerate() {
+                let on = get == self.settings.get;
+                if i > 0 {
+                    spans.push(Span::raw(" ".repeat(gap)));
+                }
+                spans.push(match on {
+                    true => Span::styled("● ", Style::new().fg(green())),
+                    false => Span::styled("○ ", quiet),
+                });
+                let style = if on { look::text() } else { quiet };
+                spans.push(Span::styled(get.names()[names], style));
+            }
+            Line::from(spans)
         };
-        let gap = width.saturating_sub(heading.width() + self.settings.icons.width());
-        if self.settings.icons == Icons::Off || gap < 2 {
-            return Line::from(heading);
-        }
-        Line::from(
-            [
-                vec![heading, Span::raw(" ".repeat(gap))],
-                self.settings.icons.spans(),
-            ]
-            .concat(),
-        )
+        [(3, 0, "Get"), (2, 0, "Get"), (2, 0, ""), (1, 1, "")]
+            .into_iter()
+            .map(|(gap, names, label)| line(gap, names, label))
+            .find(|line| line.width() <= width)
+            .unwrap_or_else(|| line(1, 1, ""))
     }
 
-    /// Recent: the pinned ones, then the newest, as many as there's room
-    /// for, then the way to the rest; and what goes at the bottom, Overview.
+    /// Recent: the pinned ones, then the newest, as many as there's room for,
+    /// and the totals at the bottom if there's room for those too.
     /// Remembers how many were shown.
-    fn recent_lines(
-        &mut self,
-        width: usize,
-        room: usize,
-        preview: bool,
-    ) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
-        let none = |me: &mut Home| {
-            me.shown = 0;
-            me.pins_shown = 0;
-            me.chosen = None;
-            (Vec::new(), Vec::new())
-        };
-        let Some(today) = self.recent.today else {
-            return none(self);
-        };
+    fn recent_lines(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
         let pins_all = self.pins_wanted(&self.recent);
         let rest_all = match self.settings.shown {
             0 => self.recent.rows.len(),
             n => n.min(self.recent.rows.len()),
         };
-        if pins_all + rest_all == 0 {
-            return none(self);
-        }
+        (self.pins_shown, self.shown) = (0, 0);
+        let Some(today) = self.recent.today.filter(|_| self.recent.count > 0) else {
+            self.keep_chosen();
+            return Vec::new();
+        };
         let gap = usize::from(self.settings.spaced);
-        // Lines for p pinned and r more: a gap between each, if wanted, and
-        // a faint line in the gap between the two.
         let list = |p: usize, r: usize| {
             let each = |n: usize| if n == 0 { 0 } else { n + gap * (n - 1) };
             each(p) + each(r) + usize::from(p > 0 && r > 0)
         };
-        let bottom = if preview {
-            vec![self.summary(width)]
-        } else if self.settings.overview {
-            self.overview(width)
-        } else {
-            Vec::new()
-        };
-        let space = if preview { 0 } else { self.settings.gap };
-        let history = usize::from(!preview);
-        let fit = |with_bottom: bool, full: bool| {
-            let fixed = 2
-                + if full { 3 } else { 0 }
-                + history
-                + if with_bottom { bottom.len() + space } else { 0 };
-            let rows = room.saturating_sub(fixed);
-            let mut p = 0;
+        let totals = self.totals(width);
+        let fit = |over: usize| {
+            let rows = room.saturating_sub(over);
+            let (mut p, mut r) = (0, 0);
             while p < pins_all && list(p + 1, 0) <= rows {
                 p += 1;
             }
-            let mut r = 0;
             while r < rest_all && list(p, r + 1) <= rows {
                 r += 1;
             }
             (p, r)
         };
-        // Overview only beside as many as Recent showed before there was one,
-        // so that a taller screen never shows fewer; the names of the columns
-        // only with room for them uncut.
-        let enough = (pins_all + rest_all).min(RECENT_BEFORE);
-        let wide = {
-            let rows: Vec<Listed> = self.recent.pinned[..pins_all]
-                .iter()
-                .chain(&self.recent.rows[..rest_all])
-                .cloned()
-                .collect();
-            let when: Vec<String> = rows.iter().map(|r| r.when.day.short(today)).collect();
-            Table::new(&rows, &when, width).title > "NAME OF VIDEO".len()
+        // A gap, its name, the columns' names, and a line over and under it. The
+        // totals go first, then the columns' names and the lines.
+        let enough = (pins_all + rest_all).min(FEW);
+        let (full, (p, r)) = match fit(5) {
+            (p, r) if p + r >= enough => (true, (p, r)),
+            _ => (false, fit(2)),
         };
-        let (with_bottom, full, (p, r)) = [(true, true), (false, true), (false, false)]
-            .into_iter()
-            .filter(|(_, f)| wide || !f)
-            .map(|(b, f)| (b && !bottom.is_empty(), f, fit(b && !bottom.is_empty(), f)))
-            .find(|(_, _, (p, r))| p + r >= enough)
-            .unwrap_or((false, false, fit(false, false)));
-        if p + r == 0 {
-            return none(self);
-        }
-        self.pins_shown = p;
-        self.shown = p + r;
-        if let Some(Chosen::One(at)) = &mut self.chosen {
-            *at = (*at).min(self.shown - 1);
-        }
-        let rows: Vec<Listed> = self.recent.pinned[..p]
-            .iter()
-            .chain(&self.recent.rows[..r])
-            .cloned()
-            .collect();
-        let when: Vec<String> = rows.iter().map(|r| r.when.day.short(today)).collect();
-        let table = Table::new(&rows, &when, width);
-        let mut lines = vec![Line::default(), table.recent()];
-        if full {
-            let mark = (p > 0).then(|| self.settings.icons.pin_mark()).flatten();
-            let label = if p > 0 {
-                self.settings.pin_label.as_str()
-            } else {
-                ""
-            };
-            lines.extend([table.names(), table.bar(mark, label)]);
-        }
-        for (i, (row, when)) in rows.iter().zip(&when).enumerate() {
-            if i > 0 && i == p {
-                lines.push(table.line(look::fainter()));
-            } else if i > 0 && gap > 0 {
-                lines.push(Line::default());
+        (self.pins_shown, self.shown) = (p, p + r);
+        self.keep_chosen();
+        let mut lines = vec![Line::default()];
+        if self.shown > 0 {
+            lines.push(section("Recent", None, width));
+            let rows: Vec<&Listed> = (0..self.shown).filter_map(|i| self.at(i)).collect();
+            let when: Vec<String> = rows.iter().map(|r| r.when.day.short(today)).collect();
+            let table = Table::new(&rows, &when, width);
+            if full {
+                let (mark, label) = match p {
+                    0 => (None, ""),
+                    _ => (
+                        self.settings.icons.pin_mark(),
+                        self.settings.pin_label.as_str(),
+                    ),
+                };
+                lines.extend([table.names("NAME OF VIDEO"), bar(mark, label, width)]);
             }
-            let chosen = self.chosen == Some(Chosen::One(i));
-            let copies = self.recent.copies.get(&row.id).copied().unwrap_or(1);
-            lines.push(table.row(row, when, self.settings.icons, chosen, copies));
+            for (i, (row, when)) in rows.iter().zip(&when).enumerate() {
+                if i > 0 && i == p {
+                    lines.push(rule(ratatui::style::Color::Rgb(48, 54, 74), width));
+                } else if i > 0 && gap > 0 {
+                    lines.push(Line::default());
+                }
+                let mark = self.settings.icons.mark_of(&row.site, row.own);
+                let title = match mark {
+                    Some(_) => row.title.clone(),
+                    None => shown_title(row),
+                };
+                let copies = self.recent.copies.get(&row.id).copied().unwrap_or(1);
+                let words = text::thousands(row.words);
+                let chosen = self.chosen == Some(i);
+                lines.push(table.row(mark, &title, copies, &words, when, chosen));
+            }
+            if full {
+                lines.push(rule(look::quiet(), width));
+            }
         }
-        if full {
-            lines.push(table.line(look::quiet()));
+        let left = room.saturating_sub(lines.len());
+        if left > totals.len() {
+            lines.extend(vec![Line::default(); left - totals.len()]);
+            lines.extend(totals);
         }
-        if !preview {
-            let all = match self.recent.count {
-                1 => "1 transcript in History".to_string(),
-                n => format!("All {} transcripts in History", text::thousands(n)),
-            };
-            let chosen = self.chosen == Some(Chosen::History);
-            let style = if chosen {
-                picked()
-            } else {
-                Style::new().fg(LINK)
-            };
-            lines.push(Line::from(vec![
-                marker(chosen),
-                Span::styled(
-                    format!(" › {}", cut(&all, table.span.saturating_sub(2))),
-                    style,
-                ),
-            ]));
-        }
-        (lines, if with_bottom { bottom } else { Vec::new() })
+        lines
     }
 
-    /// At the bottom of the front screen: the totals, and how to search.
-    fn overview(&self, width: usize) -> Vec<Line<'static>> {
-        let span = width.saturating_sub(3);
-        let faint = Style::new().fg(look::faint());
-        let words = "Overview";
-        let head = Line::from(vec![
-            Span::raw("  "),
-            Span::styled("─ ", quiet()),
-            // Light, like Recent: a section's name.
-            Span::styled(words, look::text()),
-            Span::raw(" "),
-            Span::styled("─".repeat(span.saturating_sub(words.len() + 3)), quiet()),
-        ]);
+    /// How much there is altogether.
+    fn totals(&self, width: usize) -> Vec<Line<'static>> {
         let last = match (self.recent.last, self.recent.today) {
             (Some(last), Some(today)) => format!("{} {}", last.day.short(today), last.clock()),
             _ => "—".into(),
         };
+        let faint = Style::new().fg(look::faint());
         let stat = |a: &str, av: String, b: &str, bv: String| {
             Line::from(vec![
                 Span::raw("    "),
@@ -752,45 +1087,70 @@ impl Home {
                 Span::styled(bv, look::text()),
             ])
         };
+        let (count, words) = (self.recent.count, self.recent.words);
         vec![
-            head,
+            section("Overview", None, width),
             stat(
                 "Transcripts",
-                text::thousands(self.recent.count),
+                text::thousands(count),
                 "Words",
-                text::thousands(self.recent.words),
+                text::thousands(words),
             ),
             stat("Storage", size(self.recent.bytes), "Last one", last),
-            Line::default(),
-            Line::from(vec![
-                Span::styled("    H", look::key_style()),
-                Span::styled(" for History, ", faint),
-                Span::styled("/", look::key_style()),
-                Span::styled(" to search all your transcripts", faint),
-            ]),
             Line::default(),
         ]
     }
 
-    /// Overview in a line, for a preview.
-    fn summary(&self, width: usize) -> Line<'static> {
-        let span = width.saturating_sub(3);
-        let left = format!(
-            "{} transcripts · {} words",
-            text::thousands(self.recent.count),
-            short_number(self.recent.words)
-        );
-        let right = match (self.recent.last, self.recent.today) {
-            (Some(last), Some(today)) => format!("last one: {}", last.day.short(today)),
-            _ => String::new(),
+    /// The same, of a person's own files.
+    fn file_lines(&mut self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let gap = usize::from(self.settings.spaced);
+        let all = self.recent.files.len();
+        let all = match self.settings.shown {
+            0 => all,
+            n => n.min(all),
         };
-        let gap = span
-            .saturating_sub(left.len() + right.chars().count())
-            .max(1);
-        Line::styled(
-            format!("  {left}{}{right}", " ".repeat(gap)),
-            Style::new().fg(look::faint()),
-        )
+        let full = room >= 5 + all.min(FEW) * (1 + gap);
+        let over = if full { 5 } else { 2 };
+        self.pins_shown = 0;
+        self.shown = all.min((room + gap).saturating_sub(over) / (1 + gap));
+        self.keep_chosen();
+        if self.shown == 0 {
+            return Vec::new();
+        }
+        let mut lines = vec![
+            Line::default(),
+            section("Recent files", Some(("C", "Clear")), width),
+        ];
+        let files = &self.recent.files[..self.shown];
+        let lengths: Vec<String> = files
+            .iter()
+            .map(|f| f.length.map(text::clock).unwrap_or_default())
+            .collect();
+        let table = Table::of_files(&lengths, width);
+        if full {
+            lines.extend([table.names("NAME OF FILE"), rule(look::quiet(), width)]);
+        }
+        for (i, (file, length)) in files.iter().zip(&lengths).enumerate() {
+            if i > 0 && gap > 0 {
+                lines.push(Line::default());
+            }
+            let mark = (self.settings.icons != Icons::Off)
+                .then(|| file.strand.mark_in(self.settings.icons.logos()));
+            let chosen = self.chosen == Some(i);
+            lines.push(table.row(mark, &file.title, 1, "", length, chosen));
+        }
+        if full {
+            lines.push(rule(look::quiet(), width));
+        }
+        lines
+    }
+
+    /// The row that's chosen is one that's shown.
+    fn keep_chosen(&mut self) {
+        self.chosen = match (self.chosen, self.shown) {
+            (Some(at), shown @ 1..) => Some(at.min(shown - 1)),
+            _ => None,
+        };
     }
 
     fn under_lines(&self, width: usize) -> Vec<Line<'static>> {
@@ -832,231 +1192,48 @@ impl Home {
     }
 }
 
-const OPTIONS: (&str, &str) = ("O", "Options");
-
-/// Keys for the right of the bottom edge.
-fn on_edge(keys: &[(&str, &str)]) -> Line<'static> {
-    let mut spans = look::keys(keys, 2).spans;
-    spans.extend([Span::raw(" "), Span::styled("─", quiet())]);
-    Line::from(spans)
-}
-
-/// Keys for the left and right of the bottom edge with less space between
-/// them, and with `close`, less between each key and its word too.
-fn closer(
-    left: &[(&str, &str)],
-    right: &[(&str, &str)],
-    close: bool,
-) -> (Line<'static>, Line<'static>) {
-    let keys = |keys| {
-        let mut spans = look::keys(keys, 1).spans;
-        for key in spans.iter_mut().step_by(3).filter(|_| close) {
-            key.content = key.content.trim_end().to_string().into();
-        }
-        spans
+/// Words that say there's a copied link, with a light running along them,
+/// `ms` thousandths of a second in; None is without it.
+fn sweep(ms: Option<f32>) -> Vec<Span<'static>> {
+    let words = format!("Link copied. Press {ENTER} to paste");
+    let long = words.chars().count() as f32;
+    let words_colour = look::mix(MUTED, look::green(), 0.45);
+    let bright = Color::Rgb(255, 255, 255);
+    // Off the end for a while between one time and the next.
+    let at = ms.map(|ms| (ms / 45.0) % (long + 22.0) - 4.0);
+    let letter = |(i, c): (usize, char)| {
+        let near = at.map_or(0.0, |at| (1.0 - (i as f32 - at).abs() / 4.0).max(0.0));
+        let colour = look::mix(words_colour, bright, near);
+        Span::styled(c.to_string(), Style::new().fg(colour).bold())
     };
-    let line = || Span::styled("─", quiet());
-    let mut start = vec![line()];
-    start.extend(keys(left));
-    start.push(Span::raw(" "));
-    let mut end = keys(right);
-    end.extend([Span::raw(" "), line()]);
-    (Line::from(start), Line::from(end))
+    words.chars().enumerate().map(letter).collect()
 }
 
-fn quiet() -> Style {
-    Style::new().fg(look::quiet())
-}
+/// How often what's with ElevenLabs is looked at.
+const WATCHES: Duration = Duration::from_secs(2);
+/// How often the clipboard is looked at: every other time the cursor shows or
+/// goes, which is when the page is drawn again. It's a bit under a second so as
+/// not to miss one that comes a moment early.
+const LOOKS: Duration = Duration::from_millis(900);
+
+/// A copied link's button flashes twice, and then stays lit.
+const FLASHES: Duration = Duration::from_millis(1400);
+/// How long a link is there before Enter starts it: time to see what it is.
+const SEEN: Duration = Duration::from_millis(700);
+const LEFT_ALONE: Duration = Duration::from_secs(600);
+
+/// Lines under the box, at least, for a gap over it.
+const ROOMY: usize = 8;
+
+/// As many as this are listed before there's a name over them.
+const FEW: usize = 5;
+
+const NO_LINK: &str = "There's no link Transclip can use on this Mac's clipboard. If you copied \
+     it on your iPhone, give it a moment and press Return again, or paste it.";
 
 /// The row that's chosen: green and bold.
 fn picked() -> Style {
     Style::new().fg(green()).add_modifier(Modifier::BOLD)
-}
-
-/// A slim green bar at the left of the row that's chosen.
-fn marker(chosen: bool) -> Span<'static> {
-    if chosen {
-        Span::styled("▌", Style::new().fg(green()))
-    } else {
-        Span::raw(" ")
-    }
-}
-
-/// Recent as columns, two columns in from the box's left edge (room for the
-/// marker) and one in from its right. A title takes the same width in every
-/// row, so each "…" is in the same place, with a gap before the numbers.
-struct Table {
-    /// How wide it is, from the marker's gap to the end of the dates.
-    span: usize,
-    /// How wide each title is.
-    title: usize,
-    /// How wide the words and the date columns are, if words are shown.
-    words: Option<usize>,
-    date: usize,
-}
-
-/// Between the titles and what's on the right of them, and between columns.
-const GUTTER: usize = 3;
-
-impl Table {
-    fn new(rows: &[Listed], when: &[String], width: usize) -> Table {
-        let wide = textwrap::core::display_width;
-        let span = width.saturating_sub(3);
-        let date = when
-            .iter()
-            .map(|w| wide(w))
-            .chain([wide("DATE")])
-            .max()
-            .unwrap_or(0);
-        let words = rows
-            .iter()
-            .map(|r| wide(&text::thousands(r.words)))
-            .chain([wide("WORDS")])
-            .max()
-            .unwrap_or(0);
-        // A narrow screen leaves out how many words, as it always has.
-        let words = (width >= 45).then_some(words);
-        let right = date + words.map_or(0, |w| w + GUTTER);
-        let title = span.saturating_sub(2 + GUTTER + right);
-        Table {
-            span,
-            title,
-            words,
-            date,
-        }
-    }
-
-    /// "Recent", and a line from it to the end.
-    fn recent(&self) -> Line<'static> {
-        let word = "Recent";
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("─ ", quiet()),
-            Span::styled(word, look::text()),
-            Span::raw(" "),
-            Span::styled(
-                "─".repeat(self.span.saturating_sub(word.len() + 3)),
-                quiet(),
-            ),
-        ])
-    }
-
-    /// The names of the columns, faint.
-    fn names(&self) -> Line<'static> {
-        let names = format!(
-            "    {}{}",
-            fit("NAME OF VIDEO", self.title),
-            self.right("WORDS", "DATE")
-        );
-        Line::styled(names, Style::new().fg(look::faint()))
-    }
-
-    /// What's on the right of a row: how many words and when.
-    fn right(&self, words: &str, date: &str) -> String {
-        let gap = " ".repeat(GUTTER);
-        let date = format!("{date:>w$}", w = self.date);
-        match self.words {
-            Some(w) => format!("{gap}{words:<w$}{gap}{date}"),
-            None => format!("{gap}{date}"),
-        }
-    }
-
-    fn row(
-        &self,
-        r: &Listed,
-        when: &str,
-        icons: Icons,
-        chosen: bool,
-        copies: usize,
-    ) -> Line<'static> {
-        let style = if chosen { picked() } else { look::text() };
-        let mark = icons.site_mark(&r.site);
-        // Without a mark, where it's from goes after the title, as before.
-        let title = if mark.is_some() {
-            r.title.clone()
-        } else {
-            shown_title(r)
-        };
-        let words = match r.words {
-            1 => "1".to_string(),
-            n => text::thousands(n),
-        };
-        // A small count after the title of a video done more than once.
-        let chip = (copies > 1).then(|| format!(" ×{copies} "));
-        let room = self
-            .title
-            .saturating_sub(chip.as_ref().map_or(0, |c| c.chars().count() + 1));
-        let mut spans = vec![
-            marker(chosen),
-            Span::raw(" "),
-            mark.unwrap_or_else(|| Span::raw(" ")),
-            Span::raw(" "),
-        ];
-        match chip {
-            Some(chip) => {
-                let t = cut(&title, room);
-                let pad = self
-                    .title
-                    .saturating_sub(Span::raw(t.as_str()).width() + chip.chars().count() + 1);
-                spans.extend([
-                    Span::styled(t, style),
-                    Span::raw(" "),
-                    Span::styled(
-                        chip,
-                        look::text()
-                            .bold()
-                            .bg(ratatui::style::Color::Rgb(44, 50, 72)),
-                    ),
-                    Span::styled(" ".repeat(pad) + &self.right(&words, when), style),
-                ]);
-            }
-            None => spans.push(Span::styled(
-                fit(&title, self.title) + &self.right(&words, when),
-                style,
-            )),
-        }
-        let line = Line::from(spans);
-        if chosen {
-            // A soft band right across, behind it.
-            Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|s| s.patch_style(Style::new().bg(look::band())))
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            line
-        }
-    }
-
-    /// The line under the names of the columns: with the pin and its label
-    /// at the left, over pinned ones.
-    fn bar(&self, mark: Option<Span<'static>>, label: &str) -> Line<'static> {
-        let faint = Style::new().fg(look::faint());
-        let mut spans = vec![Span::raw("  ")];
-        let mut used = 0;
-        if let Some(mark) = mark {
-            used += mark.width() + 1;
-            spans.extend([mark.patch_style(faint), Span::raw(" ")]);
-        }
-        if !label.is_empty() {
-            used += Span::raw(label).width() + 1;
-            spans.extend([Span::styled(label.to_string(), faint), Span::raw(" ")]);
-        }
-        spans.push(Span::styled(
-            "─".repeat(self.span.saturating_sub(used)),
-            quiet(),
-        ));
-        Line::from(spans)
-    }
-
-    /// A line right across, in `colour`.
-    fn line(&self, colour: ratatui::style::Color) -> Line<'static> {
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("─".repeat(self.span), Style::new().fg(colour)),
-        ])
-    }
 }
 
 /// Pinned ones past as many as may be pinned (all of them, with pinning
@@ -1080,7 +1257,6 @@ fn folded(mut recent: Recent, most: usize) -> Recent {
     recent
 }
 
-/// "1.4 MB", "820 KB".
 fn size(bytes: u64) -> String {
     if bytes >= 1_000_000 {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
@@ -1089,12 +1265,151 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// "142k", "8,807".
-fn short_number(n: usize) -> String {
-    if n >= 10_000 {
-        format!("{}k", n / 1000)
-    } else {
-        text::thousands(n)
+/// A section's name, and a line from it to the end, or to a key if it has one
+/// and there's room.
+fn section(name: &str, key: Option<look::Hint>, width: usize) -> Line<'static> {
+    let line = Style::new().fg(look::quiet());
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("─ ", line),
+        Span::styled(name.to_string(), look::text()),
+        Span::raw(" "),
+    ];
+    let long = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let left = width.saturating_sub(long(&spans) + 1);
+    let key = key.map(look::key).unwrap_or_default();
+    // One that's in its word has no space of its own before it.
+    let gap = look::in_word().then(|| Span::raw(" "));
+    let used = long(&key) + gap.as_ref().map_or(0, Span::width);
+    match left.checked_sub(used) {
+        Some(left) if left >= 3 && !key.is_empty() => {
+            spans.push(Span::styled("─".repeat(left), line));
+            spans.extend(gap);
+            spans.extend(key);
+        }
+        _ => spans.push(Span::styled("─".repeat(left), line)),
+    }
+    Line::from(spans)
+}
+
+/// A line right across, in `colour`.
+fn rule(colour: ratatui::style::Color, width: usize) -> Line<'static> {
+    let line = "─".repeat(width.saturating_sub(3));
+    Line::styled(format!("  {line}"), Style::new().fg(colour))
+}
+
+/// The line under the names of the columns: with the pin and its label at the
+/// left, over pinned ones.
+fn bar(mark: Option<Span<'static>>, label: &str, width: usize) -> Line<'static> {
+    let faint = Style::new().fg(look::faint());
+    let mut spans = vec![Span::raw("  ")];
+    if let Some(mark) = mark {
+        spans.extend([mark.patch_style(faint), Span::raw(" ")]);
+    }
+    if !label.is_empty() {
+        spans.push(Span::styled(format!("{label} "), faint));
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    let line = "─".repeat(width.saturating_sub(1 + used));
+    spans.push(Span::styled(line, Style::new().fg(look::quiet())));
+    Line::from(spans)
+}
+
+/// A list in columns. A title takes the same width in every row, so each "…"
+/// is in the same place, with a gap before what's on its right.
+struct Table {
+    title: usize,
+    /// How wide the middle column is, if there's one, and the last.
+    middle: Option<usize>,
+    last: usize,
+    names: [&'static str; 2],
+}
+
+/// Between the titles and what's on the right of them, and between columns.
+const GUTTER: usize = 3;
+
+impl Table {
+    fn new(rows: &[&Listed], when: &[String], width: usize) -> Table {
+        let words: Vec<String> = rows.iter().map(|r| text::thousands(r.words)).collect();
+        // A narrow screen leaves out how many words.
+        let words = (width >= 45).then_some(&words[..]);
+        Table::of(words, when, ["WORDS", "DATE"], width)
+    }
+
+    fn of_files(lengths: &[String], width: usize) -> Table {
+        Table::of(None, lengths, ["", "LENGTH"], width)
+    }
+
+    fn of(
+        middle: Option<&[String]>,
+        last: &[String],
+        names: [&'static str; 2],
+        width: usize,
+    ) -> Table {
+        let widest = |all: &[String], name: &str| {
+            let wide = all.iter().map(|w| Span::raw(w.as_str()).width());
+            wide.chain([name.len()]).max().unwrap_or(0)
+        };
+        let last = widest(last, names[1]);
+        let middle = middle.map(|m| widest(m, names[0]));
+        let right = last + middle.map_or(0, |m| m + GUTTER);
+        Table {
+            title: width.saturating_sub(5 + GUTTER + right),
+            middle,
+            last,
+            names,
+        }
+    }
+
+    /// The names of the columns, faint.
+    fn names(&self, title: &str) -> Line<'static> {
+        let right = self.right(self.names[0], self.names[1]);
+        let names = format!("    {}{right}", fit(title, self.title));
+        Line::styled(names, Style::new().fg(look::faint()))
+    }
+
+    fn right(&self, middle: &str, last: &str) -> String {
+        let gap = " ".repeat(GUTTER);
+        let last = format!("{last:>w$}", w = self.last);
+        match self.middle {
+            Some(w) => format!("{gap}{middle:<w$}{gap}{last}"),
+            None => format!("{gap}{last}"),
+        }
+    }
+
+    fn row(
+        &self,
+        mark: Option<Span<'static>>,
+        title: &str,
+        copies: usize,
+        middle: &str,
+        last: &str,
+        chosen: bool,
+    ) -> Line<'static> {
+        let style = if chosen { picked() } else { look::text() };
+        let count = match copies {
+            0 | 1 => String::new(),
+            n => format!(" ×{n}"),
+        };
+        let wide = |s: &str| Span::raw(s).width();
+        let title = fit(title, self.title.saturating_sub(wide(&count)));
+        let words = title.trim_end();
+        let pad = " ".repeat(wide(&title) - wide(words));
+        let mut spans = vec![
+            look::marker(chosen),
+            Span::raw(" "),
+            mark.unwrap_or_else(|| Span::raw(" ")),
+            Span::raw(" "),
+            Span::styled(words.to_string(), style),
+            Span::styled(count, if chosen { style } else { look::soft() }),
+            Span::styled(format!("{pad}{} ", self.right(middle, last)), style),
+        ];
+        if chosen {
+            // A soft band right across, behind it.
+            let band = Style::new().bg(look::band());
+            spans = spans.into_iter().map(|s| s.patch_style(band)).collect();
+        }
+        Line::from(spans)
     }
 }
 
@@ -1205,60 +1520,71 @@ mod tests {
     #[test]
     fn the_home_screen_at_phone_width() {
         let want = [
-            "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from video and audio           ▶   f   ♪  │",
-            "│                                                         │",
+            "╭─ Link   My files ─────── Mon 23rd November 2026  16:02 ─╮",
+            "│                                             ▶   f   ♪   │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │  🔗  Paste a link…  YouTube, Facebook or podcasts  ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
-            "╰─ ⏎  Go   Esc  Quit ──────────────────────── O  Options ─╯",
+            "│                                                         │",
+            "│   Get   ● Transcript   ○ Audio only   ○ Both            │",
+            "╰─ /  History   O  Options   ?  More ───────── Esc  Quit ─╯",
         ];
         assert_eq!(frame(&mut Home::new(), 59, 30), want);
     }
 
-    /// The heading's row, at the phone's width.
-    #[cfg(not(windows))]
-    fn heading_at_phone_width(icons: Icons) -> String {
-        let mut home = Home::new();
-        home.set_settings(Settings {
-            icons,
-            ..Settings::default()
-        });
-        frame(&mut home, 59, 30)[1].clone()
-    }
-
-    #[cfg(not(windows))]
     #[test]
-    fn the_icons_chosen_in_options_end_where_the_box_does() {
-        let row = |gap: usize, icons: &str| format!("│ {HEADING}{}{icons} │", " ".repeat(gap));
-        assert_eq!(heading_at_phone_width(Icons::Off), row(21, ""));
-        assert_eq!(
-            heading_at_phone_width(Icons::Small),
-            row(16, "\u{f05c3} \u{f020c} \u{f0994}")
-        );
-        assert_eq!(
-            heading_at_phone_width(Icons::Spaced),
-            row(13, "\u{f05c3}  \u{f020c}  \u{f0994} ")
-        );
-        assert_eq!(
-            heading_at_phone_width(Icons::Badges),
-            row(10, " ▶   f   ♪ ")
-        );
-    }
-
-    #[test]
-    fn a_narrow_screen_leaves_the_icons_off_but_keeps_the_heading() {
-        for (w, shown, heading) in [
-            (51, true, HEADING),
-            (50, false, HEADING),
-            (38, false, HEADING),
-            (37, false, HEADING_SHORT),
-            (30, false, HEADING_SHORT),
+    fn the_icons_chosen_in_options_are_under_the_time_if_there_is_room() {
+        let shown = |icons: Icons, tab: Tab, width, height| {
+            let mut home = Home::new();
+            home.tab = tab;
+            home.set_settings(Settings {
+                icons,
+                ..Settings::default()
+            });
+            frame(&mut home, width, height)
+        };
+        for (icons, links, files) in [
+            (Icons::Off, "   ", "   "),
+            (
+                Icons::Small,
+                " \u{f05c3} \u{f020c} \u{f0994}",
+                " \u{f0fce} \u{f0ea2}",
+            ),
+            (
+                Icons::Spaced,
+                " \u{f05c3}  \u{f020c}  \u{f0994}",
+                " \u{f0fce}  \u{f0ea2}",
+            ),
+            (Icons::Badges, "  ▶   f   ♪ ", " ▷  ♫"),
         ] {
-            let rows = frame(&mut Home::new(), w, 30);
-            assert!(rows[1].contains(heading), "{rows:#?}");
-            assert_eq!(rows[1].contains(" f "), shown, "{rows:#?}");
+            for (tab, marks) in [(Tab::Link, links), (Tab::Files, files)] {
+                let rows = shown(icons, tab, 59, 30);
+                assert!(
+                    rows[0].ends_with(" Mon 23rd November 2026  16:02 ─╮"),
+                    "{}",
+                    rows[0]
+                );
+                assert!(rows[1].ends_with(&format!("{marks}  │")), "{}", rows[1]);
+                assert!(rows[2].contains('╭'));
+            }
         }
+        // A short screen has no row for them.
+        assert!(shown(Icons::Badges, Tab::Link, 59, 9)[1].contains('╭'));
+    }
+
+    /// As much of it as there's room for, after the tabs.
+    #[test]
+    fn the_time_is_at_the_top_right_and_shorter_on_a_narrow_screen() {
+        let top = |width| frame(&mut Home::new(), width, 30)[0].clone();
+        for (width, time) in [
+            (100, " Mon 23rd November 2026  16:02 ─╮"),
+            (45, "─ Mon 23 Nov  16:02 ─╮"),
+            (35, "─ 16:02 ─╮"),
+        ] {
+            assert!(top(width).ends_with(time), "{}", top(width));
+            assert!(top(width).contains("My files"));
+        }
+        assert!(!top(24).contains("16:02") && top(24).contains("My files"));
     }
 
     #[test]
@@ -1297,84 +1623,248 @@ mod tests {
         assert_eq!((act, home.field.text()), (Act::Nothing, "open"));
     }
 
+    /// Another / there searches it. H does the same, as it always has.
     #[test]
-    fn h_opens_history_on_its_list_while_the_box_is_empty() {
-        for c in ['h', 'H'] {
+    fn slash_opens_history_on_its_list_while_the_box_is_empty() {
+        for c in ['/', 'h', 'H'] {
             let mut home = Home::new();
             home.show_recent(five());
-            let h = press(KeyCode::Char(c));
-            assert_eq!(home.take(h.clone(), &mut nothing_behind), Act::HistoryList);
+            let key = press(KeyCode::Char(c));
+            assert_eq!(
+                home.take(key.clone(), &mut nothing_behind),
+                Act::HistoryList
+            );
             // In Recent too.
             frame(&mut home, 59, 30);
             home.key(&KeyCode::Down.into());
-            assert_eq!(home.take(h.clone(), &mut nothing_behind), Act::HistoryList);
+            assert_eq!(
+                home.take(key.clone(), &mut nothing_behind),
+                Act::HistoryList
+            );
             // With something in the box, it goes in there.
             let mut home = with("https://youtu.be/");
-            home.take(h, &mut nothing_behind);
+            home.take(key, &mut nothing_behind);
             assert_eq!(home.field.text(), format!("https://youtu.be/{c}"));
         }
-        // / still goes to the search.
-        let slash = press(KeyCode::Char('/'));
-        assert_eq!(Home::new().take(slash, &mut nothing_behind), Act::History);
     }
 
     #[test]
-    fn history_is_offered_beside_options_when_there_is_one_and_room() {
+    fn enter_on_an_empty_box_pastes_the_copied_link_and_the_next_starts_it() {
+        let enter = || press(KeyCode::Enter);
+        let link = "https://youtu.be/jNQXAC9IVRw";
+        let mut home = Home::new();
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::CopiedLink);
+        home.note("Getting the copied link…");
+        home.fill_in(Some(link.into()));
+        assert_eq!((home.field.text(), &home.under), (link, &Under::Nothing));
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Go);
+        // Nothing to use: it says so, and Enter looks again.
+        let mut home = Home::new();
+        home.fill_in(None);
+        assert!(frame(&mut home, 59, 40).join("").contains("no link"));
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::CopiedLink);
+        // In Recent it still opens the one chosen.
         let mut home = Home::new();
         home.show_recent(five());
-        let edge = |home: &mut Home, w| frame(home, w, 30).last().unwrap().clone();
-        assert!(edge(&mut home, 100).contains("H  History   O  Options"));
-        // On a phone they're closer together, and Overview says so too.
-        let phone = frame(&mut home, 59, 40).join("\n");
-        assert!(phone.contains("H  History  O  Options"), "{phone}");
-        assert!(
-            phone.contains("H for History, / to search all your transcripts"),
-            "{phone}"
-        );
-        // At every width the other keys are all there, and so is Options
-        // wherever it was before (Enter is a word on Windows, so wider).
-        let more = ENTER.chars().count() as u16 - 1;
-        for w in 30..=100 {
-            let edge = edge(&mut home, w + more);
-            assert!(edge.ends_with('╯') || w < 35, "{edge}");
-            for word in ["Go", "Recent", "Quit"] {
-                assert!(edge.contains(word) || w < 35, "{w}: {edge}");
-            }
-            assert_eq!(edge.contains("History"), w >= 53, "{w}: {edge}");
-            assert_eq!(edge.contains("Options"), w >= 48, "{w}: {edge}");
+        frame(&mut home, 59, 30);
+        home.key(&KeyCode::Down.into());
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Open(0));
+    }
+
+    /// A link waiting, with Options as given.
+    fn waiting(copied: Copied, one_press: bool, link: &str) -> Home {
+        let mut home = Home::new();
+        home.set_settings(Settings {
+            auto_fill: true,
+            copied,
+            one_press,
+            ..Settings::default()
+        });
+        home.offer(Some(link.into()));
+        home
+    }
+
+    const A: &str = "https://youtu.be/jNQXAC9IVRw";
+    const B: &str = "https://youtu.be/aaaaaaaaaaa";
+
+    #[test]
+    fn enter_pastes_a_waiting_link_and_the_next_starts_it() {
+        let enter = || press(KeyCode::Enter);
+        for (copied, says) in [
+            (Copied::Button, format!("{ENTER} Paste ")),
+            (Copied::Pulse, "Paste a link".into()),
+            (Copied::Edge, "Paste a link".into()),
+            (
+                Copied::Sweep,
+                format!("Link copied. Press {ENTER} to paste"),
+            ),
+            (Copied::Flashes, format!("{ENTER} Paste ")),
+        ] {
+            // Turning on "Start in one press" is only for the Paste button.
+            let one_press = copied != Copied::Button;
+            let mut home = waiting(copied, one_press, A);
+            let shown = frame(&mut home, 59, 30).join("\n");
+            assert!(shown.contains(&says) && !shown.contains(A), "{shown}");
+            assert_eq!(home.take(enter(), &mut nothing_behind), Act::Nothing);
+            assert_eq!(home.field.text(), A);
+            let shown = frame(&mut home, 59, 30).join("\n");
+            assert!(shown.contains(&format!("{ENTER} Go │")), "{shown}");
+            assert_eq!(home.take(enter(), &mut nothing_behind), Act::Go);
         }
-        // Not once H would go in the box.
-        let mut typed = with("https://youtu.be/");
-        typed.show_recent(five());
-        assert!(!edge(&mut typed, 100).contains("History"));
-        // With none kept there's nothing to open.
-        assert!(!edge(&mut Home::new(), 100).contains("History"));
     }
 
     #[test]
-    fn options_is_offered_only_while_o_would_open_it() {
-        let edge = |home: &mut Home| frame(home, 59, 30).last().unwrap().clone();
-        assert!(edge(&mut Home::new()).contains("O  Options"));
-        assert!(!edge(&mut with("https://youtu.be/")).contains("Options"));
-        // Not where there's no room for it beside the other keys (Enter is a
-        // word on Windows, so they're wider there).
-        let keys = keys_on_edge(&[(ENTER, "Go"), ("Esc", "Quit")]).width();
-        let room = (keys + on_edge(&[OPTIONS]).width() + 3) as u16;
-        let edge = |w| frame(&mut Home::new(), w, 30).last().unwrap().clone();
-        assert!(edge(room).contains("Options"));
-        assert!(!edge(room - 1).contains("Options"));
+    fn one_press_pastes_and_starts_it_if_that_is_chosen_and_the_button_says_so() {
+        let mut home = waiting(Copied::Button, true, A);
+        let shown = frame(&mut home, 59, 30).join("\n");
+        assert!(shown.contains(&format!("{ENTER} Paste & go")), "{shown}");
+        assert_eq!(
+            home.take(press(KeyCode::Enter), &mut nothing_behind),
+            Act::Go
+        );
+        assert_eq!(home.field.text(), A);
+        assert_eq!(home.go(), Asked::Link(A.into()));
+        // Off, it does nothing by itself.
+        let mut off = waiting(Copied::Button, true, A).settings;
+        assert!(off.starts_in_one());
+        off.auto_fill = false;
+        assert!(!off.starts_in_one());
+    }
+
+    #[test]
+    fn a_link_that_is_shown_starts_once_it_can_be_seen() {
+        let enter = || press(KeyCode::Enter);
+        let seen = |home: &mut Home| home.offer.as_mut().unwrap().1 -= SEEN;
+        let mut home = waiting(Copied::Link, false, A);
+        assert!(frame(&mut home, 59, 30).join("").contains(A) && home.field.is_empty());
+        // Pressed just as it came: it's put in, not started.
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Nothing);
+        assert_eq!(home.field.text(), A);
+        let mut home = waiting(Copied::Link, false, A);
+        seen(&mut home);
+        // The same one again changes nothing; another starts afresh.
+        home.offer(Some(A.into()));
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Go);
+        let mut home = waiting(Copied::Link, false, A);
+        seen(&mut home);
+        home.offer(Some(B.into()));
+        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Nothing);
+    }
+
+    #[test]
+    fn a_link_that_was_started_is_not_offered_again() {
+        let mut home = waiting(Copied::Button, false, A);
+        home.take(press(KeyCode::Enter), &mut nothing_behind);
+        home.go();
+        home.clear();
+        home.offer(Some(A.into()));
+        assert_eq!(home.offer, None);
+        // Until something else has been copied.
+        home.offer(Some(B.into()));
+        assert!(home.offer.is_some());
+        home.offer(None);
+        assert_eq!(home.offer, None);
+        home.offer(Some(A.into()));
+        assert!(home.offer.is_some());
+    }
+
+    #[test]
+    fn the_key_says_go_only_with_a_link_it_can_start() {
+        let shown = |words: &str| frame(&mut with(words), 59, 30).join("\n");
+        let go = format!("{ENTER} Go │");
+        assert!(shown(A).contains(&go), "{}", shown(A));
+        for no in ["", "hello", "https://example.com/a"] {
+            assert!(!shown(no).contains(&go), "{}", shown(no));
+        }
+    }
+
+    #[test]
+    fn a_waiting_link_never_makes_the_box_wider_and_stops_moving_when_left() {
+        let long_ago = Instant::now().checked_sub(LEFT_ALONE);
+        for copied in Copied::ALL {
+            for one_press in [false, true] {
+                let mut home = waiting(copied, one_press, A);
+                for width in 6..120 {
+                    for line in home.the_box(width, Some(true)) {
+                        assert_eq!(line.width(), width, "{copied:?} {width}: {line}");
+                    }
+                }
+                assert!(home.moving());
+                let Some(long_ago) = long_ago else { continue };
+                home.pressed = long_ago;
+                home.offer.as_mut().unwrap().1 = long_ago;
+                assert!(!home.moving());
+                assert_eq!(home.the_box(59, Some(true))[1].width(), 59);
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_link_never_gets_in_the_way_of_typing_or_other_keys() {
+        let offered = || {
+            let mut home = Home::new();
+            home.offer(Some("https://youtu.be/jNQXAC9IVRw".into()));
+            home
+        };
+        for (key, does) in [
+            ('h', Act::HistoryList),
+            ('o', Act::Options),
+            ('/', Act::HistoryList),
+        ] {
+            let act = offered().take(press(KeyCode::Char(key)), &mut nothing_behind);
+            assert_eq!(act, does);
+        }
+        assert_eq!(
+            offered().take(press(KeyCode::Esc), &mut nothing_behind),
+            Act::Quit
+        );
+        let mut home = offered();
+        keys(&mut home, "you");
+        assert_eq!(home.field.text(), "you");
+        assert!(!frame(&mut home, 59, 30).join("").contains("jNQXAC9IVRw"));
+        let mut home = offered();
+        home.take(
+            Event::Paste("https://youtu.be/bbbbbbbbbbb".into()),
+            &mut nothing_behind,
+        );
+        assert_eq!(home.field.text(), "https://youtu.be/bbbbbbbbbbb");
+        // Off, it isn't looked for, and one that was there goes.
+        let mut home = offered();
+        home.set_settings(Settings::default());
+        home.look_for_a_link();
+        assert!(home.offer.is_none() && home.looking.is_none());
+    }
+
+    #[test]
+    fn as_many_keys_are_said_as_there_is_room_for_and_the_way_out_always() {
+        let edge = |home: &mut Home, w| frame(home, w, 30).last().unwrap().clone();
+        let mut home = Home::new();
+        home.show_recent(five());
+        let all = edge(&mut home, 59);
+        for word in ["History", "Options", "More", "Quit"] {
+            assert!(all.contains(word), "{word}: {all}");
+        }
+        for w in 28..=100 {
+            let edge = edge(&mut home, w);
+            assert!(edge.ends_with('╯') && edge.contains("Quit"), "{edge}");
+            assert_eq!(edge.contains("More"), w >= 51, "{w}: {edge}");
+            assert_eq!(edge.contains("Options"), w >= 41, "{w}: {edge}");
+            assert!(edge.contains("History"), "{w}: {edge}");
+        }
+        // Not once they'd go in the box.
+        for word in ["History", "Options", "More"] {
+            assert!(!edge(&mut with("https://youtu.be/"), 100).contains(word));
+        }
     }
 
     #[test]
     fn the_home_screen_fits_its_contents_at_any_width() {
-        for w in [100, 59, 45, 30] {
+        for w in [100, 59, 45, 30, 22] {
             let rows = frame(&mut Home::new(), w, 30);
-            assert_eq!(rows.len(), 7, "{rows:#?}");
-            for want in ["TRANSCLIP", HEADING, "Paste a link", "Go", "Quit"] {
-                assert!(
-                    rows.iter().any(|r| r.contains(want)) || w < 45,
-                    "missing {want:?} in:\n{rows:#?}"
-                );
+            assert_eq!(rows.len(), 8, "{rows:#?}");
+            for want in ["Link", "Paste a link", "● ", "Both"] {
+                let there = rows.iter().any(|r| r.contains(want));
+                assert!(there || w < 30, "missing {want:?} in:\n{rows:#?}");
             }
         }
     }
@@ -1392,15 +1882,16 @@ mod tests {
         let mut home = with("https://www.youtube.com/results?search_query=a");
         home.answer("That's a hashtag page, not a video.");
         let want = [
-            "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from video and audio           ▶   f   ♪  │",
-            "│                                                         │",
+            "╭─ Link   My files ─────── Mon 23rd November 2026  16:02 ─╮",
+            "│                                             ▶   f   ♪   │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │ https://www.youtube.com/results?search_query=a    ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
             "│                                                         │",
             "│ ✗ That's a hashtag page, not a video.                   │",
-            "╰─ ⏎  Go   Esc  Quit ─────────────────────────────────────╯",
+            "│                                                         │",
+            "│   Get   ● Transcript   ○ Audio only   ○ Both            │",
+            "╰───────────────────────────────────────────── Esc  Quit ─╯",
         ];
         assert_eq!(frame(&mut home, 59, 30), want);
         // All on one line where there's room for it.
@@ -1429,7 +1920,7 @@ mod tests {
         let rows = frame(&mut home, 59, 30);
         let at = rows.iter().position(|r| r.contains("✗")).unwrap();
         assert_eq!(rows[at..at + 3], want);
-        assert!(rows[at + 3].contains("Quit"), "{rows:#?}");
+        assert!(rows[at + 4].contains("Get   ●"), "{rows:#?}");
     }
 
     #[test]
@@ -1508,7 +1999,6 @@ mod tests {
     fn enter_goes_only_with_something_in_the_box() {
         let enter = || press(KeyCode::Enter);
         let mut home = Home::new();
-        assert_eq!(home.take(enter(), &mut nothing_behind), Act::Nothing);
         keys(&mut home, "  ");
         assert_eq!(home.take(enter(), &mut nothing_behind), Act::Nothing);
         let mut home = with("https://youtu.be/abc123XYZ_0");
@@ -1679,6 +2169,7 @@ mod tests {
                     words: *words,
                     when: at(when),
                     site: crate::platform::Site::Known(crate::platform::Platform::YouTube),
+                    own: None,
                 })
                 .collect(),
             count: 142,
@@ -1707,16 +2198,17 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn recent_is_under_the_box_in_columns() {
+    fn recent_is_under_the_box_with_the_day_of_each() {
         let mut home = Home::new();
         home.show_recent(five());
         let want = [
-            "╭─ TRANSCLIP ─────────────────────────────────────────────╮",
-            "│ Get the words from video and audio           ▶   f   ♪  │",
-            "│                                                         │",
+            "╭─ Link   My files ─────── Mon 23rd November 2026  16:02 ─╮",
+            "│                                             ▶   f   ♪   │",
             "│ ╭─────────────────────────────────────────────────────╮ │",
             "│ │  🔗  Paste a link…  YouTube, Facebook or podcasts  ⏎ │ │",
             "│ ╰─────────────────────────────────────────────────────╯ │",
+            "│                                                         │",
+            "│   Get   ● Transcript   ○ Audio only   ○ Both            │",
             "│                                                         │",
             "│   ─ Recent ───────────────────────────────────────────  │",
             "│     NAME OF VIDEO                       WORDS     DATE  │",
@@ -1731,29 +2223,20 @@ mod tests {
             "│                                                         │",
             "│   ▶ Arches: the oldest trick in the …   355     14 Nov  │",
             "│   ────────────────────────────────────────────────────  │",
-            "│   › All 142 transcripts in History                      │",
-            "╰─ ⏎  Go  ↓  Recent  Esc  Quit ── H  History  O  Options ─╯",
+            "╰─ /  History   O  Options   ?  More ───────── Esc  Quit ─╯",
         ];
-        assert_eq!(frame(&mut home, 59, 30), want);
-        // Every title takes the same width: each "…" is in the same place.
-        let ends: Vec<usize> = want
-            .iter()
-            .filter(|r| is_transcript(r))
-            .filter_map(|r| r.chars().position(|c| c == '…'))
-            .collect();
-        assert!(
-            ends.len() > 1 && ends.iter().all(|e| *e == ends[0]),
-            "{ends:?}"
-        );
-        // With no older dates, the titles have the room those would take.
-        home.show_recent(recent(&[(
-            "How bridges hold themselves up",
-            2277,
-            "2026-11-23 15:02",
-        )]));
-        let all = frame(&mut home, 59, 30).join("\n");
-        let row = "│   ▶ How bridges hold themselves up       2,277   today  │";
-        assert!(all.contains(row), "{all}");
+        assert_eq!(frame(&mut home, 59, 23), want);
+        // With room for them, how much there is altogether is at the bottom.
+        home.recent.words = 219_676;
+        home.recent.bytes = 2_500_000;
+        home.recent.last = home.recent.rows.first().map(|r| r.when);
+        let tall = frame(&mut home, 59, 36);
+        let said = [
+            "│   ─ Overview ─────────────────────────────────────────  │",
+            "│     Transcripts  142         Words     219,676          │",
+            "│     Storage      2.5 MB      Last one  today 15:02      │",
+        ];
+        assert_eq!(tall[tall.len() - 4..tall.len() - 1], said, "{tall:#?}");
         // What's said about the last thing pasted comes first.
         home.answer("That video is private.");
         let rows = frame(&mut home, 59, 30);
@@ -1761,11 +2244,10 @@ mod tests {
         assert!(at("That video is private.") < at("Recent"));
     }
 
-    /// Pinned ones on top, under the pin and its label on the grey bar, a
-    /// faint line, then the rest; a video done more than once says so; and
-    /// with room, Overview at the bottom.
+    /// Pinned ones on top under their label, then the rest; and one done more
+    /// than once says so.
     #[test]
-    fn pinned_ones_sit_on_top_and_overview_at_the_bottom() {
+    fn pinned_ones_sit_on_top() {
         let mut home = Home::new();
         let mut recent = five();
         let mut pinned = recent.rows[4].clone();
@@ -1773,8 +2255,6 @@ mod tests {
         pinned.title = "Kept for later".into();
         recent.pinned = vec![pinned];
         recent.copies.insert(10, 3);
-        recent.words = 10_757;
-        recent.bytes = 1_400_000;
         home.show_recent(recent);
         home.set_settings(Settings {
             pin_label: "Later".into(),
@@ -1786,26 +2266,15 @@ mod tests {
                 .position(|r| r.contains(words))
                 .unwrap_or_else(|| panic!("no {words}: {rows:#?}"))
         };
-        assert!(rows[at("Later")].contains("Later ───"), "{rows:#?}");
-        assert!(at("NAME OF VIDEO") < at("Later"));
+        assert!(at("Recent") < at("Later"));
         assert!(at("Later") < at("Kept for later"));
         assert!(at("Kept for later") < at("How bridges"));
-        let between = &rows[at("Kept for later") + 1];
-        assert!(between.contains("────"), "{rows:#?}");
-        assert!(rows[at("How bridges")].contains("×3"), "{rows:#?}");
+        assert!(
+            rows[at("How bridges")].contains("themselves up ×3 "),
+            "{rows:#?}"
+        );
         assert!(!rows[at("Google's Neon")].contains('×'), "{rows:#?}");
-        assert!(at("All 142") < at("─ Overview ─"));
-        let stats = &rows[at("Transcripts ")];
-        assert!(stats.contains("142") && stats.contains("10,757"), "{stats}");
-        assert!(rows[at("Storage")].contains("1.4 MB"), "{rows:#?}");
-        assert!(at("to search all your transcripts") > at("Storage"));
 
-        // P pins the one chosen; with pinning off, it's just a letter.
-        home.take(press(KeyCode::Down), &mut nothing_behind);
-        home.take(press(KeyCode::Down), &mut nothing_behind);
-        let p = home.take(press(KeyCode::Char('P')), &mut nothing_behind);
-        assert_eq!(p, Act::Pin(1));
-        assert!(!home.pinned_at(1) && home.pinned_at(0));
         home.set_settings(Settings {
             pins_most: 0,
             ..Settings::default()
@@ -1813,29 +2282,157 @@ mod tests {
         // It goes back among the rest, where it would be unpinned.
         let rows = frame(&mut home, 59, 50);
         let at = |words: &str| rows.iter().position(|r| r.contains(words));
-        assert_eq!(at("Later ─"), None, "{rows:#?}");
+        assert_eq!(at("Later"), None, "{rows:#?}");
         assert!(at("Kept for later") > at("Arches: the oldest"), "{rows:#?}");
-        assert_ne!(
-            home.take(press(KeyCode::Char('p')), &mut nothing_behind),
-            Act::Pin(0)
-        );
     }
 
     #[test]
-    fn a_short_or_narrow_screen_leaves_out_the_column_names_first() {
+    fn a_short_screen_leaves_out_the_names_of_the_columns_first() {
         let mut home = Home::new();
         home.show_recent(five());
-        let names = |home: &mut Home, w, h| frame(home, w, h).iter().any(|r| r.contains("NAME OF"));
-        assert!(names(&mut home, 59, 30));
-        // Short: Recent, the transcripts and the way to the rest.
-        assert!(!names(&mut home, 59, 14));
-        assert!(
-            frame(&mut home, 59, 14)
-                .iter()
-                .any(|r| r.contains("All 142"))
+        let named = |home: &mut Home, h| frame(home, 59, h).iter().any(|r| r.contains("WORDS"));
+        assert!(named(&mut home, 23));
+        assert!(!named(&mut home, 13));
+        let short = frame(&mut home, 59, 13).join("");
+        assert!(short.contains("─ Recent ─") && short.contains("How bridges"));
+    }
+
+    #[test]
+    fn my_files_lists_their_own_with_how_long_each_is() {
+        let mut home = Home::new();
+        let yours = |title: &str, strand, length| Yours {
+            key: format!("file {title}"),
+            title: title.into(),
+            strand,
+            length,
+        };
+        home.show_recent(Recent {
+            files: vec![
+                yours("Beach day 1", Strand::Video, Some(1360.0)),
+                yours("Walk home", Strand::Audio, None),
+            ],
+            ..five()
+        });
+        home.take(press(KeyCode::Tab), &mut nothing_behind);
+        let rows = frame(&mut home, 59, 30);
+        let at = |words: &str| {
+            let at = rows.iter().position(|r| r.contains(words));
+            at.unwrap_or_else(|| panic!("no {words}: {rows:#?}"))
+        };
+        assert!(rows[0].starts_with("╭─ Link   My files "));
+        assert!(at("Choose files, or drop them here") < at("Recent files"));
+        assert!(rows[at("NAME OF FILE")].ends_with("LENGTH  │"), "{rows:#?}");
+        assert!(rows[at("Beach day 1")].ends_with("22:40  │"), "{rows:#?}");
+        assert!(at("Beach day 1") < at("Walk home"));
+        assert!(!rows.join("").contains("How bridges"));
+        // Enter goes to the page of the one chosen. They're not pinned, or put
+        // in the bin from here.
+        home.take(press(KeyCode::Down), &mut nothing_behind);
+        assert_eq!(
+            home.take(press(KeyCode::Enter), &mut nothing_behind),
+            Act::Open(0)
         );
-        // Narrow: no room for the names without cutting them.
-        assert!(!names(&mut home, 30, 30));
+        for key in [KeyCode::Delete, KeyCode::Char('p')] {
+            assert_eq!(home.take(press(key), &mut nothing_behind), Act::Nothing);
+        }
+        // Back on Link, nothing's chosen.
+        home.take(press(KeyCode::Tab), &mut nothing_behind);
+        assert_eq!(home.chosen, None);
+    }
+
+    #[test]
+    fn what_to_get_is_changed_with_the_arrows_while_the_box_is_empty() {
+        let mut home = Home::new();
+        let press = |home: &mut Home, code| home.take(press(code), &mut nothing_behind);
+        let lit = |home: &mut Home| {
+            let rows = frame(home, 59, 30);
+            let row = rows.iter().find(|r| r.contains("Get  ")).unwrap();
+            row.split('●')
+                .nth(1)
+                .unwrap()
+                .trim()
+                .split("   ")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(lit(&mut home), "Transcript");
+        press(&mut home, KeyCode::Right);
+        assert_eq!(lit(&mut home), "Audio only");
+        press(&mut home, KeyCode::Right);
+        assert_eq!((lit(&mut home).as_str(), home.get()), ("Both", Get::Both));
+        press(&mut home, KeyCode::Left);
+        // With a link in the box, → has nowhere to go from its end but on.
+        home.paste("https://youtu.be/kX3nB9aQ2Zw");
+        assert_eq!(home.go(), Asked::AudioOf(home.field.text().into()));
+        press(&mut home, KeyCode::Left);
+        press(&mut home, KeyCode::Right);
+        assert_eq!(home.get(), Get::Audio);
+        press(&mut home, KeyCode::Right);
+        assert_eq!(home.get(), Get::Both);
+        assert_eq!(home.go(), Asked::Link(home.field.text().into()));
+        // Not for a person's own files, where there's nothing like it to say.
+        home.clear();
+        press(&mut home, KeyCode::Tab);
+        press(&mut home, KeyCode::Right);
+        assert_eq!(home.get(), Get::Both);
+    }
+
+    #[test]
+    fn question_mark_says_what_the_keys_do_and_again_is_the_map() {
+        let mut home = Home::new();
+        home.show_recent(five());
+        let mark = || press(KeyCode::Char('?'));
+        assert_eq!(home.take(mark(), &mut nothing_behind), Act::Nothing);
+        let shown = frame(&mut home, 59, 40).join("\n");
+        for said in [
+            "On this page",
+            "Change between Link and My files",
+            "The bin",
+        ] {
+            assert!(shown.contains(said), "{said}: {shown}");
+        }
+        assert_eq!(home.take(mark(), &mut nothing_behind), Act::Map);
+        // Any other key only puts it away.
+        home.take(mark(), &mut nothing_behind);
+        let o = press(KeyCode::Char('o'));
+        assert_eq!(home.take(o.clone(), &mut nothing_behind), Act::Nothing);
+        assert!(frame(&mut home, 59, 40).join("").contains("Paste a link"));
+        assert_eq!(home.take(o, &mut nothing_behind), Act::Options);
+        for (w, h) in [(12, 5), (30, 9), (59, 24), (120, 60)] {
+            home.help = true;
+            rows(&mut home, w, h);
+        }
+    }
+
+    /// As the keys can be shown instead: under the page, with Esc last.
+    #[cfg(not(windows))]
+    #[test]
+    fn keys_in_their_words_go_under_the_home_screen() {
+        look::set_words(look::Words {
+            in_word: true,
+            ..look::words()
+        });
+        let mut home = Home::new();
+        home.show_recent(five());
+        let shown = rows(&mut home, 59, 30);
+        let last = shown.last().unwrap();
+        assert_eq!(
+            last,
+            " / History    Options    ? More                        Esc "
+        );
+        assert_eq!(shown[shown.len() - 2], format!("╰{}╯", "─".repeat(57)));
+        // With something in the box, where they'd be letters.
+        let shown = rows(&mut with("https://youtu.be/"), 59, 30);
+        let last = shown.last().unwrap();
+        assert!(
+            !last.contains("History") && last.ends_with("Esc "),
+            "{last}"
+        );
+        for (w, h) in [(12, 5), (30, 8), (45, 14), (59, 60), (200, 40)] {
+            let shown = rows(&mut home, w, h);
+            assert!(shown.last().unwrap().contains("Esc"), "{shown:#?}");
+        }
     }
 
     #[test]
@@ -1845,7 +2442,7 @@ mod tests {
         facebook.rows[0].site = crate::platform::Site::Known(crate::platform::Platform::Facebook);
         facebook.rows[0].title = "Stop Saying Lice!".into();
         home.show_recent(facebook);
-        let first = |home: &mut Home| frame(home, 59, 30)[10].clone();
+        let first = |home: &mut Home| frame(home, 59, 30)[11].clone();
         assert!(
             first(&mut home).starts_with("│   f Stop Saying Lice!  "),
             "{}",
@@ -1865,23 +2462,49 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_kept_there_is_no_recent() {
+    fn tab_changes_what_the_box_is_for() {
+        let press = |home: &mut Home, code| home.take(press(code), &mut nothing_behind);
         let mut home = Home::new();
-        home.show_recent(Recent::default());
-        assert_eq!(frame(&mut home, 59, 30).len(), 7);
-        assert_eq!(home.key(&KeyCode::Down.into()), Act::Nothing);
-        assert_eq!(home.chosen, None);
+        let shown = |home: &mut Home| frame(home, 59, 30).join("\n");
+        assert!(shown(&mut home).contains("Paste a link"));
+        press(&mut home, KeyCode::Tab);
+        let files = shown(&mut home);
+        assert!(files.contains("Choose files, or drop them here"), "{files}");
+        assert_eq!(press(&mut home, KeyCode::Enter), Act::Files);
+        // A link there is still a link.
+        home.paste("https://youtu.be/kX3nB9aQ2Zw");
+        assert_eq!(press(&mut home, KeyCode::Enter), Act::Go);
+        assert!(matches!(home.go(), Asked::Link(_)));
+        home.clear();
+        press(&mut home, KeyCode::Tab);
+        assert_eq!(home.tab, Tab::Link);
+        for (key, act) in [('a', Act::Audio), ('V', Act::Videos)] {
+            assert_eq!(press(&mut home, KeyCode::Char(key)), act);
+        }
+        // The map comes back to either of them.
+        for (stop, tab) in [(Stop::MyFiles, Tab::Files), (Stop::Link, Tab::Link)] {
+            home.go_to(stop);
+            assert_eq!(home.tab, tab);
+        }
+        // A file dropped on the window is taken for one, whatever the tab.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Beach day.mp4");
+        std::fs::write(&file, "x").unwrap();
+        home.paste(&format!("'{}'", file.display()));
+        assert_eq!(home.go(), Asked::Files(vec![file]));
+        // On a short or narrow screen it still says which, or leaves it out.
+        for (w, h) in [(30, 30), (59, 9), (12, 4)] {
+            frame(&mut home, w, h);
+        }
     }
 
     #[test]
-    fn one_transcript_is_not_called_all_of_them() {
+    fn with_nothing_kept_there_is_no_recent() {
         let mut home = Home::new();
-        home.show_recent(Recent {
-            count: 1,
-            ..recent(&[("One", 1, "2026-11-23 15:02")])
-        });
-        let all = frame(&mut home, 59, 30).join("\n");
-        assert!(all.contains("› 1 transcript in History"), "{all}");
+        home.show_recent(Recent::default());
+        assert_eq!(frame(&mut home, 59, 30).len(), 8);
+        assert_eq!(home.key(&KeyCode::Down.into()), Act::Nothing);
+        assert_eq!(home.chosen, None);
     }
 
     /// Which row is chosen, if one is: the one with the green marker at its
@@ -1906,13 +2529,13 @@ mod tests {
 
     #[test]
     fn a_taller_screen_never_shows_fewer_transcripts() {
-        for (w, overview) in [30, 45, 59, 100]
+        for (w, spaced) in [30, 45, 59, 100]
             .into_iter()
             .flat_map(|w| [(w, true), (w, false)])
         {
             let mut home = Home::new();
             home.set_settings(Settings {
-                overview,
+                spaced,
                 ..Settings::default()
             });
             home.show_recent(five());
@@ -1926,7 +2549,7 @@ mod tests {
                 );
                 before = home.shown;
             }
-            assert_eq!(before, 5, "{w} {overview}");
+            assert_eq!(before, 5, "{w} {spaced}");
         }
     }
 
@@ -1943,6 +2566,107 @@ mod tests {
         assert_eq!(Span::raw(fit("I ❤\u{fe0f} it", 20).as_str()).width(), 20);
     }
 
+    /// Here a transcript is only opened. It's pinned, or put in the bin, in
+    /// History.
+    #[test]
+    fn nothing_on_the_front_page_pins_deletes_or_clears_a_transcript() {
+        let mut home = Home::new();
+        home.show_recent(five());
+        let shown = frame(&mut home, 59, 30);
+        home.take(press(KeyCode::Down), &mut nothing_behind);
+        for key in [
+            KeyCode::Delete,
+            KeyCode::Backspace,
+            KeyCode::Char('x'),
+            KeyCode::Char('p'),
+            KeyCode::Char('c'),
+            KeyCode::Char('u'),
+            KeyCode::Char('l'),
+        ] {
+            assert_eq!(home.take(press(key), &mut nothing_behind), Act::Nothing);
+            assert_eq!((home.chosen, home.field.text()), (Some(0), ""), "{key:?}");
+        }
+        home.take(press(KeyCode::Up), &mut nothing_behind);
+        assert_eq!(frame(&mut home, 59, 30), shown);
+        for key in ["Clear", "Pin", "Delete", "Library"] {
+            assert!(!shown.join("").contains(key), "{key}");
+        }
+        // B is the bin, but for in the box.
+        let b = || press(KeyCode::Char('b'));
+        assert_eq!(home.take(b(), &mut nothing_behind), Act::Bin);
+        let mut typed = with("https://youtu.be/");
+        assert_eq!(typed.take(b(), &mut nothing_behind), Act::Nothing);
+    }
+
+    /// Only the list of their own files is cleared, and it's said where it is.
+    #[test]
+    fn the_line_to_a_key_stops_short_of_it_however_it_is_shown() {
+        for (in_word, ends) in [(false, "── C  Clear"), (true, "── Clear")] {
+            look::set_words(look::Words {
+                in_word,
+                ..look::words()
+            });
+            let line = section("Recent files", Some(("C", "Clear")), 40);
+            assert!(line.to_string().ends_with(ends), "{line}");
+            assert_eq!(line.width(), 39);
+        }
+    }
+
+    #[test]
+    fn my_files_can_be_cleared_and_put_back() {
+        let mut home = Home::new();
+        let files = vec![Yours {
+            key: "file 1".into(),
+            title: "IMG_6876".into(),
+            strand: Strand::Audio,
+            length: Some(349.0),
+        }];
+        let c = || press(KeyCode::Char('c'));
+        let u = || press(KeyCode::Char('u'));
+        home.show_recent(Recent {
+            files: files.clone(),
+            ..five()
+        });
+        home.take(press(KeyCode::Tab), &mut nothing_behind);
+        let row = |home: &mut Home, words: &str| {
+            let rows = frame(home, 59, 30);
+            rows.iter().find(|r| r.contains(words)).cloned()
+        };
+        let head = row(&mut home, "Recent files").unwrap();
+        assert!(head.ends_with("─ C  Clear  │"), "{head}");
+        // From the box, and from the list.
+        for down in [false, true] {
+            if down {
+                home.take(press(KeyCode::Down), &mut nothing_behind);
+            }
+            assert_eq!(home.take(c(), &mut nothing_behind), Act::Clear);
+        }
+        // Nothing's been cleared yet, so u is only a letter.
+        home.take(press(KeyCode::Up), &mut nothing_behind);
+        assert_eq!(home.take(u(), &mut nothing_behind), Act::Nothing);
+        assert_eq!(home.field.text(), "u");
+        home.clear();
+
+        home.cleared(true);
+        home.show_recent(Recent {
+            cleared: true,
+            ..five()
+        });
+        assert!(row(&mut home, "U puts the list back.").is_some());
+        assert_eq!(row(&mut home, "Recent files"), None);
+        assert_eq!(home.take(u(), &mut nothing_behind), Act::PutBack);
+        home.cleared(false);
+        home.show_recent(Recent { files, ..five() });
+        assert!(row(&mut home, "IMG_6876").is_some());
+        assert!(row(&mut home, "U puts the list back.").is_none());
+        // With none there, or something in the box, c is a letter.
+        home.show_recent(five());
+        home.take(c(), &mut nothing_behind);
+        assert_eq!(home.field.text(), "c");
+        home.take(c(), &mut nothing_behind);
+        assert_eq!(home.field.text(), "cc");
+    }
+
     #[test]
     fn down_goes_into_recent_and_up_comes_back() {
         let mut home = Home::new();
@@ -1953,25 +2677,24 @@ mod tests {
         assert!(bar(&mut home, 59, 30).unwrap().contains("How bridges"));
         assert_eq!(press(&mut home, KeyCode::Enter), Act::Open(0));
         let all = frame(&mut home, 59, 30).join("\n");
-        assert!(all.contains("Open   P  Pin   Esc  Back"), "{all}");
+        assert!(
+            all.contains("Open   ?  More ─") && all.contains("Esc  Back"),
+            "{all}"
+        );
         press(&mut home, KeyCode::Up);
         assert_eq!(bar(&mut home, 59, 30), None);
 
-        // Down to the last, which is all of them, and no further.
+        // Down to the last, and no further.
         for _ in 0..9 {
             press(&mut home, KeyCode::Down);
         }
-        assert!(bar(&mut home, 59, 30).unwrap().contains("All 142"));
-        assert_eq!(press(&mut home, KeyCode::Enter), Act::History);
-        press(&mut home, KeyCode::Up);
+        assert!(bar(&mut home, 59, 30).unwrap().contains("Arches"));
         assert_eq!(press(&mut home, KeyCode::Enter), Act::Open(4));
 
         // Esc goes back a step, and only then quits.
-        for back in [KeyCode::Esc, KeyCode::Backspace] {
-            home.chosen = Some(Chosen::One(3));
-            assert_eq!(press(&mut home, back), Act::Nothing);
-            assert_eq!(home.chosen, None);
-        }
+        home.chosen = Some(3);
+        assert_eq!(press(&mut home, KeyCode::Esc), Act::Nothing);
+        assert_eq!(home.chosen, None);
         assert_eq!(press(&mut home, KeyCode::Esc), Act::Quit);
     }
 
@@ -1985,7 +2708,7 @@ mod tests {
         keys(&mut home, "xyz");
         assert_eq!(at_once(&mut home, "quickly"), Act::Nothing);
         assert_eq!(home.field.text(), "");
-        assert_eq!(home.chosen, Some(Chosen::One(0)));
+        assert_eq!(home.chosen, Some(0));
         let q = home.take(press(KeyCode::Char('q')), &mut nothing_behind);
         assert_eq!(q, Act::Quit);
         let link = "https://youtu.be/abc123XYZ_0";
@@ -1993,7 +2716,7 @@ mod tests {
         assert_eq!((home.field.text(), home.chosen), (link, None));
         // However it arrives.
         home.clear();
-        home.chosen = Some(Chosen::One(2));
+        home.chosen = Some(2);
         at_once(&mut home, link);
         assert_eq!((home.field.text(), home.chosen), (link, None));
         // Esc on the way back leaves what's in the box alone.
@@ -2007,34 +2730,22 @@ mod tests {
         let mut home = Home::new();
         home.show_recent(five());
         frame(&mut home, 59, 30);
-        home.chosen = Some(Chosen::One(3));
+        home.chosen = Some(3);
         home.show_recent(five());
         frame(&mut home, 59, 30);
-        assert_eq!(home.chosen, Some(Chosen::One(3)));
+        assert_eq!(home.chosen, Some(3));
         // One fewer, as when that one was deleted.
         let mut fewer = five();
         fewer.rows.pop();
-        home.chosen = Some(Chosen::One(4));
+        home.chosen = Some(4);
         home.show_recent(fewer);
         frame(&mut home, 59, 30);
-        assert_eq!(home.chosen, Some(Chosen::One(3)));
-        // History stays chosen, however many there are above it.
-        home.chosen = Some(Chosen::History);
-        let mut shown = Vec::new();
-        for h in [12, 30, 11, 40] {
-            frame(&mut home, 59, h);
-            assert_eq!(home.chosen, Some(Chosen::History));
-            shown.push(home.shown);
-            assert!(bar(&mut home, 59, h).unwrap().contains("All 142"));
-            let go = home.take(press(KeyCode::Enter), &mut nothing_behind);
-            assert_eq!(go, Act::History);
-        }
-        assert!(shown[0] < shown[1] && shown[2] < shown[3], "{shown:?}");
+        assert_eq!(home.chosen, Some(3));
         // And one that's still shown stays chosen when there's more room.
-        frame(&mut home, 59, 12);
-        home.chosen = Some(Chosen::One(1));
+        frame(&mut home, 59, 14);
+        home.chosen = Some(1);
         frame(&mut home, 59, 30);
-        assert_eq!(home.chosen, Some(Chosen::One(1)));
+        assert_eq!(home.chosen, Some(1));
         home.show_recent(Recent::default());
         assert_eq!(home.chosen, None);
     }
@@ -2044,7 +2755,7 @@ mod tests {
         let mut home = Home::new();
         home.show_recent(five());
         frame(&mut home, 59, 30);
-        home.chosen = Some(Chosen::One(1));
+        home.chosen = Some(1);
         let mut more = five();
         more.rows.insert(
             0,
@@ -2057,7 +2768,7 @@ mod tests {
         more.rows.pop();
         home.show_recent(more);
         frame(&mut home, 59, 30);
-        assert_eq!(home.chosen, Some(Chosen::One(2)));
+        assert_eq!(home.chosen, Some(2));
         assert!(bar(&mut home, 59, 30).unwrap().contains("Google's Neon"));
         // One that has gone leaves the place it had.
         home.show_recent(Recent {
@@ -2065,7 +2776,7 @@ mod tests {
             ..five()
         });
         frame(&mut home, 59, 30);
-        assert_eq!(home.chosen, Some(Chosen::One(2)));
+        assert_eq!(home.chosen, Some(2));
     }
 
     #[test]
@@ -2073,7 +2784,7 @@ mod tests {
         let mut home = Home::new();
         home.show_recent(five());
         frame(&mut home, 59, 30);
-        home.chosen = Some(Chosen::One(0));
+        home.chosen = Some(0);
         let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let mut behind = Some(ctrl_c);
         let act = home.take(press(KeyCode::Enter), &mut |_| behind.take());
@@ -2100,10 +2811,9 @@ mod tests {
                     // Whatever is shown can be chosen, and no more than that.
                     let ticks = all.iter().filter(|r| is_transcript(r)).count();
                     assert_eq!(home.shown, ticks, "{w}x{h}: {all:#?}");
-                    home.chosen = (ticks > 0).then_some(Chosen::History);
-                    if ticks > 0 {
-                        assert!(bar(&mut home, w, h).unwrap().contains("142"));
-                    }
+                    home.chosen = ticks.checked_sub(1);
+                    assert_eq!(bar(&mut home, w, h).is_some(), ticks > 0);
+                    home.chosen = None;
                 }
             }
         }

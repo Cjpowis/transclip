@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::run::{ENTER, ESC, Run, SETTLE, restored};
+use common::run::{ENTER, ESC, Run, restored};
 use common::{QUICK, files_in};
 use rusqlite::Connection;
 
+const DEL: &str = "\x1b[3~";
 const DOWN: &str = "\x1b[B";
 const UP: &str = "\x1b[A";
 const SLOW: &str = "https://youtu.be/slowvideo__";
@@ -41,6 +42,12 @@ fn kept(run: &Run) -> (i64, i64) {
         count("SELECT count(*) FROM transcripts"),
         count("SELECT count(*) FROM transcript_search WHERE transcript_search MATCH 'hello'"),
     )
+}
+
+fn binned(run: &Run) -> i64 {
+    db(run)
+        .query_row("SELECT count(*) FROM bin", [], |r| r.get(0))
+        .unwrap()
 }
 
 impl Run {
@@ -93,7 +100,7 @@ fn the_first_time_it_asks_and_then_never_again() {
     }
     run.send(DOWN);
     run.send(UP);
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send(ENTER);
     run.home_again();
     run.finish(QUICK);
@@ -108,32 +115,39 @@ fn the_first_time_it_asks_and_then_never_again() {
     run.nothing_left(&[]);
 }
 
+/// From the front page to History, and then to its search.
+fn search(run: &mut Run) {
+    run.send("/");
+    run.shows("Type / to search ");
+    run.send("/");
+    run.shows("Search your transcripts");
+}
+
 #[test]
 fn a_finished_transcript_is_kept_and_opens_again() {
     let mut run = Run::keeping(&[]);
     run.finish(QUICK);
-    run.shows("NAME OF VIDEO");
+    run.shows("Recent ");
     run.shows("A quick video");
-    run.shows("2       today");
-    run.shows("› 1 transcript in History");
+    run.shows("  today ");
     assert_eq!(kept(&run), (1, 1));
 
     // Opened, it says where it came from. YouTube isn't asked again.
     let lookups = run.lookups();
     run.send(DOWN);
-    run.shows("Open   P  Pin   Esc  Back");
+    run.shows("Open   ?  More");
     run.send(ENTER);
     run.shows("From your history: ");
     run.shows("Hello there.");
     run.shows("2 ");
-    run.shows("x  Delete");
+    run.shows("Del  Delete");
     // Back to the same place, and from there to the box.
     run.send(ESC);
-    run.shows("↑↓  Choose");
+    run.shows("Open   ?  More");
     run.send(ENTER);
     run.shows("From your history: ");
     run.send(ESC);
-    run.shows("↑↓  Choose");
+    run.shows("Open   ?  More");
     run.send(ESC);
     run.shows("Esc  Quit");
     assert_eq!(run.lookups(), lookups);
@@ -173,7 +187,7 @@ fn pasting_a_video_you_have_asks_first() {
     run.shows("2  Again, locally with Parakeet");
     run.shows("4  Again, the video's own captions");
     run.send(ESC);
-    run.shows("NAME OF VIDEO");
+    run.shows("Recent ");
     run.shows("https://youtu.be/quickvideo_?si=x");
     assert_eq!(run.lookups(), lookups);
 
@@ -193,7 +207,7 @@ fn pasting_a_video_you_have_asks_first() {
     run.shows("Hello there.");
     run.shows("Esc  Back");
     run.send(ESC);
-    run.shows("All 2 transcripts in History");
+    run.shows(" ×2 ");
     assert_eq!(run.lookups(), lookups + 1);
     assert_eq!(kept(&run), (2, 2));
     // Recent has the video once.
@@ -282,7 +296,7 @@ fn youtubes_own_transcript_and_no_other_is_what_is_got() {
     run.shows("YouTube's automatic transcript (en)");
     run.shows("skipped");
     run.send(ESC);
-    run.shows("All 2 transcripts in History");
+    run.shows(" ×2 ");
 
     run.finish("https://youtu.be/emptyauto__");
     run.go("https://youtu.be/emptyauto__");
@@ -317,7 +331,7 @@ fn choosing_an_older_copy_makes_it_the_one_to_use() {
     run.shows("Hello there.");
     run.shows("Esc  Back");
     run.send(ESC);
-    run.shows("All 2 transcripts in History");
+    run.shows(" ×2 ");
     run.shows("A quick video");
     run.go(QUICK);
     run.shows("You already have 2 of this one:");
@@ -412,12 +426,7 @@ fn options_saves_a_text_file_from_a_link_given_straight_away() {
 fn searching_finds_it_and_opens_it_there() {
     let mut run = Run::keeping(&[]);
     run.finish(QUICK);
-    run.send(DOWN);
-    run.send(DOWN);
-    run.send(ENTER);
-    run.shows("HISTORY");
-    run.shows("1 transcript ");
-    run.shows("Search your transcripts");
+    search(&mut run);
     // Or yesterday, if it's gone midnight since.
     run.until("a day", |_, now| {
         now.contains("Today") || now.contains("Yesterday")
@@ -442,11 +451,11 @@ fn searching_finds_it_and_opens_it_there() {
     run.send(ESC);
     run.shows("Search your transcripts");
     run.send(ESC);
-    run.shows("NAME OF VIDEO");
-    run.shows("↑↓  Choose");
+    run.shows("Type / to search ");
+    run.send(ESC);
+    run.shows("Recent ");
     // q is typing in a search, and Ctrl-C always quits.
-    run.send(ENTER);
-    run.shows("HISTORY");
+    search(&mut run);
     run.send("zq");
     run.shows("No transcripts mention \"zq\"");
     run.send("\x03");
@@ -471,12 +480,12 @@ fn the_first_question_is_not_answered_by_a_stray_key() {
     run.send(ENTER);
     run.shows("Keep a history of your transcripts?");
     run.send(ENTER);
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send(ENTER);
     // On its own, not together with the Enter, but too soon after it.
     std::thread::sleep(Duration::from_millis(150));
     run.send("1");
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.shows("Keep a history of your transcripts?");
     run.send("q");
     assert_eq!(run.ends().0, Some(0));
@@ -492,7 +501,7 @@ fn the_first_question_is_not_answered_by_a_stray_key() {
     // a busy machine can be well after it was sent. Go is only shown once an
     // answer is chosen, so count from when it shows.
     run.shows("⏎  Go");
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send(ENTER);
     run.home_again();
     let said: String = db(&run)
@@ -501,78 +510,128 @@ fn the_first_question_is_not_answered_by_a_stray_key() {
     assert_eq!(said, "on");
 }
 
+/// Del on a transcript, new or opened again, puts it in the bin at once, from
+/// where it can be put back.
 #[test]
-fn deleting_one_asks_and_then_it_is_gone() {
+fn deleting_one_puts_it_in_the_bin() {
     let mut run = Run::keeping(&[]);
-    run.finish(QUICK);
-    run.send(DOWN);
-    run.send(ENTER);
-    run.shows("From your history: ");
-    run.send("x");
-    run.shows("Delete this transcript? It can't be undone. y or n?");
-    run.shows("No, keep it");
-    run.send(ESC);
-    run.shows_no("It can't be undone.");
-    run.shows("From your history: ");
-    assert_eq!(kept(&run), (1, 1));
-    // Text that's pasted as so many keys neither asks nor answers.
-    for pasted in ["and then\rmore and\r", "and"] {
-        run.send(pasted);
-        std::thread::sleep(Duration::from_millis(200));
-        run.shows_no("It can't be undone.");
-    }
-    for pasted in ["so\r", "\rand", "\r\r"] {
-        run.send("x");
-        run.shows("It can't be undone.");
-        run.send(pasted);
-        run.shows_no("It can't be undone.");
-        run.shows("From your history: ");
-    }
-    run.send("x");
-    run.shows("It can't be undone.");
-    run.send("n");
-    run.shows_no("It can't be undone.");
-    assert_eq!(kept(&run), (1, 1));
-    // Esc and Enter together, as a slow link sends them (or Option and
-    // Enter): the Esc was meant, so it's kept.
-    run.send("x");
-    run.shows("It can't be undone.");
-    run.send("\x1b\r");
-    run.shows_no("It can't be undone.");
-    run.shows("From your history: ");
-    assert_eq!(kept(&run), (1, 1));
-    run.send("x");
-    run.shows("It can't be undone.");
-    run.send("y");
-    run.shows("Paste a link");
-    run.shows_no("NAME OF VIDEO");
-    assert_eq!(kept(&run), (0, 0));
-    // So pasting it again just does it.
     run.go(QUICK);
     run.shows("Hello there.");
-    run.send(ESC);
+    run.until("saved", |run, _| kept(run) == (1, 1));
+    // Text that's pasted as so many keys doesn't delete.
+    for pasted in ["x and more\r", "\rx", "xx"] {
+        run.send(pasted);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(kept(&run), (1, 1));
+    }
+    run.send(DEL);
     run.home_again();
+    run.shows("In the bin until ");
+    run.shows_no("Recent ");
+    assert_eq!((kept(&run), binned(&run)), ((0, 0), 1));
 
-    // From the History screen, the last one goes back home.
-    run.send(DOWN);
-    run.send(DOWN);
+    // Back from the bin, as it was.
+    run.send("b");
+    run.shows("1 thing. Each goes for good after 30 days.");
+    run.shows("A quick video");
     run.send(ENTER);
-    run.shows("HISTORY");
+    run.shows("Back in History, as it was.");
+    assert_eq!((kept(&run), binned(&run)), ((1, 1), 0));
+    run.send(ESC);
+    run.shows("Recent ");
+
+    // The Mac's own delete key is Backspace.
+    run.send(DOWN);
     run.send(ENTER);
     run.shows("From your history: ");
-    run.send("x");
-    run.shows("It can't be undone.");
-    run.send("y");
-    run.shows("Paste a link");
-    run.send(ESC);
-    assert_eq!(run.ends().0, Some(0));
-    // x on one that has just been made does nothing.
-    run.begin(&[], &[QUICK]);
-    run.shows("Hello there.");
-    run.send("x");
-    std::thread::sleep(Duration::from_millis(300));
-    run.shows_no("It can't be undone.");
+    run.send("\x7f");
+    run.shows("In the bin until ");
+    assert_eq!((kept(&run), binned(&run)), ((0, 0), 1));
+
+    // Pasted again, it's offered back.
+    run.go(QUICK);
+    run.shows("YOU'VE HAD THIS ONE");
+    run.shows("In the bin since today");
+    run.shows("Avoids the wait for a new transcript");
+    run.send("1");
+    run.shows("From your history: ");
+    assert_eq!((kept(&run), binned(&run)), ((1, 1), 0));
     run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+}
+
+/// Made again: the old one stays in the bin, or goes once there's a new one.
+#[test]
+fn one_in_the_bin_can_be_made_again() {
+    let mut run = Run::keeping(&[]);
+    run.go(QUICK);
+    run.shows("Hello there.");
+    run.until("saved", |run, _| kept(run) == (1, 1));
+    run.send(DEL);
+    run.shows("In the bin until ");
+    run.go(QUICK);
+    run.shows("YOU'VE HAD THIS ONE");
+    run.send("2");
+    run.shows("Hello there.");
+    run.until("saved", |run, _| kept(run) == (1, 1));
+    assert_eq!(binned(&run), 1);
+    run.send(DEL);
+    run.shows("In the bin until ");
+    assert_eq!((kept(&run), binned(&run)), ((0, 0), 2));
+    run.go(QUICK);
+    run.shows("YOU'VE HAD THIS ONE");
+    run.send("3");
+    run.shows("Hello there.");
+    run.until("saved", |run, _| kept(run) == (1, 1));
+    run.until("wiped", |run, _| binned(run) == 0);
+    run.send("q");
+    assert_eq!(run.ends().0, Some(0));
+}
+
+/// What's been in the bin for long enough goes as Transclip opens.
+#[test]
+fn the_bin_is_cleared_on_opening() {
+    let mut run = Run::keeping(&[]);
+    run.finish(QUICK);
+    run.send("/");
+    run.shows("Type / to search ");
+    run.send(DEL);
+    run.shows("In the bin until ");
+    run.send(ESC);
+    run.home_again();
+    run.send(ESC);
+    run.ends();
+    let age = |run: &Run, days: u32| {
+        let ago = format!("-{days} days");
+        let sql = "UPDATE bin SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)";
+        assert_eq!(db(run).execute(sql, [ago]).unwrap(), 1);
+    };
+    for (days, left) in [(28, 1), (31, 0)] {
+        age(&run, days);
+        run.begin(&[], &[]);
+        run.home_again();
+        assert_eq!(binned(&run), left, "{days}");
+        run.send(ESC);
+        run.ends();
+    }
+}
+
+/// As it starts: keys lit in their words under the page, with nothing said
+/// twice.
+#[test]
+fn keys_are_in_their_words_unless_options_says() {
+    let mut run = Run::new();
+    run.keys_beside = false;
+    run.begin(&[], &[]);
+    run.welcome("1");
+    run.go(QUICK);
+    run.shows("Hello there.");
+    run.shows("Copy");
+    run.shows_no("Save");
+    run.shows_no("Quit");
+    run.send(ESC);
+    run.shows("/ History    Options    ? More");
+    run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
 }
 
@@ -580,7 +639,7 @@ fn deleting_one_asks_and_then_it_is_gone() {
 fn nothing_is_kept_after_no_thanks() {
     let mut run = Run::start(&[]);
     run.finish(QUICK);
-    run.shows_no("NAME OF VIDEO");
+    run.shows_no("Recent ");
     run.finish(QUICK);
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
@@ -599,12 +658,12 @@ fn no_thanks_is_kept_to_for_the_run_whatever_happens() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.home_again();
     other.execute_batch("ROLLBACK").unwrap();
     run.finish(QUICK);
-    run.shows_no("NAME OF VIDEO");
+    run.shows_no("Recent ");
     run.send(ESC);
     let (code, written) = run.ends();
     assert_eq!(code, Some(0));
@@ -627,7 +686,7 @@ fn no_thanks_is_written_down_on_leaving_if_it_could_not_be_before() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.home_again();
     other.execute_batch("ROLLBACK").unwrap();
@@ -639,7 +698,7 @@ fn no_thanks_is_written_down_on_leaving_if_it_could_not_be_before() {
     run.begin(&[], &[]);
     run.home_again();
     run.finish(QUICK);
-    run.shows_no("NAME OF VIDEO");
+    run.shows_no("Recent ");
     assert_eq!(kept(&run), (0, 0));
 }
 
@@ -650,7 +709,7 @@ fn no_thanks_that_is_never_written_down_says_so() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.home_again();
     run.send(ESC);
@@ -675,7 +734,7 @@ fn what_was_said_since_is_not_written_over() {
         one.shows("Keep a history of your transcripts?");
         let locked = db(&one);
         locked.execute_batch("BEGIN IMMEDIATE").unwrap();
-        std::thread::sleep(SETTLE);
+        one.listening();
         one.send(first);
         one.home_again();
         locked.execute_batch("ROLLBACK").unwrap();
@@ -710,6 +769,7 @@ fn the_last_answer_is_written_over_one_given_before_it() {
         other.send(ESC);
         other.ends();
         locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+        one.listening();
         one.send(last);
         one.home_again();
         locked.execute_batch("ROLLBACK").unwrap();
@@ -737,7 +797,7 @@ fn ctrl_c_while_it_waits_on_leaving_keeps_what_was_said() {
         run.shows("Keep a history of your transcripts?");
         let other = db(&run);
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        std::thread::sleep(SETTLE);
+        run.listening();
         run.send("2");
         run.home_again();
         run.go(QUICK);
@@ -783,35 +843,30 @@ fn no_thanks_keeps_those_kept_before_if_asked_to() {
     let mut run = kept_before_it_was_asked();
     run.begin(&[], &[]);
     run.shows("Keep a history of your transcripts?");
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.shows("1 transcript was kept before you were asked.");
     run.shows("If you keep it, it stays in History");
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send(ENTER);
     run.home_again();
-    run.shows("NAME OF VIDEO");
+    run.shows("Recent ");
     // A video that's there is just done again, and not kept.
     run.finish(QUICK);
     assert_eq!(kept(&run), (1, 1));
-    run.send(DOWN);
-    run.send(DOWN);
-    run.send(ENTER);
-    run.shows("HISTORY");
+    search(&mut run);
     run.send("hello");
     run.shows("mentions");
     run.send(ENTER);
     run.shows("1 of 1 match");
-    run.send("x");
-    run.shows("It can't be undone.");
-    run.send("y");
+    run.send(DEL);
     run.until("deleted", |run, _| kept(run) == (0, 0));
     run.send("\x03");
     run.ends();
     // "No thanks" stands, and isn't asked again.
     run.begin(&[], &[]);
     run.home_again();
-    run.shows_no("NAME OF VIDEO");
+    run.shows_no("Recent ");
     run.send(ESC);
     run.ends();
 }
@@ -823,14 +878,14 @@ fn no_thanks_deletes_those_kept_before_only_if_asked_to() {
         let mut run = kept_before_it_was_asked();
         run.begin(&[], &[]);
         run.shows("Keep a history of your transcripts?");
-        std::thread::sleep(SETTLE);
+        run.listening();
         run.send("2");
         run.shows("kept before you were asked.");
-        std::thread::sleep(SETTLE);
+        run.listening();
         run.send(leave);
         if leave == "2" {
             run.home_again();
-            run.shows_no("NAME OF VIDEO");
+            run.shows_no("Recent ");
             run.send(ESC);
         }
         assert_eq!(run.ends().0, Some(0), "{leave:?}");
@@ -844,7 +899,7 @@ fn no_thanks_deletes_those_kept_before_only_if_asked_to() {
         run.begin(&[], &[]);
         run.home_again();
         if leave != "2" {
-            run.shows("NAME OF VIDEO");
+            run.shows("Recent ");
         }
         run.send(ESC);
         run.ends();
@@ -860,7 +915,7 @@ fn a_key_pressed_again_or_held_does_not_delete_them() {
         let mut run = kept_before_it_was_asked();
         run.begin(&[], &[]);
         run.shows("Keep a history of your transcripts?");
-        std::thread::sleep(SETTLE);
+        run.listening();
         run.send("2");
         run.shows("kept before you were asked.");
         // Past the half second, as a key held down repeats.
@@ -869,7 +924,7 @@ fn a_key_pressed_again_or_held_does_not_delete_them() {
             run.send(again);
             std::thread::sleep(Duration::from_millis(40));
         }
-        std::thread::sleep(SETTLE);
+        run.listening();
         run.shows("kept before you were asked.");
         assert_eq!(kept(&run), (1, 1), "{again:?}");
         run.send(ESC);
@@ -902,7 +957,7 @@ fn an_answer_is_written_down_before_a_video_is_started() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.home_again();
     // It still can't be, so it's said when it ends.
@@ -933,7 +988,7 @@ fn an_answer_that_cannot_be_written_is_said_if_a_video_is_quit() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("2");
     run.home_again();
     run.go(SLOW);
@@ -956,7 +1011,7 @@ fn one_not_saved_while_the_file_was_busy_is_saved_at_the_end() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("1");
     run.home_again();
     run.finish(QUICK);
@@ -983,7 +1038,7 @@ fn keys_right_behind_enter_are_for_what_it_opens() {
     let mut run = Run::keeping(&[]);
     run.finish(QUICK);
     run.send(DOWN);
-    run.shows("Open   P  Pin   Esc  Back");
+    run.shows("Open   ?  More");
     run.send("\r\x03");
     assert_eq!(run.ends().0, Some(0));
     let opened = |run: &Run| String::from_utf8_lossy(&run.written).contains("From your history: ");
@@ -991,10 +1046,7 @@ fn keys_right_behind_enter_are_for_what_it_opens() {
     let history = |run: &mut Run| {
         run.begin(&[], &[]);
         run.home_again();
-        run.send(DOWN);
-        run.send(DOWN);
-        run.send(ENTER);
-        run.shows("HISTORY");
+        search(run);
     };
     history(&mut run);
     run.send("hello\r\x03");
@@ -1023,33 +1075,34 @@ fn h_opens_history_ready_to_sort() {
     run.finish(QUICK);
     run.shows("O  Options");
     run.send("h");
-    run.shows("HISTORY");
-    run.shows("s  Sort");
+    run.shows("Type / to search 1 transcript ");
     run.send("s");
     run.shows("SORT BY");
     run.send(ESC);
-    run.shows("/  Search");
+    run.shows_no("SORT BY");
     run.send(ESC);
     run.home_again();
-    // From the search, it says where sorting is.
-    run.send("/");
-    run.shows("↓  List and sort");
+    // From the search, there's a way to the list.
+    search(&mut run);
+    run.shows("↓  List");
+    run.send(ESC);
+    run.shows("Type / to search ");
     run.send(ESC);
     run.home_again();
     // A link's first letter is an h too. When the rest of it comes, however
     // late, it's all in the box.
     run.send("h");
-    run.shows("s  Sort");
+    run.shows("Type / to search 1 transcript ");
     run.send("ttps://youtu.be/");
     run.shows("https://youtu.be/");
-    run.shows("TRANSCLIP");
+    run.shows("My files");
     run.send("abc");
     run.shows("https://youtu.be/abc ");
     run.send(ESC);
     run.home_again();
     // Typed by hand.
     run.send("h");
-    run.shows("s  Sort");
+    run.shows("Type / to search 1 transcript ");
     for c in ["t", "t", "p", "s", ":", "/", "/", "x"] {
         run.send(c);
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -1065,17 +1118,15 @@ fn one_deleted_elsewhere_says_so_on_the_home_screen() {
     for from_history in [true, false] {
         let mut run = Run::keeping(&[]);
         run.finish(QUICK);
-        run.send(DOWN);
-        if from_history {
-            run.send(DOWN);
-            run.send(ENTER);
-            run.shows("HISTORY");
-        }
         // History's keys, while its search box has them, or the home screen's.
+        match from_history {
+            true => search(&mut run),
+            false => run.send(DOWN),
+        }
         run.shows(if from_history {
-            "Open   Esc  Back"
+            "Open   ↓  List"
         } else {
-            "Open   P  Pin   Esc  Back"
+            "Open   ?  More"
         });
         db(&run).execute("DELETE FROM transcripts", []).unwrap();
         run.send(ENTER);
@@ -1094,11 +1145,8 @@ fn n_goes_to_the_next_match() {
     run.go("https://youtu.be/twohellos__");
     run.shows("Hello again.");
     run.send(ESC);
-    run.shows("NAME OF VIDEO");
-    run.send(DOWN);
-    run.send(DOWN);
-    run.send(ENTER);
-    run.shows("HISTORY");
+    run.shows("Recent ");
+    search(&mut run);
     run.send("hello");
     run.shows("2 matches");
     run.send(ENTER);
@@ -1188,7 +1236,7 @@ fn a_transcript_that_is_not_saved_is_said_before_anything_smaller() {
     run.shows("Keep a history of your transcripts?");
     let other = db(&run);
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::sleep(SETTLE);
+    run.listening();
     run.send("1");
     run.home_again();
     run.finish(QUICK);
@@ -1231,10 +1279,8 @@ fn opening_one_copies_it_unless_that_is_turned_off() {
         run.shows("From your history: ");
         run.shows(said);
         run.send(ESC);
-        run.shows("↑↓  Choose");
-        run.send(DOWN);
-        run.send(ENTER);
-        run.shows("HISTORY");
+        run.shows("Open   ?  More");
+        search(&mut run);
         run.send("hello");
         run.shows("mentions");
         run.send(ENTER);
@@ -1245,7 +1291,9 @@ fn opening_one_copies_it_unless_that_is_turned_off() {
         run.send(ESC);
         run.shows("Search your transcripts");
         run.send(ESC);
-        run.shows("NAME OF VIDEO");
+        run.shows("Type / to search ");
+        run.send(ESC);
+        run.shows("Recent ");
         run.go(QUICK);
         run.shows(HAVE_IT);
         run.send("1");
@@ -1276,14 +1324,13 @@ fn days_are_this_computers_own() {
         run.zone = Some(zone);
         run.begin(&[], &[]);
         run.home_again();
-        run.shows("NAME OF VIDEO");
-        run.send(DOWN);
-        run.send(DOWN);
-        run.send(ENTER);
-        run.shows("HISTORY");
-        let now = common::screen(&run.written).join("\n");
-        let top = now.lines().next().unwrap();
-        days.push(top.trim_end_matches(['─', '╮', ' ']).to_string());
+        run.go(QUICK);
+        run.shows("Last time: ");
+        let now = common::screen(&run.written).join(" ");
+        let words: Vec<&str> = now.split([' ', '│']).filter(|w| !w.is_empty()).collect();
+        let now = words.join(" ");
+        let day = now.split("Last time: ").nth(1).unwrap();
+        days.push(day.split(" words").next().unwrap().to_string());
         run.send("\x03");
         run.ends();
     }
@@ -1303,7 +1350,7 @@ fn a_video_in_another_language_is_not_put_forward_for_listening() {
     run.shows("English only");
     run.shows("only understands English");
     run.send(ESC);
-    run.shows("NAME OF VIDEO");
+    run.shows("Recent ");
     run.send(ESC);
     run.home_again();
     run.finish(QUICK);
@@ -1557,7 +1604,11 @@ fn deleting_the_model_leaves_the_options_in_a_linked_folder() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
-    std::fs::write(elsewhere.join("options"), "icons = spaced\n").unwrap();
+    std::fs::write(
+        elsewhere.join("options"),
+        "icons = spaced\nkey_hints = beside\n",
+    )
+    .unwrap();
     common::pretend_model(run.home.path());
     let model = folder.join("models");
     assert!(model.exists());
@@ -1566,7 +1617,7 @@ fn deleting_the_model_leaves_the_options_in_a_linked_folder() {
     assert!(!model.exists() && folder.is_symlink());
     assert_eq!(
         std::fs::read_to_string(folder.join("options")).unwrap(),
-        "icons = spaced\n"
+        "icons = spaced\nkey_hints = beside\n"
     );
 }
 
@@ -1574,6 +1625,8 @@ fn deleting_the_model_leaves_the_options_in_a_linked_folder() {
 #[test]
 fn deleting_the_model_leaves_a_linked_folder_it_cannot_see_into() {
     let mut run = Run::new();
+    // Nothing's written in that folder for it.
+    run.keys_beside = false;
     let elsewhere = run.home.path().join("elsewhere");
     let folder = file(&run).parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -1618,4 +1671,39 @@ fn two_at_once_both_keep_theirs() {
     assert_eq!(one.ends().0, Some(0));
     assert_eq!(other.ends().0, Some(0));
     assert_eq!(kept(&other), (2, 2));
+}
+
+/// Esc then Return, pressed quickly over a slow link, come as Alt and Return.
+/// That's going back, so it's yes to nothing: not to a link that's waiting, and
+/// not to deleting everything.
+#[test]
+fn a_return_that_came_with_esc_is_yes_to_nothing() {
+    let both = "\x1b\r";
+    let mut run = Run::keeping(&[]);
+    run.home_again();
+    run.finish(QUICK);
+    let before = run.lookups();
+    run.paste(SLOW);
+    run.shows(SLOW);
+    run.send(both);
+    std::thread::sleep(Duration::from_millis(300));
+    run.shows(SLOW);
+    assert_eq!(run.lookups(), before, "it was started");
+    run.send(&"\x7f".repeat(SLOW.len()));
+    run.home_again();
+
+    run.option("Start again", "Delete all history");
+    run.send(ENTER);
+    run.shows("Yes, go on");
+    run.send(ENTER);
+    run.shows("Type DELETE ALL");
+    run.send("DELETE ALL");
+    run.shows("Delete everything");
+    run.send(both);
+    std::thread::sleep(Duration::from_millis(300));
+    run.shows("Delete everything");
+    run.send(ESC);
+    run.shows_no("Delete everything");
+    run.leave_options();
+    assert_eq!(kept(&run), (1, 1));
 }

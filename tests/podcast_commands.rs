@@ -441,7 +441,7 @@ fn podcasts_opens_the_page_on_a_screen_and_lists_them_otherwise() {
     run.copies = true;
     run.begin(&[], &["podcasts"]);
     run.shows("Remember the podcasts you use?");
-    std::thread::sleep(common::run::SETTLE);
+    run.listening();
     run.send("2");
     run.shows("No podcasts yet.");
     run.send("\x1b");

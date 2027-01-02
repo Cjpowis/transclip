@@ -126,6 +126,9 @@ pub fn finish() {
     remove_registered();
 }
 
+/// How the name of one that's inside another folder starts.
+pub const WORK: &str = ".transclip-";
+
 /// The temporary folder for one video. Deleted when it's dropped, or by
 /// stopping if that comes first.
 pub struct TempFolder(tempfile::TempDir);
@@ -133,6 +136,13 @@ pub struct TempFolder(tempfile::TempDir);
 impl TempFolder {
     pub fn new() -> std::io::Result<TempFolder> {
         let dir = tempfile::Builder::new().prefix("transclip-").tempdir()?;
+        register(dir.path());
+        Ok(TempFolder(dir))
+    }
+
+    /// One inside `folder`, for what's to be moved there without being copied.
+    pub fn in_folder(folder: &Path) -> std::io::Result<TempFolder> {
+        let dir = tempfile::Builder::new().prefix(WORK).tempdir_in(folder)?;
         register(dir.path());
         Ok(TempFolder(dir))
     }
@@ -190,6 +200,32 @@ pub fn stop_programs(force: bool) -> bool {
     running
 }
 
+/// Start a program that isn't to end with this one: `stop_programs` leaves it
+/// alone, and so does the terminal closing, as it's in a session of its own. On
+/// Windows it ends with this one, as all that it starts do.
+pub fn start_apart(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: one call, that's safe to make between fork and exec.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        // Held until it's known, so that it can't be seen and stopped first.
+        let mut programs = programs();
+        let started = command.spawn()?;
+        let pid = started.id() as libc::pid_t;
+        let all = processes().into_iter();
+        programs.others.extend(all.filter(|p| p.pid == pid));
+        Ok(started)
+    }
+    #[cfg(windows)]
+    command.spawn()
+}
+
 /// Windows ends them there and then, with no say in it.
 #[cfg(windows)]
 pub fn stop_programs(_force: bool) -> bool {
@@ -205,7 +241,7 @@ struct Programs {
     /// All those seen that are still running.
     found: Vec<Process>,
     /// Not this program's to stop: started before it, by a shell that then
-    /// became it.
+    /// became it, or started to go on without it (see `start_apart`).
     others: Vec<Process>,
 }
 
@@ -437,10 +473,10 @@ pub fn open_screen() -> std::io::Result<ManuallyDrop<DefaultTerminal>> {
             hook(info);
         }));
         if terminal.is_ok() {
-            // Whether it's dark: only with nothing typed waiting, which the
+            // Whether it's light: only with nothing typed waiting, which the
             // answer would be read past and lost (that's kept for later).
             if !crossterm_poll_now() {
-                crate::look::find_out_if_dark();
+                crate::look::find_out_if_light();
             }
             listen_again();
         } else {
@@ -554,7 +590,11 @@ pub fn on_screen<R>(f: impl FnOnce() -> R) -> R {
 /// Draw on the full screen, keeping a copy of what's drawn for `last_drawn`.
 pub fn draw(terminal: &mut DefaultTerminal, f: impl FnOnce(&mut Frame)) -> std::io::Result<()> {
     on_screen(|| {
-        let drawn = terminal.draw(f)?.buffer.clone();
+        let page = |frame: &mut Frame| {
+            f(frame);
+            crate::look::finish(frame.buffer_mut());
+        };
+        let drawn = terminal.draw(page)?.buffer.clone();
         *DRAWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(drawn);
         Ok(())
     })

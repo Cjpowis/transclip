@@ -8,14 +8,21 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
 
+use crate::library::Kind;
+use crate::look::Strand;
 use crate::platform::{Platform, Site};
 use crate::progress::{self, AMBER, GREEN, MUTED, RESET, TICK};
 use crate::viewer::{Outcome, Under};
 
 /// The site a link is to, by its address. A bare id is YouTube's: yt-dlp
-/// takes one for a link to it.
+/// takes one for a link to it. Anything else is where a person's own file is.
 pub fn site_of(link: &str) -> Site {
-    Site::of_link(link).unwrap_or(Site::Known(Platform::YouTube))
+    Site::of_link(link).unwrap_or_else(|| {
+        match link.is_empty() || crate::links::bare_id(link).is_some() {
+            true => Site::Known(Platform::YouTube),
+            false => Site::Own,
+        }
+    })
 }
 
 /// The three places the words can come from, in the order they're tried.
@@ -35,6 +42,8 @@ pub enum Stage {
     Prepare,
     Load,
     Transcribe,
+    /// In place of those two, when ElevenLabs does it.
+    Online,
     Copy,
 }
 
@@ -55,6 +64,11 @@ impl Stage {
                 "Loaded the speech model",
             ],
             Stage::Transcribe => ["Transcribe", "Transcribing", "Transcribed"],
+            Stage::Online => [
+                "Send to ElevenLabs",
+                "ElevenLabs is transcribing",
+                "Transcribed by ElevenLabs",
+            ],
             Stage::Copy => [
                 "Copy to your clipboard",
                 "Copying to clipboard",
@@ -80,6 +94,30 @@ pub enum StageState {
         detail: String,
     },
     Done(String),
+}
+
+/// One of several things that are made one after another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub strand: Strand,
+    /// "Words of Beach day 1".
+    pub what: String,
+    pub state: JobState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobState {
+    Waiting,
+    Working {
+        /// How far through, when that's known.
+        share: Option<f64>,
+        /// What it's doing, or how long is left.
+        detail: String,
+    },
+    /// "2,104 words".
+    Done(String),
+    /// Why not.
+    Failed(String),
 }
 
 /// Whether the work on one video may carry on.
@@ -108,6 +146,14 @@ pub struct Live {
     pub under: Option<Under>,
     /// Empty until it starts listening on this Mac; then every stage at once.
     pub stages: Vec<(Stage, StageState)>,
+    /// It's not for its words, but to keep its audio or its video.
+    pub keeping: Option<Kind>,
+    /// Several things, in place of one video's stages.
+    pub jobs: Vec<Job>,
+    /// History is off, so the words of those aren't kept.
+    pub loose: bool,
+    /// How many files are being looked at, before anything's made of them.
+    pub reading: usize,
     /// Warnings and notes the screen has no room for, to print when it
     /// closes, as they'd have been printed before.
     pub notes: Vec<String>,
@@ -138,6 +184,10 @@ impl Default for Live {
             ],
             under: None,
             stages: Vec::new(),
+            keeping: None,
+            jobs: Vec::new(),
+            loose: false,
+            reading: 0,
             notes: Vec::new(),
         }
     }
@@ -325,8 +375,43 @@ impl Show<'_> {
         });
     }
 
+    /// Whether it's got as far as this stage of the one that's being made.
+    pub fn began(&self, stage: Stage) -> bool {
+        match self {
+            Show::Live(state) => lock(state)
+                .stages
+                .iter()
+                .any(|(s, state)| *s == stage && *state != StageState::Waiting),
+            Show::Lines(_) => false,
+        }
+    }
+
+    /// How the `n`th of several things is getting on.
+    pub fn job(&self, n: usize, state: JobState) {
+        self.live(|l| {
+            if let Some(job) = l.jobs.get_mut(n) {
+                job.state = state;
+            }
+        });
+    }
+
     fn set(&self, stage: Stage, state: StageState) {
         self.live(|l| {
+            // It's a stage of the one that's being made.
+            let making = l
+                .jobs
+                .iter_mut()
+                .find(|j| matches!(j.state, JobState::Working { .. }));
+            if let (Some(job), StageState::Working { share, detail }) = (making, &state) {
+                let through = matches!(stage, Stage::Model | Stage::Audio | Stage::Transcribe);
+                job.state = JobState::Working {
+                    share: share.filter(|_| through),
+                    detail: match detail.is_empty() {
+                        true => stage.words()[1].to_string(),
+                        false => detail.clone(),
+                    },
+                };
+            }
             if let Some(s) = l.stages.iter_mut().find(|(s, _)| *s == stage) {
                 s.1 = state;
             }
@@ -347,7 +432,7 @@ impl Show<'_> {
                 Stage::Transcribe => self.put(progress::bar(msg.to_string())),
                 Stage::Model => self.note(msg),
                 Stage::Copy => {}
-                Stage::Prepare | Stage::Load => self.busy(msg),
+                Stage::Prepare | Stage::Load | Stage::Online => self.busy(msg),
             }
         }
         self.set(
@@ -398,6 +483,23 @@ impl Show<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_a_persons_own_and_not_youtubes() {
+        for own in [
+            "~/Movies/Beach day.mp4",
+            "/Volumes/Films/a.mov",
+            r"C:\Films\a.mov",
+            "Beach day 1, Beach day 2",
+        ] {
+            assert_eq!(site_of(own), Site::Own, "{own}");
+        }
+        let youtube = Site::Known(Platform::YouTube);
+        for link in ["https://youtu.be/abc123XYZ_0", "abc123XYZ_0", ""] {
+            assert_eq!(site_of(link), youtube, "{link}");
+        }
+        assert_eq!(site_of("https://example.com/a").name(), "example.com");
+    }
 
     #[test]
     fn the_live_screen_follows_the_work() {

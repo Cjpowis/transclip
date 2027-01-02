@@ -1,6 +1,6 @@
 /**
  * Every fact and sentence on the site lives here, taken from Transclip's
- * README and source (transclip 0.7.0). Nothing on the page should claim
+ * README and source (transclip 0.8.0). Nothing on the page should claim
  * more than this file does.
  */
 
@@ -111,13 +111,15 @@ export const REQUIREMENTS =
 
 /** In order: what it can't do, how it behaves, looking after it, creators. */
 export const GOOD_TO_KNOW: string[] = [
-  "Early preview, version 0.7. It doesn't run on Intel Macs, or on Windows or Linux yet. On a macOS older than 13.4 (Ventura), Homebrew won't install it, and macOS won't start it.",
+  "Early preview, version 0.8. It doesn't run on Intel Macs, or on Windows or Linux yet. On a macOS older than 13.4 (Ventura), Homebrew won't install it, and macOS won't start it.",
   "It takes YouTube and Facebook videos and Apple Podcasts episodes. Live streams, playlists, channels and whole shows aren't supported: give it a single video or episode.",
+  "Your own videos and recordings work too, from My files: get a transcript of each, or join several into one. Your files are never moved or changed.",
+  "Nothing needs an account or a key. You can add ElevenLabs, a paid service, with a key of your own. It's online, so it says the price and asks each time before anything is sent.",
   "For a video YouTube says is in another language, Transclip uses YouTube's own transcript. The speech model on your Mac only understands English, so a podcast in another language needs a transcript from its publisher. YouTube often doesn't say, Facebook never does, nor do some podcasts. Transclip then warns you that anything not in English comes out as nonsense.",
   "Options shows which of your podcasts publish transcripts, once you turn on Remember podcasts. It's off until you do, as it's a record of what you listen to.",
   "Say yes to History and you can open a transcript again straight away, search the titles and words, and delete any of them. Your newest are on the home screen, and you can pin the ones you want to keep at the top.",
   "Once you stop one partway (Esc, `q` or `Ctrl-C`), nothing more is copied, printed or saved from it. Your clipboard is left as it was.",
-  "Already have Transclip? `brew upgrade transclip` gets the newest version. Coming from 0.2, also run `transclip --delete-model` to free the 650 MB it downloaded.",
+  "Already have Transclip? `brew upgrade transclip` gets the newest version. Your History carries over, but once 0.8 has opened it, 0.7.4 and older can't. Coming from 0.2, also run `transclip --delete-model` to free the 650 MB it downloaded.",
   "`brew uninstall transclip` removes Transclip and the speech model Homebrew installed. Your History stays; the README says how to delete it too.",
   "Please respect creators' rights when you use transcripts.",
 ]

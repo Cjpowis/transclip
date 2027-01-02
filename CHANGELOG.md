@@ -1,5 +1,119 @@
 # Changelog
 
+## 0.8.0 (2 January 2027)
+
+Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as
+before. Your History carries over, but **once this version has opened it,
+Transclip 0.7.4 and older can't.** To be able to go back, first copy
+`transclip.db` from `~/Library/Application Support/transclip`.
+
+- **Return pastes the link you copied** when the box on the home screen is
+  empty, from the Mac's clipboard. Return again starts it. Over SSH too: if your
+  iPhone is near the Mac, Apple's Universal Clipboard puts what you copy there.
+  It only takes a single link that Transclip can use.
+- **Auto-fill copied links,** in Options: the empty box says when you've copied a
+  link, and Return pastes it. Choose how it shows: a Paste button that pulses, a
+  softer pulse, the box's edge, a light along the words, two flashes, or the link
+  itself. The Paste button can start the link too, in one press. All of this is
+  off until you turn it on, as it looks at the Mac's clipboard every second
+  while the home screen is open and the box is empty. Nothing is kept, only a
+  link Transclip can use counts, and nothing starts by itself.
+- **Return's button says Go** once there's a link in the box that it can start.
+- **Text colour,** in Options: type or paste any colour code, such as `#8FD6BD`,
+  for the text that isn't highlighted, and make it bold if you like. The codes
+  you've used are kept in **Your colours,** to go through with the arrows, add
+  to and delete. Default puts it back as it was.
+- **A bin.** `Del`, or Backspace, which is the delete key on a Mac, deletes a
+  transcript in one press: on the screen it's just finished on, or in History. It
+  goes in the bin, and `B` opens that to put it back as it was, delete it for good
+  or empty the lot. Things stay for 30 days, or as long as you choose in Options:
+  days, months and years together, or until a date, typed or picked from a calendar.
+  This takes the place of the ten seconds there were to undo a delete.
+  - Pasting a video that's in the bin offers it back at once, or a new one.
+  - Deleting all History empties the bin too. Tidying up, and deleting older
+    copies in Options, still delete for good.
+- **A tidier front page.** **Link** and **My files** are at the top, and `Tab` goes
+  between them. Under the box, **Get** says what you want from a link: its words,
+  its audio or both. The day and time are at the top right. Each page says a thing
+  once, and has only the keys that matter: `?` lists the rest, in plain words, and
+  `?` again opens a map of how the pages join up, to go to any of them.
+- **History is where transcripts are looked after,** and the front page only opens
+  them. `/` goes there, and `/` again searches. Pinning and deleting have moved
+  there from Recent. `H` still opens it too.
+- **My files can be cleared:** `C` empties its list of recent files, and `U` puts it
+  back. No files are deleted, and they stay in Audio and Videos.
+- **A library.** In History, `Tab` goes across to **Audio**, **Videos** and the bin.
+  Audio and Videos have what's been kept from links and what's yours. Words, audio
+  and video each have a mark that's the same everywhere: with an icon font, a
+  clapperboard for video and a sound wave for audio.
+- **Keep the audio or the video too.** Choose Audio or Both on the front page, or
+  "Keep the video too" in Options. It asks first about anything over a size you
+  type, such as `750mb`. Videos aren't kept until you say so.
+- **Your own videos and recordings,** one or many at a time. Return on My files
+  opens a list of them, or drop them on the window. Then it's one question at a
+  time:
+  - **Join them into one,** by numbering them in the order you want, or **keep them
+    separate.** Videos join into a video, and recordings into a recording. A mix is
+    always kept separate.
+  - **What do you want?** A video, audio, a transcript: tick any of them. What's
+    joined has a name, which you can change there, or later with `R` on its page,
+    with its files and its folder.
+  - Files that are alike are joined just as they are, in seconds, and nothing is
+    lost. Different ones are made again in one kind, which takes a while for
+    video, and it says about how long.
+  - A joined transcript has each file's name as a heading, and its times run on
+    from one file to the next. It's put together from the files' own transcripts,
+    so it's never paid for twice.
+  - Each thing is kept as soon as it's ready, so stopping loses nothing that's
+    done. Your files are never moved, changed or deleted.
+- **Everything has a place** in `~/Transclip`, or a folder of your own: `Audio` and
+  `Videos` for links, by where they're from, `Joined`, and `From my files`. Each of
+  yours has a folder with its name and when it was made, and its transcript is in
+  there as text, with subtitles (`.srt`) for its video. Options says which of those to
+  save.
+- **When each word is said** is kept with transcripts made by Parakeet or ElevenLabs,
+  so timestamps by sentence are exact, and subtitles can be made. Transcripts from
+  before haven't any.
+- **A page of its own** for each file, link and joined one, with every transcript
+  of it, its audio and video, what it's made from and what it's joined into, each a
+  press away. Return goes there from Audio and Videos, and `I` from a transcript or
+  History. It's also where to transcribe one again or take its audio.
+- **Choose what transcribes** with `M`, or in Options. Parakeet, on your computer,
+  is still what's used. ElevenLabs can be added with a key of your own: over 90
+  languages, speakers told apart and named where it can, and names you want got
+  right. It's online and paid, so it says the price and asks each time before
+  anything is sent, and captions still come first. The key stays in a file only
+  you can read, and **API key** in ElevenLabs settings replaces it or takes it off
+  your computer. For a file of yours, everything ElevenLabs sends back is saved just
+  as it came, beside its transcript.
+- **Keys are lit in their words** (**C**opy), on a row under the page with Esc
+  always at the right and Scroll over the transcript. Key hints, in Options, puts
+  them back beside their words.
+- **Transclip is always dark.** "Colours" has gone from Options. The row that's
+  chosen could be on white when a terminal didn't say in time that it was dark;
+  now it never is, and on a light terminal it's dark behind the page too.
+- **`R` removes a podcast** on its page in Podcast sources, once it has asked.
+- **Options is six pages** of plain questions: Look, Transcribing, When it's done,
+  Copied links, What's kept, and Start again. What the one you're on does is said
+  under a line, and one that would do nothing isn't shown.
+- **Save** isn't among the finished screen's keys when History keeps the
+  transcript anyway. `s` still saves a text file.
+- **What you've paid ElevenLabs for isn't lost when Transclip closes.** Quit, go back
+  or lose your SSH connection once it's sent, and it carries on by itself. The
+  transcript is saved when you next open Transclip, or as you wait on the front page.
+  A Mac doesn't go to sleep by itself meanwhile. If the computer's own connection is
+  cut off it still can't be had back, but Transclip says so before you pay twice.
+- **No stray code at the end of the rain.** In tmux, started by an alias or a
+  launcher, a strip of code showed for a moment where your prompt was about to be.
+  Now that row is left empty until the prompt's there.
+- **The cursor blinks evenly.** Pages were drawn again every quarter or fifth of a
+  second, which didn't fall when the cursor was to show or go, so some blinks were
+  longer than others, most of all in History's search. Now a page waits until its
+  cursor or the clock is to change, and otherwise isn't drawn until a key's pressed.
+- **Esc then Return, pressed quickly over SSH, no longer counts as yes.** The two
+  can arrive as one key, which Options took as Return on pages that delete
+  things, all your History among them. Now it does nothing, on every page.
+
 ## 0.7.4 (1 January 2027)
 
 Needs a Mac with Apple Silicon (M1 or later) and macOS 13.4 or newer, as

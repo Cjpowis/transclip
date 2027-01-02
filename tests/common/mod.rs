@@ -401,6 +401,8 @@ pub fn surroundings(command: &mut Command, bin: &Path, home: &Path, temp: &Path)
         }
     }
     for proxy in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        // Each test's own folder, whatever this run was started with.
+        command.env_remove("TRANSCLIP_FOLDER");
         command.env_remove(proxy);
         command.env_remove(proxy.to_ascii_uppercase());
     }

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::look::{ENTER, MUTED, boxed, capped, fitted, keys_on_edge_to_fit, row};
+use crate::look::{self, ENTER, MUTED, boxed, capped, fitted, keys_on_edge_to_fit, row};
 use crate::{HERE, cleanup, text, typing, viewer};
 
 /// Something it says: a paragraph, or a gap when there are no words.
@@ -44,14 +44,18 @@ pub fn gap() -> Said {
     plain("")
 }
 
+/// What an answer means: how it looks, and the line under it.
+pub struct Means {
+    pub answer: Color,
+    pub words: String,
+    pub colour: Color,
+}
+
 pub struct Question {
     /// The page it's on.
     pub label: &'static str,
     /// The first thing on the page. A short screen leaves it out.
     pub top: Vec<Said>,
-    /// At the right of its first line, if there's room: the icons beside the
-    /// home screen's heading.
-    pub top_right: Vec<Span<'static>>,
     /// A box under that, drawn by whoever it belongs to, the width of the
     /// page. A short screen leaves that out too.
     pub field: Option<Box<dyn Fn(usize) -> Vec<Line<'static>>>>,
@@ -59,6 +63,8 @@ pub struct Question {
     pub asks: Vec<Said>,
     /// The answers, and what's said on the right of each.
     pub answers: Vec<(String, String)>,
+    /// A line under each answer, if there's room, and a colour for both.
+    pub means: Vec<Means>,
     /// Under the answers.
     pub under: Vec<Said>,
     /// The answer that's highlighted, if any. With none, Enter does nothing
@@ -102,7 +108,7 @@ impl Question {
                     let heard = event::poll(Duration::from_millis(500))?;
                     quiet += listening.elapsed();
                     if heard {
-                        let first = event::read()?;
+                        let first = typing::read()?;
                         waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                     }
                     continue;
@@ -123,6 +129,15 @@ impl Question {
                 && !(picks && since < self.settle && !viewer::is_ctrl_c(&k))
                 && let Some(answer) = self.key(&k)
             {
+                // A key that's held down repeats long after it's pressed, so the
+                // first of those looks like an answer. The next shows it isn't.
+                if picks
+                    && !self.settle.is_zero()
+                    && let Some(next) = typing::right_behind(typing::HELD)
+                {
+                    waiting.push_front((next, true));
+                    continue;
+                }
                 return Ok(answer);
             }
         }
@@ -159,7 +174,7 @@ impl Question {
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = capped(f.area());
+        let area = look::above_keys(capped(f.area()));
         let width = area.width.saturating_sub(4).max(10) as usize;
         let room = (area.height as usize).saturating_sub(2);
         let mut lines = self.lines(width, room);
@@ -199,8 +214,37 @@ impl Question {
         };
         let all = [all.as_slice(), way_back].concat();
         let some = [some.as_slice(), way_back].concat();
-        let keys = keys_on_edge_to_fit(&[&all, &some, way_back], area.width);
-        fitted(f, area, boxed(self.label, None).title_bottom(keys), lines);
+        let mut frame = boxed(self.label, None);
+        if look::in_word() {
+            let page = look::fitting(area, lines.len());
+            look::keys_under(f, page, &[(&all, &[]), (&some, &[])]);
+        } else {
+            let keys = keys_on_edge_to_fit(&[&all, &some, way_back], area.width);
+            frame = frame.title_bottom(keys);
+        }
+        fitted(f, area, frame, lines);
+    }
+
+    fn with_what_they_mean(&self, width: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for (i, ((words, _), means)) in self.answers.iter().zip(&self.means).enumerate() {
+            let on = self.chosen == Some(i);
+            let mut style = Style::new().fg(means.answer);
+            if on {
+                style = style.bold();
+            }
+            lines.push(Line::from(vec![
+                look::marker(on),
+                Span::styled(format!(" {}  ", i + 1), look::key_style()),
+                Span::styled(look::cut(words, width.saturating_sub(5)), style),
+            ]));
+            let under = look::cut(&means.words, width.saturating_sub(5));
+            lines.push(Line::styled(
+                format!("     {under}"),
+                Style::new().fg(means.colour),
+            ));
+        }
+        lines
     }
 
     /// As much as there's room for: the answers, then what's asked, what's
@@ -220,18 +264,14 @@ impl Question {
                 row("  ", &words, &right, width, self.chosen == Some(i))
             })
             .collect();
+        let answers = match self.answers.len() * 2 {
+            both if self.means.is_empty() || both > room => answers,
+            _ => self.with_what_they_mean(width),
+        };
         let asks = wrapped(&self.asks, width);
         let under = wrapped(&self.under, width);
         let field = self.field.as_ref().map_or(Vec::new(), |draw| draw(width));
-        let mut top = wrapped(&self.top, width);
-        if let Some(first) = top.first_mut() {
-            let right: usize = self.top_right.iter().map(Span::width).sum();
-            let gap = width.saturating_sub(first.width() + right);
-            if right > 0 && gap >= 2 {
-                first.spans.push(Span::raw(" ".repeat(gap)));
-                first.spans.extend(self.top_right.iter().cloned());
-            }
-        }
+        let top = wrapped(&self.top, width);
         let mut left = room.saturating_sub(answers.len());
         let mut fits = |lines: Vec<Line<'static>>| {
             if lines.len() <= left {
@@ -266,14 +306,103 @@ fn wrapped(said: &[Said], width: usize) -> Vec<Line<'static>> {
 
 /// How long a question about what's kept must have heard no key before an
 /// answer is taken (see `settle`).
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
+
+/// Two answers, each with what it means, about one thing.
+fn either(label: &'static str, about: &str, says: String, answers: [(&str, &str); 2]) -> Question {
+    Question {
+        label,
+        top: Vec::new(),
+        field: None,
+        asks: vec![gap(), bold(about), muted(says), gap()],
+        answers: answers.map(|(a, _)| (a.to_string(), String::new())).into(),
+        means: answers
+            .into_iter()
+            .map(|(_, words)| Means {
+                answer: look::text().fg.unwrap_or(Color::Reset),
+                words: words.into(),
+                colour: MUTED,
+            })
+            .collect(),
+        under: vec![gap()],
+        chosen: Some(0),
+        back: true,
+        drawn: Cell::new((0, usize::MAX)),
+        settle: Duration::ZERO,
+    }
+}
+
+/// Before one that's bigger than Options says to ask about.
+pub fn big(title: &str, size: &str) -> Question {
+    either(
+        "THAT'S A BIG ONE",
+        title,
+        format!("About {size}."),
+        [
+            ("Get it", "Options says when to ask"),
+            ("Leave it", "Nothing is downloaded"),
+        ],
+    )
+}
+
+/// Before anything's sent to ElevenLabs: how long it is, if that's known, and
+/// the price of it. `free`: how to have the words for nothing, if there may be
+/// a way.
+pub fn before_sending(
+    title: &str,
+    long: Option<&str>,
+    price: &str,
+    free: Option<String>,
+    settings: &[String],
+    v2: bool,
+) -> Question {
+    let long = long.map_or(String::new(), |long| format!("{long}, "));
+    let mut asks = vec![
+        gap(),
+        bold(title),
+        plain(format!("{long}{price}. The audio is sent to ElevenLabs.")),
+        gap(),
+    ];
+    if let Some(free) = free {
+        asks.extend([bold(free), gap()]);
+    }
+    asks.push(muted("Your usual settings"));
+    asks.extend(settings.iter().map(|s| plain(s.as_str())));
+    asks.push(gap());
+    Question {
+        label: if v2 {
+            "ELEVENLABS (SCRIBE V2)"
+        } else {
+            "ELEVENLABS (SCRIBE V3)"
+        },
+        top: Vec::new(),
+        field: None,
+        asks,
+        // The price comes first in the answer that pays it. What's asked is left
+        // out of a short screen, but the answer that's highlighted never is.
+        answers: vec![
+            (
+                format!("{}, with these settings", crate::text::capital(price)),
+                String::new(),
+            ),
+            ("Change them for this one".into(), String::new()),
+            ("Change my usual settings".into(), String::new()),
+        ],
+        means: Vec::new(),
+        under: vec![gap()],
+        chosen: Some(0),
+        back: true,
+        drawn: Cell::new((0, usize::MAX)),
+        // It's paid for, so not by a key that was for what came before.
+        settle: SETTLE,
+    }
+}
 
 /// The first time the home screen opens.
 pub fn first_run() -> Question {
     Question {
         label: "TRANSCLIP",
         top: vec![plain("Welcome to Transclip"), gap()],
-        top_right: Vec::new(),
         field: None,
         asks: vec![
             bold("Keep a history of your transcripts?"),
@@ -287,6 +416,7 @@ pub fn first_run() -> Question {
             ("Yes, keep a history".into(), String::new()),
             ("No thanks".into(), String::new()),
         ],
+        means: Vec::new(),
         under: vec![
             gap(),
             // The brief's "You can change this later in Options, and ..." comes
@@ -306,9 +436,8 @@ pub fn first_run() -> Question {
 /// The first time Podcast sources is opened, and until it's answered.
 pub fn remember_podcasts() -> Question {
     Question {
-        label: "PODCAST SOURCES",
+        label: "Podcast sources",
         top: Vec::new(),
-        top_right: Vec::new(),
         field: None,
         asks: vec![
             bold("Remember the podcasts you use?"),
@@ -326,6 +455,7 @@ pub fn remember_podcasts() -> Question {
             ("Yes, remember them".into(), String::new()),
             ("No, don't".into(), String::new()),
         ],
+        means: Vec::new(),
         under: vec![gap(), muted("You can change this in Options.")],
         chosen: None,
         back: true,
@@ -354,7 +484,6 @@ pub fn kept_before(n: usize) -> Question {
     Question {
         label: "TRANSCLIP",
         top: vec![plain("Welcome to Transclip"), gap()],
-        top_right: Vec::new(),
         field: None,
         asks: vec![
             bold(format!("{some} kept before you were asked.")),
@@ -366,6 +495,7 @@ pub fn kept_before(n: usize) -> Question {
             (format!("Keep {them}"), String::new()),
             (format!("Delete {them}"), String::new()),
         ],
+        means: Vec::new(),
         under: vec![gap(), muted(kept)],
         chosen: Some(0),
         back: false,
@@ -597,5 +727,33 @@ pub mod tests {
             ratatui::crossterm::event::KeyModifiers::CONTROL,
         );
         assert_eq!(question.key(&ctrl_c), Some(Answer::Quit));
+    }
+
+    /// Whatever there's room for, what Return would pay is there to be seen.
+    #[test]
+    fn a_price_is_on_the_screen_wherever_return_would_pay_it() {
+        for in_word in [false, true] {
+            look::set_words(look::Words {
+                in_word,
+                ..look::words()
+            });
+            for title in ["Beach day", &"A long name for it ".repeat(6)] {
+                let free = Some("Its captions are free, in about 20 minutes.".to_string());
+                let told = ["Language: it works it out".to_string()];
+                let asked = before_sending(title, Some("14:02"), "about $0.05", free, &told, false);
+                for (w, h) in [24, 30, 45, 59, 100, 200]
+                    .into_iter()
+                    .flat_map(|w| (4..=30).map(move |h| (w, h)))
+                {
+                    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    terminal.draw(|f| asked.draw(f)).unwrap();
+                    let shown = terminal.backend().to_string();
+                    assert!(
+                        shown.to_lowercase().contains("about $0.05"),
+                        "{w}x{h}\n{shown}"
+                    );
+                }
+            }
+        }
     }
 }

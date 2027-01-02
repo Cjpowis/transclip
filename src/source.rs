@@ -2,7 +2,6 @@
 //! can be done about it.
 
 use std::collections::VecDeque;
-use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
@@ -14,9 +13,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::addresses::{self, For, Set, Which};
 use crate::checking::{self, Checking, Closed, Ending, Verdict};
 use crate::dates::{Day, When};
-use crate::look::{
-    self, AMBER, ENTER, LINK, MUTED, RED, banded, boxed, capped, cut, green, marker,
-};
+use crate::look::{self, AMBER, ENTER, MUTED, RED, banded, boxed, capped, cut, green, marker};
 use crate::platform::capitalised;
 use crate::podcasts::{self, Change, Podcast, Podcasts, Source, Whose};
 use crate::progress::{CROSS, TICK};
@@ -24,7 +21,7 @@ use crate::publisher::{self, Looked};
 use crate::sources::{Left, name_of};
 use crate::typing::{self, typed};
 use crate::ytdlp::base_lang;
-use crate::{cleanup, links, text, viewer};
+use crate::{cleanup, field, links, text, viewer};
 
 /// A row that can be chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,18 +34,16 @@ enum Row {
     Use,
     Test,
     Again,
-    Forget,
 }
 
 impl Row {
-    const ALL: [Row; 7] = [
+    const ALL: [Row; 6] = [
         Row::Address,
         Row::Others,
         Row::Earlier,
         Row::Use,
         Row::Test,
         Row::Again,
-        Row::Forget,
     ];
 
     /// The heading above it, if it's the first under one.
@@ -68,7 +63,6 @@ impl Row {
             Row::Use => "Use its transcripts",
             Row::Test => "Test it now",
             Row::Again => "Look for the address again",
-            Row::Forget => "Forget this podcast",
         }
     }
 }
@@ -93,8 +87,8 @@ pub struct Page {
     podcast: Podcast,
     today: Option<Day>,
     chosen: usize,
-    /// Asking whether to forget it.
-    forgetting: bool,
+    /// Asking whether to remove it.
+    removing: bool,
     /// What went wrong.
     problem: Option<String>,
     /// What's to be opened or done, that takes the screen.
@@ -112,7 +106,7 @@ impl Page {
             podcast,
             today,
             chosen: Row::ALL.iter().position(|r| *r == row).unwrap_or(0),
-            forgetting: false,
+            removing: false,
             problem: None,
             doing: None,
         }
@@ -124,8 +118,8 @@ impl Page {
         loop {
             cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
-                if event::poll(Duration::from_millis(250))? {
-                    let first = event::read()?;
+                if event::poll(field::stays_for(None))? {
+                    let first = typing::read()?;
                     waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                 }
                 continue;
@@ -154,14 +148,14 @@ impl Page {
             return Some(Left::Quit);
         }
         self.problem = None;
-        if self.forgetting {
+        if self.removing {
             match k.code {
-                KeyCode::Esc => self.forgetting = false,
+                KeyCode::Esc => self.removing = false,
                 KeyCode::Enter => {
-                    self.forgetting = false;
+                    self.removing = false;
                     match cleanup::deliver(|| podcasts.forget(self.podcast.show)) {
                         Ok(()) => return Some(Left::Done),
-                        Err(e) => self.problem = Some(format!("Couldn't forget it: {e}.")),
+                        Err(e) => self.problem = Some(format!("Couldn't remove it: {e}.")),
                     }
                 }
                 _ => {}
@@ -178,7 +172,7 @@ impl Page {
                 let change = Change::Use(!self.podcast.on);
                 self.change(podcasts, change);
             }
-            (KeyCode::Enter, Row::Forget) => self.forgetting = true,
+            (KeyCode::Char('r' | 'R'), _) if !typing::held(k) => self.removing = true,
             (KeyCode::Enter, row) => self.doing = Some(row),
             _ => {}
         }
@@ -211,7 +205,7 @@ impl Page {
                 self.problem = checked.1;
                 checked.0
             }
-            Row::Use | Row::Forget => Left::Done,
+            Row::Use => Left::Done,
         };
         if let Some(changed) = podcasts.listed(self.podcast.show) {
             self.podcast = changed;
@@ -312,25 +306,28 @@ impl Page {
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = capped(f.area());
-        let (left, esc) = match (self.forgetting, self.row()) {
-            (true, _) => (vec![(ENTER, "Forget it")], ("Esc", "Keep it")),
-            (_, Row::Address) => (vec![("↑↓", "Choose"), (ENTER, "Change")], ("Esc", "Back")),
-            (_, Row::Others | Row::Earlier) => {
-                (vec![("↑↓", "Choose"), (ENTER, "Open")], ("Esc", "Back"))
-            }
-            (_, Row::Use) => (vec![("↑↓", "Choose"), ("←→", "Change")], ("Esc", "Back")),
-            (_, Row::Test) => (vec![("↑↓", "Choose"), (ENTER, "Test")], ("Esc", "Back")),
-            (_, Row::Again) => (vec![("↑↓", "Choose"), (ENTER, "Look")], ("Esc", "Back")),
-            (_, Row::Forget) => (vec![("↑↓", "Choose"), (ENTER, "Forget")], ("Esc", "Back")),
+        let area = look::above_keys(capped(f.area()));
+        let does = match self.row() {
+            Row::Address => (ENTER, "Change"),
+            Row::Others | Row::Earlier => (ENTER, "Open"),
+            Row::Use => ("←→", "Change"),
+            Row::Test => (ENTER, "Test"),
+            Row::Again => (ENTER, "Look"),
         };
-        let frame = look::edges(boxed("PODCAST", None), &left, esc, area.width);
+        let (left, esc) = match self.removing {
+            true => (vec![(ENTER, "Remove it")], ("Esc", "Keep it")),
+            false => (
+                vec![("↑↓", "Choose"), does, ("r", "Remove")],
+                ("Esc", "Back"),
+            ),
+        };
+        let frame = look::edges(f, area, boxed("Podcast", None), &left, esc);
         let inner = frame.inner(area);
         f.render_widget(frame, area);
         let width = inner.width as usize;
         let room = inner.height as usize;
         let (rows, lit) = self.rows(width);
-        let mut above = match self.forgetting {
+        let mut above = match self.removing {
             true => self.asking(width.saturating_sub(4)),
             false => self.about(width.saturating_sub(4)),
         };
@@ -406,7 +403,7 @@ impl Page {
     }
 
     fn asking(&self, width: usize) -> Vec<Line<'static>> {
-        let question = format!("Forget {}?", name_of(&self.podcast));
+        let question = format!("Remove {}?", name_of(&self.podcast));
         let of_yours = |s: &&Source| s.whose == Whose::You;
         let all = || self.podcast.now.iter().chain(&self.podcast.earlier);
         let addresses = match all().filter(of_yours).count() {
@@ -450,7 +447,7 @@ impl Page {
             Row::Others => count(podcast.now.len().saturating_sub(1)),
             Row::Earlier => count(podcast.earlier.len()),
             Row::Use => if podcast.on { "On" } else { "Off" }.into(),
-            Row::Test | Row::Again | Row::Forget => String::new(),
+            Row::Test | Row::Again => String::new(),
         }
     }
 
@@ -475,21 +472,8 @@ impl Page {
                     Span::styled("─".repeat(width.saturating_sub(name.len() + 6)), quiet),
                 ]));
             }
-            if row == Row::Forget {
-                lines.push(Line::default());
-            }
             if chosen {
                 at = lines.len();
-            }
-            if row == Row::Forget {
-                let style = if chosen { lit } else { Style::new().fg(LINK) };
-                let name = format!("› {}", row.name());
-                lines.push(whole(
-                    vec![marker(chosen), Span::raw("  "), Span::styled(name, style)],
-                    chosen,
-                    width,
-                ));
-                continue;
             }
             let room = width.saturating_sub(4 + row.name().len() + 4);
             let value = self.value(row, room);
@@ -566,7 +550,7 @@ fn check(
     let site = which.or(podcast.now.first()).map(site);
     let above = checking::titled(name_of(podcast), site.unwrap_or_default());
     let checking = Checking {
-        label: if test { "TEST" } else { "LOOK AGAIN" },
+        label: if test { "Test" } else { "Look again" },
         above: &above,
         headings: Some(match test {
             true => ("TESTING", "TEST FINISHED"),
@@ -888,7 +872,7 @@ mod tests {
         for (w, h) in [(59, 34), (100, 34), (59, 20)] {
             let shown = shown(&page, w, h);
             for words in [
-                "PODCAST",
+                "Podcast",
                 "Darknet Diaries",
                 "179 of 185 episodes list one",
                 "Passed its checks",
@@ -899,7 +883,7 @@ mod tests {
                 "Use its transcripts",
                 "Test it now",
                 "Look for the address again",
-                "› Forget this podcast",
+                "r  Remove",
                 "Esc  Back",
             ] {
                 assert!(shown.contains(words), "{words}: {shown}");
@@ -1073,17 +1057,18 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_asks_first() {
+    fn removing_it_asks_first() {
         let (_dir, podcasts, mut page) = two();
-        page.key(&KeyCode::End.into(), &podcasts);
-        page.key(&KeyCode::Enter.into(), &podcasts);
+        // From any row, and nothing's done by the key alone.
+        page.key(&KeyCode::Char('r').into(), &podcasts);
+        assert!(podcasts.one(1).is_some());
         let asked = shown(&page, 100, 34);
-        assert!(asked.contains("Forget Darknet Diaries?"), "{asked}");
+        assert!(asked.contains("Remove Darknet Diaries?"), "{asked}");
         assert!(asked.contains("Its addresses go too. Your transcripts stay in History."));
         assert!(asked.contains("Esc  Keep it"));
         assert_eq!(page.key(&KeyCode::Esc.into(), &podcasts), None);
         assert!(podcasts.one(1).is_some());
-        page.key(&KeyCode::Enter.into(), &podcasts);
+        page.key(&KeyCode::Char('R').into(), &podcasts);
         assert_eq!(
             page.key(&KeyCode::Enter.into(), &podcasts),
             Some(Left::Done)
@@ -1094,7 +1079,7 @@ mod tests {
         let mut yours = podcasts.one(2).unwrap();
         yours.now[0].whose = Whose::You;
         let mut page = Page::new(yours.clone(), None);
-        page.forgetting = true;
+        page.removing = true;
         assert!(shown(&page, 100, 34).contains("Its addresses go too, with the one you set."));
         yours.earlier = yours.now.clone();
         page.podcast = yours;

@@ -441,9 +441,11 @@ fn without_remembering_no_file_is_made() {
 
 /// Into Options, to the row called `name`.
 fn to_option(run: &mut Run, name: &str) {
-    run.send("o");
-    run.shows("OPTIONS");
-    down_to(run, name);
+    let group = match name {
+        "Podcast sources" => "Transcribing",
+        _ => "What's kept",
+    };
+    run.option(group, name);
 }
 
 /// The episode's transcript, once it's open, and home again. How it went is on
@@ -456,38 +458,6 @@ fn get_it_and_go_home(run: &mut Run) {
     run.home_again();
 }
 
-/// Out of Options, and what was chosen there is kept. Its preview has the home
-/// screen's words in it, so it has to be gone.
-fn leave_options(run: &mut Run) {
-    run.send("\x1b");
-    run.until("the home screen", |_, now| {
-        now.contains("Paste a link") && !now.contains("─ OPTIONS ─")
-    });
-}
-
-/// The row that's chosen, as it's drawn. (In Options' preview one is too.)
-fn chosen(now: &str) -> String {
-    let rows = now
-        .lines()
-        .filter(|l| l.contains("▌   ") || l.contains("▌  ›"));
-    rows.collect()
-}
-
-/// Down to the row called `name`, waiting for each move to be seen: a busy Mac
-/// can take a while.
-fn down_to(run: &mut Run, name: &str) {
-    run.until("a chosen row", |_, now| !chosen(now).is_empty());
-    for _ in 0..30 {
-        let before = chosen(&now(run));
-        if before.contains(&format!("▌   {name}")) {
-            return;
-        }
-        run.send("\x1b[B");
-        run.until("the next row", |_, now| chosen(now) != before);
-    }
-    panic!("no {name}: {}", now(run));
-}
-
 /// The first time, it asks. Then what's used is there, with a page of its own,
 /// where it can be turned off and forgotten.
 #[test]
@@ -496,19 +466,18 @@ fn podcast_sources_opens_from_options_and_comes_back_there() {
     run.begin(&[], &[]);
     run.welcome("2");
     to_option(&mut run, "Podcast sources");
-    run.shows("Where Transclip looks for transcripts that podcasts publish");
     run.send("\r");
     run.shows("Remember the podcasts you use?");
-    std::thread::sleep(common::run::SETTLE);
+    run.listening();
     run.send("1");
     run.shows("No podcasts yet.");
     run.shows("They'll be listed here as you use them.");
     run.send("\x1b");
-    run.shows("▌   Podcast sources");
-    leave_options(&mut run);
+    run.shows("▌ Podcast sources");
+    run.leave_options();
     get_it_and_go_home(&mut run);
     to_option(&mut run, "Podcast sources");
-    run.shows("1 podcast  ⏎ Open");
+    run.shows("1 podcast");
     run.send("\r");
     run.shows("1 listed");
     run.shows("Harbour Lights Radio");
@@ -516,15 +485,15 @@ fn podcast_sources_opens_from_options_and_comes_back_there() {
     run.shows("1 of 2 episodes list one");
     run.shows("Passed its checks, today");
     // Off means Parakeet, and nobody's asked.
-    down_to(&mut run, "Use its transcripts");
+    run.down_to("Use its transcripts");
     run.send("\x1b[C");
     run.shows("‹  Off  ›");
     let before = asked(&run).len();
-    for back in ["Turned off", "▌   Podcast sources"] {
+    for back in ["Turned off", "▌ Podcast sources"] {
         run.send("\x1b");
         run.shows(back);
     }
-    leave_options(&mut run);
+    run.leave_options();
     common::stand_in(run.bin.path(), "yt-dlp", &slow_audio());
     run.go(LINK);
     run.shows("Downloading audio");
@@ -536,16 +505,16 @@ fn podcast_sources_opens_from_options_and_comes_back_there() {
         run.shows(want);
     }
     assert_eq!(asked(&run).len(), before);
-    leave_options(&mut run);
+    run.send("\x1b");
+    run.home_again();
     // Forgotten, it's as new.
     to_option(&mut run, "Podcast sources");
     run.send("\r");
-    run.shows("PODCAST SOURCES");
+    run.shows("─ Podcast sources");
     run.send("\r");
     run.shows("Use its transcripts");
-    run.send("\x1b[F");
-    run.send("\r");
-    run.shows("Forget Harbour Lights Radio?");
+    run.send("r");
+    run.shows("Remove Harbour Lights Radio?");
     run.send("\r");
     run.shows("No podcasts yet.");
     run.send("\x03");
@@ -654,7 +623,7 @@ fn to_its_page(run: &mut Run, name: &str) {
     run.shows("1 listed");
     run.send("\r");
     run.shows("Use its transcripts");
-    down_to(run, name);
+    run.down_to(name);
 }
 
 #[test]
@@ -752,7 +721,6 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     });
     to_its_page(&mut run, "Feed address");
     let home = run.home.path().to_path_buf();
-    let settle = || std::thread::sleep(common::run::SETTLE);
     let unchanged = (FEED.to_string(), String::new());
     run.send("\r");
     run.shows("Paste the new feed address.");
@@ -770,9 +738,9 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     run.send("\r");
     run.shows("This looks like a different podcast.");
     run.shows("Harbour News");
-    settle();
+    run.listening();
     run.send("\r");
-    settle();
+    run.listening();
     run.shows("e  Edit it   u  Use anyway");
     assert_eq!(order(&home), unchanged);
     run.send("e");
@@ -784,7 +752,7 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     assert!(asked(&run).contains(&MINE.to_string()));
     let to_news = |at: &String| at.starts_with("https://news.site.com");
     assert_eq!(asked(&run).iter().filter(|at| to_news(at)).count(), 1);
-    settle();
+    run.listening();
     run.send("\x1b");
     run.shows("▌   Feed address");
     assert_eq!(order(&home), unchanged);
@@ -802,7 +770,7 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     ] {
         run.shows(want);
     }
-    settle();
+    run.listening();
     run.send("\x1b");
     run.shows("▌   Feed address");
     assert_eq!(order(&home), unchanged);
@@ -811,7 +779,7 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     run.paste(MINE);
     run.send("\r");
     run.shows("This looks like the same podcast.");
-    settle();
+    run.listening();
     run.send("\r");
     run.shows("Set by you, not confirmed");
     let mine = (format!("{MINE}*? {FEED}"), String::new());
@@ -826,21 +794,22 @@ fn an_address_is_changed_only_once_it_is_checked_and_agreed_to() {
     assert_eq!(asked(&run)[before..], [MINE, VTT, FEED, VTT]);
     assert_eq!(order(&home), mine);
     // Apple's alone again, and then yours back, once it's been checked.
-    down_to(&mut run, "Other addresses");
+    run.down_to("Other addresses");
     run.send("\r");
     run.shows("Tried in this order");
     run.send("x");
     run.shows("It's in Earlier addresses, if you want it back.");
     assert_eq!(order(&home), (FEED.to_string(), format!("{MINE}*?")));
     run.send("\x1b");
-    down_to(&mut run, "Earlier addresses");
+    run.shows("─ Podcast ─");
+    run.down_to("Earlier addresses");
     run.send("\r");
     run.shows("mine.site.com/feed?…");
     let before = asked(&run).len();
     run.send("\r");
     run.shows("This looks like the same podcast.");
     assert!(asked(&run)[before..].contains(&MINE.to_string()));
-    settle();
+    run.listening();
     run.send("\r");
     run.shows("It's tried first from now on.");
     assert_eq!(order(&home), mine);
@@ -860,7 +829,6 @@ fn a_podcast_is_added_by_its_link() {
         web.put(MINE, &six("Bare Bones", "bare.site.com"));
     });
     let home = run.home.path().to_path_buf();
-    let settle = || std::thread::sleep(common::run::SETTLE);
     run.begin(&[], &[]);
     run.welcome("2");
     to_option(&mut run, "Podcast sources");
@@ -878,7 +846,7 @@ fn a_podcast_is_added_by_its_link() {
     run.send("\r");
     run.shows("It stays in this list whether or not podcasts are remembered.");
     // Not until it's said yes to.
-    settle();
+    run.listening();
     run.send("\x1b");
     run.shows("No podcasts yet.");
     assert!(!remembered(&home).exists());
@@ -887,7 +855,7 @@ fn a_podcast_is_added_by_its_link() {
     run.paste(LINK);
     run.send("\r");
     run.shows("It stays in this list");
-    settle();
+    run.listening();
     run.send("\r");
     run.shows("1 podcast ");
     run.shows("Harbour Lights Radio");
@@ -907,13 +875,13 @@ fn a_podcast_is_added_by_its_link() {
     run.paste("https://podcasts.apple.com/gb/podcast/id78");
     run.send("\r");
     run.shows("Apple doesn't say where this podcast's feed is.");
-    settle();
+    run.listening();
     run.send("\r");
     run.shows("Paste the new feed address.");
     run.paste(MINE);
     run.send("\r");
     run.shows("This may be the same podcast.");
-    settle();
+    run.listening();
     run.send("\r");
     run.shows("2 podcasts ");
     run.shows("· set by you");
@@ -935,13 +903,12 @@ fn switching_to_apples_is_offered_and_not_done() {
             .unwrap();
     });
     let home = run.home.path().to_path_buf();
-    let settle = || std::thread::sleep(common::run::SETTLE);
     let mine = format!("{MINE}*? {FEED}");
     run.begin(&[], &[]);
     run.welcome("2");
     to_option(&mut run, "Podcast sources");
     run.send("\r");
-    run.shows("PODCAST SOURCES");
+    run.shows("─ Podcast sources");
     run.shows("1 podcast ");
     for key in ["\x1b", "\r"] {
         run.send("\r");
@@ -951,7 +918,7 @@ fn switching_to_apples_is_offered_and_not_done() {
         run.shows("The address you set has stopped answering.");
         run.shows("works, 1 transcript listed");
         assert_eq!(order(&home).0, mine);
-        settle();
+        run.listening();
         run.send(key);
         run.shows("▌   Look for the address again");
         if key == "\x1b" {
@@ -1009,22 +976,29 @@ fn a_no_said_in_options_holds_when_podcast_sources_is_opened() {
     run.begin(&[], &[]);
     run.welcome("2");
     get_it_and_go_home(&mut run);
-    to_option(&mut run, "Remember podcasts");
+    to_option(&mut run, "Remember podcasts I've used");
     run.send("\x1b[C");
     run.shows("Forget the podcast you've used?");
     run.send("\r");
     run.shows("will be forgotten as you leave Options.");
-    // Past Keep history.
-    for row in ["Keep history", "Podcast sources"] {
-        run.send("\x1b[A");
-        run.shows(&format!("▌   {row}"));
-    }
+    // Another of its pages, without leaving it.
+    let across = |run: &mut Run, group: &str, name: &str| {
+        run.send("\x1b");
+        run.shows("─ Options ─");
+        run.send("\x1b[H");
+        run.shows("▌ Look");
+        run.down_to(group);
+        run.send("\r");
+        run.shows(&format!("─ Options  {group} ─"));
+        run.down_to(name);
+    };
+    across(&mut run, "Transcribing", "Podcast sources");
     run.send("\r");
     run.shows("No podcasts yet.");
-    run.shows("Turn on Remember podcasts");
+    run.shows("turn on");
     run.send("\x1b");
-    run.shows("▌   Podcast sources");
-    leave_options(&mut run);
+    run.shows("▌ Podcast sources");
+    run.leave_options();
     let options = |run: &Run| {
         let kept = run.home.path().join(APP).join("options");
         std::fs::read_to_string(kept).unwrap()
@@ -1038,25 +1012,21 @@ fn a_no_said_in_options_holds_when_podcast_sources_is_opened() {
     assert_eq!(left, 0);
     // The last thing said is what counts, on either side of that page: on, off,
     // there and back, and on again.
-    to_option(&mut run, "Remember podcasts");
+    to_option(&mut run, "Remember podcasts I've used");
     run.send("\x1b[C");
-    leave_options(&mut run);
+    run.leave_options();
     assert!(options(&run).contains("remember_podcasts = on"));
-    to_option(&mut run, "Podcast sources");
-    down_to(&mut run, "Remember podcasts");
+    to_option(&mut run, "Remember podcasts I've used");
     run.send("\x1b[C");
-    for row in ["Keep history", "Podcast sources"] {
-        run.send("\x1b[A");
-        run.shows(&format!("▌   {row}"));
-    }
+    across(&mut run, "Transcribing", "Podcast sources");
     run.send("\r");
     run.shows("No podcasts yet.");
     assert!(options(&run).contains("remember_podcasts = off"));
     run.send("\x1b");
-    run.shows("▌   Podcast sources");
-    down_to(&mut run, "Remember podcasts");
+    run.shows("▌ Podcast sources");
+    across(&mut run, "What's kept", "Remember podcasts I've used");
     run.send("\x1b[C");
-    leave_options(&mut run);
+    run.leave_options();
     assert!(
         options(&run).contains("remember_podcasts = on"),
         "{}",
@@ -1070,13 +1040,13 @@ fn a_no_said_in_options_holds_when_podcast_sources_is_opened() {
 #[test]
 fn podcasts_are_remembered_and_forgotten_from_options() {
     const RIGHT: &str = "\x1b[C";
-    let to_it = |run: &mut Run| to_option(run, "Remember podcasts");
+    let to_it = |run: &mut Run| to_option(run, "Remember podcasts I've used");
     let mut run = on_screen(publish_a_good_one);
     run.begin(&[], &[]);
     run.welcome("1");
     to_it(&mut run);
     run.send(RIGHT);
-    leave_options(&mut run);
+    run.leave_options();
     get_it_and_go_home(&mut run);
     let file = remembered(run.home.path());
     let kept = |sql: &str| -> i64 {
@@ -1090,8 +1060,7 @@ fn podcasts_are_remembered_and_forgotten_from_options() {
     run.shows("Forget the podcast you've used?");
     run.send("\x1b");
     run.shows("Keep a list of the podcasts you use");
-    run.send("\x1b");
-    run.home_again();
+    run.leave_options();
     assert_eq!(kept("SELECT count(*) FROM podcasts"), 1);
     to_it(&mut run);
     run.send(RIGHT);
@@ -1099,7 +1068,7 @@ fn podcasts_are_remembered_and_forgotten_from_options() {
     run.shows("Forget the podcast you've used?");
     run.send("\r");
     run.shows("will be forgotten as you leave Options.");
-    run.send("\x1b");
+    run.leave_options();
     run.shows("Forgot 1 podcast.");
     assert_eq!(kept("SELECT count(*) FROM podcasts"), 0);
     assert_eq!(kept("SELECT count(*) FROM addresses"), 0);
@@ -1133,10 +1102,9 @@ fn a_no_said_in_one_transclip_is_heard_in_another() {
     std::fs::remove_file(remembered(run.home.path())).unwrap();
     // Another episode, and another setting changed.
     get_it_and_go_home(&mut run);
-    run.send("o");
-    run.shows("OPTIONS");
+    run.option("Look", "Space between them");
     run.send("\x1b[C");
-    leave_options(&mut run);
+    run.leave_options();
     let options = std::fs::read_to_string(app.join("options")).unwrap();
     assert!(options.contains("space_between = off"), "{options}");
     assert!(options.contains("remember_podcasts = off"), "{options}");
@@ -1156,13 +1124,16 @@ fn a_no_that_cannot_be_kept_is_said_and_stands() {
     run.begin(&[], &[]);
     run.welcome("2");
     get_it_and_go_home(&mut run);
-    to_option(&mut run, "Remember podcasts");
+    to_option(&mut run, "Remember podcasts I've used");
     let options = run.home.path().join(APP).join("options");
     let before = std::fs::read(&options).unwrap();
     std::fs::write(&options, [&before[..], b"\nodd = \xff\n"].concat()).unwrap();
     run.send("\x1b[C");
     run.shows("Forget the podcast you've used?");
     run.send("\r");
+    run.shows("will be forgotten as you leave Options.");
+    run.send("\x1b");
+    run.shows("Colours, icons, keys");
     run.send("\x1b");
     run.shows("Couldn't keep that for next time");
     run.shows("Forgot 1 podcast.");
@@ -1738,7 +1709,8 @@ fn one_opened_from_history_says_it_is_not_in_english() {
     run.ends();
 }
 
-/// Kept as captions are, which every Transclip with a History can read.
+/// Kept as captions are, with nothing in the file that's only for podcasts:
+/// its version is the one that brought when each word is said.
 #[test]
 fn it_is_kept_and_can_be_done_again_either_way() {
     let mut run = on_screen(publish_a_good_one);
@@ -1765,7 +1737,7 @@ fn it_is_kept_and_can_be_done_again_either_way() {
             Some("en".into()),
             Some("en".into()),
             String::new(),
-            1
+            3
         )
     );
 

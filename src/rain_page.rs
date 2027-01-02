@@ -2,7 +2,6 @@
 //! be changed, and profiles of them with names. It can be played from here.
 
 use std::collections::VecDeque;
-use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
@@ -12,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::field::{Edit, Field, Look};
+use crate::field::{self, Edit, Field, Look};
 use crate::look::{self, AMBER, ENTER, MUTED, boxed, capped, cut, green};
 use crate::options::{banded, heading, picked};
 use crate::rain::{Dial, Dials, Rain};
@@ -83,8 +82,12 @@ impl Page<'_> {
         loop {
             cleanup::draw(terminal, |f| self.draw(f))?;
             let Some((event, alone)) = waiting.pop_front() else {
-                if event::poll(Duration::from_millis(250))? {
-                    let first = event::read()?;
+                let typing = match &self.step {
+                    Some(Step::Name { field, .. }) => Some(field),
+                    _ => None,
+                };
+                if event::poll(field::stays_for(typing))? {
+                    let first = typing::read()?;
                     waiting.extend(typing::arrived_alone(first, &mut typing::right_behind));
                 }
                 continue;
@@ -252,7 +255,7 @@ impl Page<'_> {
     }
 
     fn draw(&self, f: &mut Frame) {
-        let area = capped(f.area());
+        let area = look::above_keys(capped(f.area()));
         let choose = ("↑↓", "Choose");
         let (left, right): (Vec<_>, _) = match (&self.step, self.chosen) {
             (Some(Step::Name { .. }), _) => (vec![(ENTER, "Save")], ("Esc", "Cancel")),
@@ -273,7 +276,7 @@ impl Page<'_> {
                 (keys, ("Esc", "Done"))
             }
         };
-        let frame = look::edges(boxed("RAIN ON EXIT", None), &left, right, area.width);
+        let frame = look::edges(f, area, boxed("Rain on exit", None), &left, right);
         let inner = frame.inner(area);
         f.render_widget(frame, area);
         let width = inner.width as usize;
@@ -386,10 +389,10 @@ impl Page<'_> {
                 let look = Look {
                     label: "",
                     placeholder: "Type a name…",
-                    mark: None,
-                    hint: "",
                     key: None,
                     focus: Some(field.blink()),
+                    glow: crate::field::Glow::default(),
+                    ..Look::default()
                 };
                 lines.extend(field.lines(width, &look));
                 let replaces = !renaming && self.rain.has(field.text());

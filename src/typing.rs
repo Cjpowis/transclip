@@ -2,6 +2,7 @@
 //! whole. On Windows, and in terminals that don't, it arrives as a run of key
 //! presses, each right behind the last, with its line breaks as Enter.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -31,6 +32,28 @@ fn soon(after: char) -> Duration {
 pub fn held(k: &KeyEvent) -> bool {
     k.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The next event. Every page reads its keys here: see `meant`.
+#[expect(clippy::disallowed_methods, reason = "this is what's used instead")]
+pub fn read() -> std::io::Result<Event> {
+    event::read().map(meant)
+}
+
+/// Esc then Return, as a slow link delivers them together, is Alt and Return.
+/// That was going back, and Return is yes to a good many things, so it's made a
+/// key that does nothing. It's still a key: what waits for a second press of
+/// one, with nothing in between, waits no more.
+fn meant(event: Event) -> Event {
+    match event {
+        Event::Key(k) if k.code == KeyCode::Enter && k.modifiers.contains(KeyModifiers::ALT) => {
+            Event::Key(KeyEvent {
+                code: KeyCode::Null,
+                ..k
+            })
+        }
+        event => event,
+    }
 }
 
 /// What a key press types, with Enter as a line break; None for other keys.
@@ -91,6 +114,59 @@ impl Run {
     }
 }
 
+/// How soon after a key another shows that it's being held down, or was pressed
+/// by mistake. The first repeat can come long after the press (over half a
+/// second), but each after it is this close.
+pub const HELD: Duration = Duration::from_millis(200);
+
+/// When a key was last pressed, for one that does something that can't be put
+/// right, or not easily.
+#[derive(Default)]
+pub struct Last(Option<Instant>);
+
+impl Last {
+    /// Two presses closer together than this can be one key held down: its first
+    /// repeat takes over half a second to come.
+    pub const ONE_PRESS: Duration = Duration::from_millis(700);
+
+    /// It's pressed now. Whether the last time was less than `gap` ago.
+    pub fn within(&mut self, gap: Duration) -> bool {
+        let last = self.0.replace(Instant::now());
+        last.is_some_and(|at| at.elapsed() < gap)
+    }
+
+    /// As if it had been pressed that much sooner.
+    #[cfg(test)]
+    pub fn sooner(&mut self, by: Duration) {
+        self.0 = self.0.map(|at| at.checked_sub(by).unwrap());
+    }
+}
+
+thread_local! {
+    static LAST_KEY: Cell<Option<(KeyCode, Instant)>> = const { Cell::new(None) };
+}
+
+/// What's said when a key that deletes is held down.
+pub const LET_GO: &str = "Let go, then again for the next.";
+
+/// Whether this is the key before it, still held down. Asked of each key on the
+/// pages where one deletes, as what's chosen by then is something else. It's the
+/// same for all of them, as deleting can lead from one to another.
+pub fn repeats(k: &KeyEvent) -> bool {
+    let last = LAST_KEY.replace(Some((k.code, Instant::now())));
+    last.is_some_and(|(code, at)| code == k.code && at.elapsed() < Last::ONE_PRESS)
+}
+
+/// As if the last key had been pressed that much sooner.
+#[cfg(test)]
+pub fn pressed_sooner(by: Duration) {
+    LAST_KEY.set(
+        LAST_KEY
+            .get()
+            .map(|(code, at)| (code, at.checked_sub(by).unwrap())),
+    );
+}
+
 /// The key press or paste that follows within `time`, if one does. The mouse
 /// moving, and keys being let go, don't count.
 pub fn right_behind(time: Duration) -> Option<Event> {
@@ -100,7 +176,7 @@ pub fn right_behind(time: Duration) -> Option<Event> {
         if !event::poll(left).ok()? {
             return None;
         }
-        match event::read().ok()? {
+        match read().ok()? {
             Event::Key(k) if k.kind != KeyEventKind::Press => {}
             event @ (Event::Key(_) | Event::Paste(_)) => return Some(event),
             _ => {}
@@ -175,6 +251,40 @@ mod tests {
         events.extend(then.map(|code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE))));
         let first = events.pop_front().unwrap();
         arrived(first, &mut |_| events.pop_front())
+    }
+
+    /// The first repeat of a key takes about half a second to come, and then
+    /// they're quick.
+    #[test]
+    fn a_key_held_down_is_told_from_one_pressed_again() {
+        let key = |code: KeyCode| repeats(&code.into());
+        assert!(!key(KeyCode::Delete));
+        for later in [500, 90, 30] {
+            pressed_sooner(Duration::from_millis(later));
+            assert!(key(KeyCode::Delete), "{later}");
+        }
+        pressed_sooner(Last::ONE_PRESS);
+        assert!(!key(KeyCode::Delete));
+        // With another in between, or if it's another, it was let go.
+        assert!(!key(KeyCode::Down) && !key(KeyCode::Delete));
+        assert!(!key(KeyCode::Backspace));
+    }
+
+    /// Only Return: Alt and Backspace is a way to take out what's typed.
+    #[test]
+    fn a_return_that_came_with_esc_is_no_key() {
+        let key = |code, held| Event::Key(KeyEvent::new(code, held));
+        let (alt, none) = (KeyModifiers::ALT, KeyModifiers::NONE);
+        assert_eq!(meant(key(KeyCode::Enter, alt)), key(KeyCode::Null, alt));
+        for same in [
+            key(KeyCode::Enter, none),
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            key(KeyCode::Backspace, alt),
+            key(KeyCode::Char('b'), alt),
+            Event::Paste("\r".into()),
+        ] {
+            assert_eq!(meant(same.clone()), same);
+        }
     }
 
     #[test]

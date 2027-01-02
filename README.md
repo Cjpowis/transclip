@@ -4,7 +4,7 @@ Get the full transcript of a YouTube or Facebook video, or an Apple Podcasts
 episode, onto your clipboard, ready to paste into ChatGPT, your notes, or
 anywhere else.
 
-**Early preview, version 0.7.** For Macs with Apple Silicon (M1 or later) and
+**Early preview, version 0.8.** For Macs with Apple Silicon (M1 or later) and
 macOS 13.4 or newer. Free and open source.
 
 ## What it runs on
@@ -38,8 +38,9 @@ macOS 13.4 or newer. Free and open source.
    NVIDIA's speech model (about 650 MB), so it's ready for the first video
    that needs it.
 
-Already have Transclip? `brew upgrade transclip` gets 0.7. Coming from 0.2,
-also run `transclip --delete-model` to free the 650 MB it downloaded.
+Already have Transclip? `brew upgrade transclip` gets 0.8. Your History carries
+over, but once 0.8 has opened it, 0.7.4 and older can't. Coming from 0.2, also run
+`transclip --delete-model` to free the 650 MB it downloaded.
 
 ## Use
 
@@ -51,11 +52,17 @@ For a podcast, open the episode in Apple Podcasts, share it and copy its link.
 A link to a whole show doesn't say which episode you want, so Transclip asks
 for the episode's own.
 
+Copied the link already? On a Mac, press Return with the box empty: Transclip
+pastes it from the Mac's clipboard, and Return again starts it. That works over
+SSH from an iPhone too, if it's near the Mac and Apple's Universal Clipboard is
+on. It only takes a single link it can use. With "Auto-fill copied links" on in
+Options, the box says so when there's a link to paste, in the way you choose.
+
 You watch it work on one screen: it looks the video up, tries each place the
 words can come from, and shows which one it used. The transcript is copied to
-your clipboard straight away and shown below. Press `c` to copy it again, `s`
-to save it as a text file in Downloads, `q` to quit. Esc goes back to the box
-for the next video. While one is being worked on, Esc stops it and goes back,
+your clipboard straight away and shown below. Press `c` to copy it again, `Del`
+to delete it, or `s` to save it as a text file in Downloads. Esc goes back to
+the box for the next video, and `q` quits. While one is being worked on, Esc stops it and goes back,
 and nothing is kept from it.
 
 You can also give the link straight away: `transclip "https://www.youtube.com/watch?v=..."`.
@@ -140,6 +147,45 @@ transcript's box instead, unless the screen is too narrow for that as well.
 A Facebook video's own automatic transcript is made from what's said, so
 Transclip uses it whatever its language, before transcribing on your Mac.
 
+### ElevenLabs, if you want it
+
+Parakeet is what Transclip uses: on your computer, free and private. If you have
+an ElevenLabs account, you can choose their Scribe instead for what has no words
+of its own. It knows over 90 languages, tells speakers apart and can work out
+their names. It's online and paid, about $0.20 for an hour of audio when this was
+written, and it isn't used at all until you add a key of your own.
+
+`M` chooses the model when you're asked what you want from your files, and so does
+**If there are no captions, use** in Options, under Transcribing. Then:
+
+- Captions and publisher transcripts still come first, as they're free.
+- **Nothing is sent before you've seen the price** and said yes. You can change the
+  settings for that one or for good from there: the language, labelling speakers,
+  removing "um" and false starts, how numbers are written, and names it might get
+  wrong (20% more).
+- Only the audio and those settings are sent, not the title, the link, your file's
+  name, or anything the file says of itself, such as where it was filmed. What
+  ElevenLabs does with it is up to their terms and your account there.
+- **Once it's sent it's paid for, so it carries on without Transclip.** Go back, quit,
+  or lose your SSH connection, and ElevenLabs' answer still goes into a folder on your
+  computer that only you can open. Open Transclip again and it's saved: in your History,
+  or as a text file if History is off. The same thing isn't sent again meanwhile. Stop
+  while the audio is still going and it isn't sent.
+- **If this computer loses its own connection** while ElevenLabs is working, the
+  transcript is lost and may still be charged for. ElevenLabs has no way to get it back
+  for most accounts. A Mac is kept from going to sleep by itself meanwhile, but closing
+  its lid, or the internet going, still cuts it off. Transclip never sends one again by
+  itself, and if you ask for the same one again it says first that it could cost twice.
+- `-t`, and scripts, always use Parakeet.
+- For a file of yours, everything it sends back is saved just as it came, as
+  `Transcript (ElevenLabs).json`. Transclip takes the words, their times, who says
+  them and any sounds from it, and checks that no words are missing. If any were, or
+  it can't be read, all of it is saved even with "Full original" turned off, and for
+  a link as well, and it says where.
+- Your key is kept in a file only you can read, apart from your other settings.
+  It's never shown, logged or put on a command line. To replace it or take it off your
+  computer, open **API key** in Options, under Transcribing, **ElevenLabs settings**.
+
 ## History
 
 Every finished transcript can be kept on your Mac, so you can open it again
@@ -147,33 +193,42 @@ straight away and search it. The first time the home screen opens, Transclip
 asks whether to. Neither answer is chosen for you: press `1` or `2`, or an
 arrow and then Return. No transcripts are kept until you say yes.
 
-- **Recent:** the home screen fills the window with your newest videos, as
-  columns: where each is from, its title, how many words and when. A video
-  done more than once has ×2, ×3 beside it. Press `↓` to pick one, or to see
-  all of History, and `P` to pin the one picked to the top (up to five, or as
-  many as Options allows; `P` again unpins it). Overview at the bottom has
-  the totals, when there's room for it. `H` opens History, `/` goes to its
-  search, and `?` shows every key.
-- **History** lists every video under the day it was made. Type to search the
-  titles and the words; Return opens one at the first match, and `n` goes to
-  the next. In Japanese, Chinese and Thai, only the start of a phrase can be
-  found, not a word in the middle of one. `↓` goes into the list, where `H`
-  takes you straight away and letters are keys (`/` goes back to the search,
-  `?` lists them):
+- **Recent** is on the front page: your newest, with where each is from, how many
+  words and when, and those you've pinned at the top. A video done more than once
+  has ×2, ×3 beside it. `↓` goes into the list and Return opens one. With room for
+  it, Overview says how much there is altogether.
+- **History** is where the rest is done: `/` on the front page opens it. It lists
+  every video under the day it was made, with an arrow by the column it's sorted
+  by. `Tab` goes on to Audio, Videos and the bin. `?` says what the keys do on any
+  page, and `?` again opens a map of them all.
+- **To search,** press `/` there and type: it looks in the titles and the words.
+  Return opens one at the first match, and `n` goes to the next. In Japanese,
+  Chinese and Thai, only the start of a phrase can be found, not a word in the
+  middle of one. Esc, or `↓`, goes back to the list.
+- **In the list,** letters are keys (`?` lists them):
   - `s` sorts: newest or oldest, most or fewest words, longest or shortest,
     title, YouTube then Facebook then podcasts, by channel, most or fewest words a minute,
     and fastest or slowest channels. Words a minute is a video's words over
     its length; a channel's is all its videos' words over all their minutes.
   - `→` shows a video's copies, ⭐ the one that opens; `d` makes the copy
     you're on the default, `o` deletes the others, `←` closes them.
-  - `Space` picks videos, `a` picks them all, and `x` deletes them, or the one
-    you're on, asking "y or n?" first. For ten seconds, or as long as Options
-    says, `u` brings them back.
-  - `p` pins or unpins one.
+  - `Space` picks videos, `a` picks them all, and `Del` deletes them, or the
+    one you're on. `u` puts them back.
+  - `p` pins one to the top of the front page, or unpins it: up to five, or as many
+    as Options allows.
+  - `i` goes to its own page: every transcript of it, its audio, and what it's
+    made from or part of.
 - **Opening one** shows it as it was, and copies it (unless Options says only
-  with `c`). `x` deletes it, asking "y or n?" first.
+  with `c`). `Del` deletes it, and `i` goes to its own page.
+- **The bin:** what you delete goes there at once, without being asked about, and
+  stays for 30 days, or as long as you choose in Options: days, months and years
+  together, or until a date you type or pick from a calendar. `B` opens it:
+  Return puts one back as it was, `Del` deletes it for good, and `E` twice empties
+  it. It's cleared when Transclip opens. A Mac's own delete key is Backspace, and
+  does the same as `Del`.
 - **A video you already have:** pasting it again asks whether to open the
-  saved one (instant) or make it again.
+  saved one (instant) or make it again. If it's in the bin, it asks whether to put
+  it back (instant), make a new one, or make a new one and delete the old one.
 
 History is kept in `~/Library/Application Support/transclip/transclip.db`,
 which only your user can read. To delete it, quit Transclip, then delete
@@ -186,15 +241,15 @@ History can also be turned off, or all of it deleted, in Options.
 Transclip finds a podcast's transcripts by itself, so you never need this. It's
 for seeing which of your podcasts publish them, and for putting one right.
 
-**Podcasts you've used** are only remembered if you turn on "Remember podcasts"
-in Options, as they're a record of what you listen to: each one's name,
+**Podcasts you've used** are only remembered if you turn on "Remember podcasts I've
+used" in Options, under What's kept, as they're a record of what you listen to: each one's name,
 language and country's Apple Podcasts, where its feed is and has been, how many
 of its episodes have transcripts, and when you last used it and how that went,
 but not which episodes. They're in `podcasts.db`, in the same
 folder as your History, which only your user can read. The two are separate:
 deleting one leaves the other. Turning it off asks whether to forget those there are.
 
-**The list** is in Options, or `transclip podcasts` opens it, with how many transcripts each one's
+**The list** is in Options, under Transcribing, or `transclip podcasts` opens it, with how many transcripts each one's
 feed lists and when Transclip last looked. "Listed" is what the podcast says; a
 transcript is only checked when it's used. Type to search, `s` sorts (by name,
 last used, most transcripts, or those that need attention first), and Return
@@ -207,8 +262,8 @@ opens one, where you can:
 - look for its address again, if it has moved;
 - set its feed's address yourself, add others to try after it, and put them in
   order (`m`, then the arrows, then Return). Those you had before are kept to go
-  back to until you forget them;
-- forget it.
+  back to until you remove them;
+- remove it, with `r`.
 
 `a` adds a podcast, by its link from Apple Podcasts or one of its episodes'.
 
@@ -223,30 +278,121 @@ that episode, and it says so. An address with a code in it stays in
 `podcasts.db` on your Mac: once it's set it isn't shown in full, or put in an error
 or a report.
 
+## Audio and videos
+
+Besides the words, Transclip can keep a link's audio or its video. **Get**, under the
+box on the front page, says what you want: the words, the audio or both. `←` `→`
+change it while the box is empty. To keep videos as well, turn on **Keep the video
+too** in Options, under What's kept, where you can also say how big one can be before
+it asks. Many sites' terms don't allow other people's videos to be downloaded, so that
+choice is yours.
+
+### Your own files
+
+`Tab` on the front page goes to **My files**. Return opens a list to choose from, or
+drop files on the window. `Space` ticks one, `A` all of them, and `/` searches the
+folder. Then:
+
+1. **Join them, or keep them separate.** Press `Space` on each in the order you want,
+   and it gets the next number: again takes it away. Or choose **Keep them separate**.
+   Videos join into one video, and recordings into one recording. A mix of the two is
+   always kept separate.
+2. **What do you want?** Tick a video, audio or a transcript. `N` changes what a joined
+   one is called. It says where it will all go and, if it takes a while, about how
+   long, before anything's done.
+
+A joined transcript has each file's name as a heading, and the times run on from one to
+the next. It's put together from the files' own transcripts, which are kept as well, so
+nothing is transcribed or paid for twice. Each thing is kept as soon as it's ready, so
+stopping loses nothing that's done.
+
+Files that are alike, such as clips from one phone, are joined just as they are, in
+seconds. Different ones are made again in one kind: as big as the biggest, with the
+others whole in the middle. So are clips that have been trimmed, as what was cut off
+is often still in the file and would come back. For video that takes a while, about a minute for every
+four on an M2. HDR stays HDR only if they all are.
+
+Your files are never moved, changed or deleted. Once something's been made from one,
+it's listed under **Yours**, and stays where it is. Ones on another drive can be
+copied in first.
+
+### Where it all goes
+
+```text
+~/Transclip
+├── Audio
+│   ├── YouTube
+│   └── Podcasts
+│       └── The podcast's name
+├── Videos
+│   └── YouTube
+├── Joined
+│   └── Beach day (30 Dec 2026, 14.05)
+│       ├── Beach day.mp4
+│       ├── Beach day.m4a
+│       ├── Transcript (Parakeet).txt
+│       └── Subtitles (Parakeet).srt
+└── From my files
+    └── Walk home (30 Dec 2026, 14.20)
+        ├── Transcript (ElevenLabs).txt
+        ├── Subtitles (ElevenLabs).srt
+        └── Transcript (ElevenLabs).json
+```
+
+A folder is only made when there's something to go in it, and nothing is ever saved
+over. Options says which folder to use, and which of the text, the subtitles and the
+full original to save. These are copies for you: the library reads from History, so it
+shows one transcript, not three. Subtitles need to know when each word is said, so they
+can't be made from transcripts older than this version.
+
+### Audio, Videos and their own pages
+
+`/` opens History, and `Tab` goes across History, **Audio**, **Videos** and the bin.
+Audio and Videos have what's been kept from links, then your own. `Space` chooses
+several, to join or transcribe. Return goes to one's own page, where there's every
+transcript of it, its audio and video, what it's made from and what it's joined into.
+It's also where to transcribe it again, take its audio, put a joined one's words
+together, or rename a joined one with `R`: its files and its folder are renamed too.
+Transclip doesn't play them. `Del` puts one that Transclip saved in the bin, and its
+file goes when it leaves the bin. One of yours only comes off the list.
+
+Videos in most formats can be read: MP4, MOV, MKV, WebM, AVI, WMV, MTS and more. One
+that's protected from copying can't.
+
 ## Settings
 
-Press `O` on the home screen, with nothing in the box, for Options. A live
-preview at the top shows what the setting you're on changes. `↑` `↓` choose,
-`←` `→` change, `r` puts one back, and Esc is done; each change is kept as you
-make it.
+Press `O` on the front page, with nothing in the box, for Options. It's six pages:
+Return opens one, `↑` `↓` choose, `←` `→` change, `r` puts one back, and Esc goes back.
+What the setting you're on does is said under the line. Each change is kept as you make
+it, and one that would do nothing isn't shown.
 
-- **Front screen:** a blank line between videos, a label beside the pin, how
-  many can be pinned (0 turns pinning off), how many videos to show, the space
-  above Overview, and Overview itself.
-- **Look:** the site icons (YouTube's and Facebook's logos and a podcast one,
-  which need a font with icons such as a Nerd Font; a red ▶, a blue f and a
-  purple ♪, the default; or none),
-  colours (ask the terminal, dark or light), the accent colour, a 24- or
-  12-hour clock, Rain on exit, and Rain speed.
-- **Transcripts:** copy as soon as it's ready or only with `c`, timestamps by
-  paragraph or by sentence, also save a text file to Downloads, Desktop or
-  Documents, where the words come from (captions first, or always your Mac),
-  and Podcast sources.
-- **Your data:** keep History on or off, remember podcasts or not, how long `u`
-  can undo a delete, delete all History (it asks if you're sure, then for DELETE ALL typed in
-  capitals), tidy up transcripts older than 30 days, 3 months or a year
-  (pinned ones stay; it asks before deleting any), delete older copies, and
-  delete the speech model.
+- **Look:** the accent colour, the icons (YouTube's and Facebook's logos and others,
+  which need a font with icons such as a Nerd Font; a red ▶, a blue f and a purple ♪,
+  the default; or none), how many are listed on the front page and pinned, a 24- or
+  12-hour clock, and Rain on exit. Transclip is always dark, on a light terminal too.
+  - **Text colour:** any colour code, such as `#8FD6BD`, for the text that isn't
+    highlighted. Type or paste one there, or press Return for **Your colours**,
+    where each code you've used is kept to use again or delete. `←` `→` go
+    through them, and Default is how it was. "Use that colour for" says how much of
+    the text it's for: the words by the keys, all the grey text, or all of it.
+  - **Key hints:** each key lit in the word itself (**C**opy) on a row under the
+    page, with Esc at the end, or beside its word.
+- **Transcribing:** whether captions are used first, what to use if there are none,
+  ElevenLabs' settings, and Podcast sources.
+- **When it's done:** copy as soon as it's ready or only with `c`, timestamps by
+  paragraph or by sentence, also save a text file to Downloads, Desktop or Documents,
+  and which files to save for your own videos and audio.
+- **Copied links** (on a Mac): whether the empty box says when you've copied a
+  link, how that shows, and whether one press of Return starts it. Off until you
+  turn it on, as it means looking at the clipboard every second while the front
+  page is open.
+- **What's kept:** History, remembering podcasts, whether to keep videos from links, how
+  big one can be before it's asked about (type `750mb` or `1.5gb`), how long the bin
+  keeps things, deleting transcripts older than 30 days, 3 months or a year (pinned
+  ones stay; it asks before deleting any), and the folder files go in.
+- **Start again:** delete all History, the bin too (it asks if you're sure, then for
+  DELETE ALL typed in capitals), older copies or the speech model, or put every setting
+  back as it was.
 
 **Rain on exit** is the green code that washes Transclip away as you quit. It's
 green whatever your accent colour, and Rain speed is how fast it goes.
@@ -407,14 +553,19 @@ own yt-dlp settings (`~/.config/yt-dlp/config`) still apply.
   Podcasts link.
 - What's saved on your Mac: your History (it keeps no transcripts until you
   say yes), the podcasts you've used if you turn that on, what you choose in
-  Options, the speech model, and in `~/Library/Caches/transclip` the last
+  Options, any audio and videos you say to keep, what's made of your own files, the
+  speech model, your
+  ElevenLabs key if you add one, and in `~/Library/Caches/transclip` the last
   error message (for `--report`) and, if YouTube says captions were asked for
-  too often, a note of when to try them again. Downloads go in a temporary
+  too often, a note of when to try them again. An answer from
+  ElevenLabs is kept until its transcript is saved; of one that was cut off, only that
+  it was, for 90 days. Downloads go in a temporary
   folder that's deleted afterwards, even if you press `q` or Ctrl-C partway
   through, or the SSH connection drops.
 - Once you stop a video (Esc, `q` or Ctrl-C), nothing more is copied, printed
-  or saved from it. Your clipboard is left as it was.
-- No account, no cloud, no tracking. The transcribing runs on your Mac.
+  or saved from it, except what's already been sent to ElevenLabs. Your clipboard is left as it was.
+- No account, no cloud, no tracking. The transcribing runs on your Mac, unless
+  you add [ElevenLabs](#elevenlabs-if-you-want-it) yourself.
 - Please respect creators' rights when you use transcripts.
 
 ## Uninstall

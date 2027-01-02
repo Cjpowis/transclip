@@ -91,7 +91,7 @@ pub fn titled(name: String, site: String) -> impl Fn(usize) -> Vec<Line<'static>
 
 /// What's being asked about, and how it's being done.
 pub struct Checking<'a> {
-    /// The page's name: "TEST".
+    /// The page's name: "Test".
     pub label: &'static str,
     pub above: Above<'a>,
     /// "TESTING", and "TEST FINISHED", if it has them.
@@ -140,7 +140,7 @@ impl Checking<'_> {
             if !event::poll(Duration::from_millis(500))? {
                 continue;
             }
-            let first = event::read()?;
+            let first = typing::read()?;
             for (event, alone) in typing::arrived_alone(first, &mut typing::right_behind) {
                 let Event::Key(k) = event else {
                     continue;
@@ -187,7 +187,7 @@ impl Checking<'_> {
                 if !event::poll(Duration::from_millis(100)).unwrap_or(false) {
                     continue;
                 }
-                if let Ok(Event::Key(k)) = event::read()
+                if let Ok(Event::Key(k)) = typing::read()
                     && k.kind == KeyEventKind::Press
                     && (k.code == KeyCode::Esc || viewer::is_ctrl_c(&k))
                 {
@@ -207,29 +207,13 @@ impl Checking<'_> {
     }
 
     fn draw(&self, f: &mut Frame, went: &[Went], ending: Option<&Ending>, tick: usize) {
-        let area = capped(f.area());
+        let area = look::above_keys(capped(f.area()));
         let width = area.width.saturating_sub(4).max(10) as usize;
-        let mut frame = boxed(self.label, None);
-        frame = match ending {
-            None => frame.title_bottom(keys_on_edge(&[("Esc", "Stop")])),
-            Some(ending) if ending.keys.is_empty() => {
-                frame.title_bottom(keys_on_edge(&[("Esc", ending.esc)]))
-            }
-            Some(ending) => {
-                let named = ending.keys.iter().map(|(key, does)| match key {
-                    KeyCode::Char('e') => ("e", *does),
-                    KeyCode::Char('u') => ("u", *does),
-                    _ => (ENTER, *does),
-                });
-                let left: Vec<_> = named.collect();
-                look::edges(frame, &left, ("Esc", ending.esc), area.width)
-            }
-        };
         let room = (area.height as usize).saturating_sub(2);
         if let Some(page) = ending.and_then(|ending| ending.page.as_ref()) {
             let mut lines = page(width);
             lines.drain(..lines.len().saturating_sub(room));
-            return fitted(f, area, frame, lines);
+            return self.framed(f, area, ending, lines);
         }
         let above = (self.above)(width);
         let mut lines = self.steps(width, went, ending, tick);
@@ -243,6 +227,32 @@ impl Checking<'_> {
         if ending.is_some() {
             lines.drain(..lines.len().saturating_sub(room));
         }
+        self.framed(f, area, ending, lines);
+    }
+
+    /// `lines` in its frame, with the keys that go with how it ended.
+    fn framed(
+        &self,
+        f: &mut Frame,
+        area: ratatui::layout::Rect,
+        ending: Option<&Ending>,
+        lines: Vec<Line<'static>>,
+    ) {
+        let frame = boxed(self.label, None);
+        let page = look::fitting(area, lines.len());
+        let esc = ending.map_or("Stop", |ending| ending.esc);
+        let keys = ending.map_or(&[][..], |ending| ending.keys);
+        let named = keys.iter().map(|(key, does)| match key {
+            KeyCode::Char('e') => ("e", *does),
+            KeyCode::Char('u') => ("u", *does),
+            _ => (ENTER, *does),
+        });
+        let left: Vec<_> = named.collect();
+        let frame = if left.is_empty() && !look::in_word() {
+            frame.title_bottom(keys_on_edge(&[("Esc", esc)]))
+        } else {
+            look::edges(f, page, frame, &left, ("Esc", esc))
+        };
         fitted(f, area, frame, lines);
     }
 
@@ -380,7 +390,7 @@ mod tests {
             "podcast.darknetdiaries.com".into(),
         );
         let checking = Checking {
-            label: "TEST",
+            label: "Test",
             above: &above,
             headings: Some(("TESTING", "TEST FINISHED")),
             steps: STEPS,

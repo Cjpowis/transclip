@@ -41,6 +41,12 @@ pub fn locally(tense: Tense) -> &'static str {
 /// The same, for a transcript in the history, by the speech model that made
 /// it: any but Parakeet by the name it was saved under.
 pub fn made_locally(model: Option<&str>) -> String {
+    if let Some(who) = model.and_then(crate::scribe::who) {
+        return format!("{ONLINE}{who}");
+    }
+    if let Some(files) = model.and_then(joined) {
+        return format!("{TOGETHER}{files} files");
+    }
     match model {
         Some(other) if !other.starts_with("parakeet") => {
             format!("{BY}{}", crate::text::strip_controls(other))
@@ -51,11 +57,30 @@ pub fn made_locally(model: Option<&str>) -> String {
 
 /// How `made_locally` starts, before the model.
 const BY: &str = "Transcribed locally by ";
+/// The same, for one that wasn't made on this computer.
+const ONLINE: &str = "Transcribed by ";
+/// The same, for one that's made of others.
+const TOGETHER: &str = "Put together from ";
+/// How a History row's model starts then, before how many files.
+const JOINED: &str = "joined/";
+
+/// What History keeps as the model of one put together from so many files.
+pub fn joined_model(files: usize) -> String {
+    format!("{JOINED}{files}")
+}
+
+/// How many files one was put together from, if it was.
+pub fn joined(model: &str) -> Option<usize> {
+    model.strip_prefix(JOINED)?.parse().ok()
+}
 
 /// Just the model, of what `made_locally` says, for where there's little room.
 /// Anything else is as it was.
 pub fn just_the_model(made: &str) -> &str {
-    made.strip_prefix(BY).unwrap_or(made)
+    made.strip_prefix(BY)
+        .or_else(|| made.strip_prefix(ONLINE))
+        .or_else(|| made.strip_prefix(TOGETHER))
+        .unwrap_or(made)
 }
 
 /// The model's repo at a fixed commit, so the files can't change under us.
@@ -103,7 +128,15 @@ pub const SHORTEST_PIECE_SECS: f64 = (TARGET - WINDOW - FRAME) as f64 / SR as f6
 /// ~/Library/Application Support/transclip on a Mac; on Windows
 /// AppData\Local\transclip, not AppData\Roaming, which some workplaces copy
 /// to every computer you sign in to: no place for 650 MB.
+///
+/// `TRANSCLIP_FOLDER` is used in its place, to try a version out on a copy of
+/// what's kept.
 pub fn app_dir() -> Result<PathBuf> {
+    if let Some(folder) = std::env::var_os("TRANSCLIP_FOLDER").map(PathBuf::from)
+        && folder.is_absolute()
+    {
+        return Ok(folder);
+    }
     let base =
         dirs::data_local_dir().ok_or_else(|| anyhow!("couldn't find the app data folder"))?;
     Ok(base.join("transclip"))
@@ -636,6 +669,12 @@ fn curl_failure(code: i32) -> Failure {
     }
 }
 
+pub(crate) fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -673,12 +712,29 @@ fn no_ffmpeg() -> anyhow::Error {
 
 /// Convert any audio file to the 16 kHz mono 16-bit WAV the model needs.
 pub fn to_wav16k(input: &Path, output: &Path) -> Result<()> {
+    to_16k(input, output, "pcm_s16le")
+}
+
+/// The same sound in about half the room, with none of it lost, to be sent.
+pub fn to_flac16k(input: &Path, output: &Path) -> Result<()> {
+    to_16k(input, output, "flac")
+}
+
+fn to_16k(input: &Path, output: &Path, codec: &str) -> Result<()> {
+    let before = std::fs::metadata(input).map(|m| m.len()).ok();
     let out = crate::program::command("ffmpeg")
         .and_then(|mut ffmpeg| {
             ffmpeg
                 .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
                 .arg(input)
-                .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+                // Quiet where there's a gap, or before it starts, so that what's
+                // said is when it's said.
+                .args(["-vn", "-af", "aresample=async=1:first_pts=0"])
+                // Only the sound: not what the file says of itself, such as its
+                // name, a link, or where it was filmed. It may be sent.
+                .args(["-map_metadata", "-1", "-map_metadata:s:a", "-1"])
+                .args(["-map_chapters", "-1"])
+                .args(["-ar", "16000", "-ac", "1", "-c:a", codec])
                 .arg(output)
                 .output()
         })
@@ -691,6 +747,13 @@ pub fn to_wav16k(input: &Path, output: &Path) -> Result<()> {
         })?;
     // If it was stopped, go no further (audit B1).
     crate::cleanup::after_helper(out.status, false);
+    // Half of it isn't transcribed as if it were all of it, or paid for.
+    let same = std::fs::metadata(input).is_ok_and(|m| before.is_some_and(|b| b == m.len()));
+    if out.status.success()
+        && (!same || crate::media::went_away(&String::from_utf8_lossy(&out.stderr)))
+    {
+        return Err(crate::plain(crate::text::capital(crate::media::WENT)));
+    }
     if !out.status.success() {
         // Pictures and no sound at all, as some Reels are: there was nothing
         // for ffmpeg to convert. Said as what came, as yt-dlp could also
@@ -721,7 +784,10 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
         .context("couldn't read the converted audio")
 }
 
-pub fn load(dir: &Path) -> Result<ParakeetUnified> {
+/// The speech model, ready to listen.
+pub type Loaded = ParakeetUnified;
+
+pub fn load(dir: &Path) -> Result<Loaded> {
     ParakeetUnified::from_pretrained(dir, None)
         .map_err(|e| anyhow!("couldn't load the speech model: {e}"))
 }
@@ -832,7 +898,7 @@ fn checked(
         start: offset,
         end: offset + secs,
         text: words.join(" "),
-        turn: false,
+        ..Timed::default()
     }]
 }
 
@@ -847,31 +913,45 @@ fn same_words(out: &[Timed], text: &str) -> bool {
 fn put_together<'a>(tokens: impl IntoIterator<Item = &'a TimedToken>, offset: f32) -> Vec<Timed> {
     let mut out: Vec<Timed> = Vec::new();
     let mut cur = String::new();
+    // When each of its words is said.
+    let mut times: Vec<(f32, f32)> = Vec::new();
     let (mut start, mut end) = (0.0, 0.0);
-    let mut finish = |cur: &mut String, start: f32, end: f32| {
+    let mut finish = |cur: &mut String, times: &mut Vec<_>, start: f32, end: f32| {
         let words: Vec<&str> = cur.split_whitespace().collect();
+        let mut times = std::mem::take(times);
+        // One for each, or none: a time's never given to another's word.
+        if times.len() != words.len() {
+            times.clear();
+        }
         if !words.is_empty() {
             out.push(Timed {
                 start: start + offset,
                 end: end + offset,
                 text: words.join(" "),
                 turn: false,
+                words: times,
             });
         }
         cur.clear();
     };
     for t in tokens {
         // A token that starts a word starts with a space.
-        if t.text.starts_with(char::is_whitespace) && ends_sentence(&cur) {
-            finish(&mut cur, start, end);
+        let starts_word = t.text.starts_with(char::is_whitespace);
+        if starts_word && ends_sentence(&cur) {
+            finish(&mut cur, &mut times, start, end);
         }
         if cur.trim().is_empty() {
             start = t.start;
         }
+        match times.last_mut().filter(|_| !starts_word) {
+            Some(word) => word.1 = t.end + offset,
+            None if t.text.trim().is_empty() => {}
+            None => times.push((t.start + offset, t.end + offset)),
+        }
         cur.push_str(&t.text);
         end = t.end;
     }
-    finish(&mut cur, start, end);
+    finish(&mut cur, &mut times, start, end);
     out
 }
 
@@ -1721,5 +1801,75 @@ mod tests {
             cut as f64 / SR as f64 >= SHORTEST_PIECE_SECS,
             "cut at {cut}"
         );
+    }
+
+    /// When each word is said is kept with it, and a mark or the rest of a word
+    /// goes with the word it's in.
+    #[test]
+    fn each_word_has_its_own_time() {
+        let t = timed(&[
+            (" Bea", 1.0),
+            ("ch", 1.08),
+            (" day", 1.4),
+            (".", 1.48),
+            (" Next", 2.0),
+        ]);
+        let text: String = t.iter().map(|t| t.text.as_str()).collect();
+        let got = sentences(&t, &text, 10.0, 30.0);
+        assert_eq!(got.len(), 2);
+        let near = |got: &[(f32, f32)], want: &[(f32, f32)]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!(
+                    (g.0 - w.0).abs() < 0.001 && (g.1 - w.1).abs() < 0.001,
+                    "{got:?}"
+                );
+            }
+        };
+        near(&got[0].words, &[(11.0, 11.16), (11.4, 11.56)]);
+        near(&got[1].words, &[(12.0, 12.08)]);
+        // When its own words can't be trusted, no word's given a time.
+        let got = sentences(&t, "Something else entirely", 0.0, 30.0);
+        assert!(got.iter().all(|s| s.words.is_empty()));
+    }
+
+    /// What a file says of itself stays here: ffmpeg copies it unless it's told
+    /// not to.
+    #[test]
+    fn what_is_sent_is_the_sound_and_nothing_about_it() {
+        if !crate::program::on_path("ffmpeg") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (film, sound) = (dir.path().join("a.mkv"), dir.path().join("a.flac"));
+        let chapters = dir.path().join("chapters.txt");
+        std::fs::write(
+            &chapters,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=SecretChapter\n",
+        )
+        .unwrap();
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1", "-i"])
+            .arg(&chapters)
+            .args(["-map", "0:a", "-map_metadata", "1"])
+            .args(["-metadata", "title=SecretTitle"])
+            .args([
+                "-metadata",
+                "comment=https://play.site.com/?token=SecretToken",
+            ])
+            .args(["-metadata", "location=+51.4816-SecretPlace/"])
+            .args(["-metadata:s:a:0", "title=SecretTrack"])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let has = |file: &Path| {
+            let all = std::fs::read(file).unwrap();
+            let all = String::from_utf8_lossy(&all).into_owned();
+            all.matches("Secret").count()
+        };
+        assert!(has(&film) >= 5, "it isn't there to be left out");
+        to_flac16k(&film, &sound).unwrap();
+        assert_eq!(has(&sound), 0);
     }
 }

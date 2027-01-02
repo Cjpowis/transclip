@@ -508,7 +508,7 @@ const LINES: Line[] = [
     kind: "work",
     text: "Homebrew is downloading and checking each one",
     done: 9.8,
-    after: "Transclip 0.7.0 is installed",
+    after: "Transclip 0.8.0 is installed",
   },
   {
     at: 10.3,

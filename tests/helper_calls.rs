@@ -775,6 +775,7 @@ fn deleting_the_model_leaves_what_else_is_in_the_old_folder() {
         .arg("--delete-model")
         .env("HOME", home.path())
         .env_remove("XDG_DATA_HOME")
+        .env_remove("TRANSCLIP_FOLDER")
         .output()
         .unwrap();
     let said = text(&out.stderr);
@@ -802,6 +803,7 @@ fn deleting_the_model_leaves_what_else_is_in_the_old_folder() {
         .arg("--delete-model")
         .env("HOME", home.path())
         .env_remove("XDG_DATA_HOME")
+        .env_remove("TRANSCLIP_FOLDER")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -827,6 +829,7 @@ fn deleting_the_model_leaves_what_else_is_in_the_old_folder() {
             .arg("--delete-model")
             .env("HOME", home.path())
             .env_remove("XDG_DATA_HOME")
+            .env_remove("TRANSCLIP_FOLDER")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));

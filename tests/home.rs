@@ -231,39 +231,54 @@ fn inside_tmux_a_copy_goes_the_way_tmux_lets_it() {
     }
 }
 
-/// O on the empty box opens Options. What's kept there goes beside the
-/// heading at once, and next time too, from the file it's kept in.
+/// Dark is the only look, whatever the terminal says, or if it doesn't: the row
+/// that's chosen is never on white, and on a light terminal it's dark behind
+/// every page.
 #[test]
-fn what_options_keeps_is_beside_the_heading_next_time_too() {
+fn it_is_dark_on_every_terminal() {
+    // One that doesn't say could be light.
+    for (says_light, says_dark) in [(false, false), (true, false), (false, true)] {
+        let mut run = Run::new();
+        (run.says_light, run.says_dark) = (says_light, says_dark);
+        run.begin(&[], &[]);
+        run.welcome("2");
+        run.send("o");
+        run.shows("Colours, icons, keys");
+        let written = String::from_utf8_lossy(&run.written).into_owned();
+        assert!(written.contains("48;2;31;35;56"), "no band behind the row");
+        assert!(!written.contains("48;2;228;232;240"), "a white one");
+        assert_eq!(written.contains("48;2;21;24;36"), !says_dark);
+        run.send("\x03");
+        run.ends();
+    }
+}
+
+/// O on the empty box opens Options. What's kept there shows on the front page
+/// at once, and next time too, from the file it's kept in.
+#[test]
+fn what_options_keeps_is_on_the_front_page_next_time_too() {
     let app = if cfg!(target_os = "macos") {
         "Library/Application Support/transclip"
     } else {
         "transclip"
     };
     let spaced = "\u{f05c3}  \u{f020c}";
-    // On the heading's own row, not in Options, which shows them too.
+    // Under the top line, not in Options, which shows them too.
     let beside = |now: &str| {
-        now.lines()
-            .any(|l| l.contains("Get the words from video and audio") && l.contains(spaced))
+        let mut rows = now.lines().skip_while(|l| !l.contains(" My files "));
+        rows.nth(1).is_some_and(|l| l.contains(spaced))
     };
     let mut run = Run::start(&[]);
     run.home_again();
     // Badges until something else is chosen.
     run.shows(" f ");
-    run.send("o");
-    run.shows("LIVE PREVIEW");
-    // Down to Site icons, one key at a time as a person presses them, and
-    // one step back from Badges is Spaced.
-    for _ in 0..6 {
-        run.send("\x1b[B");
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    run.shows("Site icons");
+    // One step back from Badges is Spaced.
+    run.option("Look", "Icons");
     run.send("\x1b[D");
     run.shows("Spaced");
     std::thread::sleep(Duration::from_millis(100));
-    run.send(ESC);
-    run.until("the spaced icons beside the heading", |_, now| beside(now));
+    run.leave_options();
+    run.until("the spaced icons on the front page", |_, now| beside(now));
     run.send(ESC);
     assert_eq!(run.ends().0, Some(0));
     let kept = run.file(&format!("{app}/options"));
@@ -275,15 +290,84 @@ fn what_options_keeps_is_beside_the_heading_next_time_too() {
     std::fs::write(dir.join("options"), &kept).unwrap();
     again.begin(&[], &[]);
     again.welcome("2");
-    again.until("them beside the heading", |_, now| beside(now));
-    again.send("o");
-    again.shows("LIVE PREVIEW");
-    again.send(ESC);
-    again.home_again();
-    again.until("them still beside the heading", |_, now| beside(now));
+    again.until("them on the front page", |_, now| beside(now));
+    again.option("Look", "Icons");
+    again.leave_options();
+    again.until("them still on the front page", |_, now| beside(now));
     again.send(ESC);
     assert_eq!(again.ends().0, Some(0));
     assert_eq!(again.file(&format!("{app}/options")), kept);
+}
+
+/// Return on the empty box pastes a link from the Mac's clipboard, over SSH
+/// too, without starting it, and says when there's none to paste.
+#[cfg(target_os = "macos")]
+#[test]
+fn return_on_the_empty_box_pastes_the_copied_link() {
+    let mut run = Run::new();
+    run.over_ssh = true;
+    std::fs::write(run.home.path().join("pbpaste"), "my secret words").unwrap();
+    run.begin(&[], &[]);
+    run.welcome("2");
+    run.send("\r");
+    run.shows("no link Transclip can use");
+    assert!(!String::from_utf8_lossy(&run.written).contains("secret"));
+    std::fs::write(run.home.path().join("pbpaste"), format!("{QUICK}\n")).unwrap();
+    run.send("\r");
+    run.shows(QUICK);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(run.asked(), "", "started by itself");
+    run.send("\r");
+    run.shows("Hello there.");
+    run.quit(None);
+}
+
+/// With "Auto-fill copied links" on, the box says there's a copied link by
+/// itself, waits for Return (one or two, as Options says), and doesn't offer the
+/// same one again. What else has been copied is never shown.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copied_link_is_offered_when_that_is_turned_on() {
+    for (options, offered, presses) in [
+        ("", "\u{23ce} Paste ", 2),
+        ("auto_fill_starts = on\n", "\u{23ce} Paste & go", 1),
+        ("auto_fill_look = show-the-link\n", QUICK, 1),
+    ] {
+        let mut run = Run::new();
+        run.over_ssh = true;
+        let app = run
+            .home
+            .path()
+            .join("Library/Application Support/transclip");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("options"), format!("auto_fill = on\n{options}")).unwrap();
+        std::fs::write(run.home.path().join("pbpaste"), "my secret words").unwrap();
+        run.begin(&[], &[]);
+        run.welcome("2");
+        std::thread::sleep(Duration::from_millis(1500));
+        run.read();
+        assert!(!String::from_utf8_lossy(&run.written).contains("secret"));
+        assert!(!screen(&run.written).join("\n").contains(offered));
+        std::fs::write(run.home.path().join("pbpaste"), QUICK).unwrap();
+        run.shows(offered);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(run.asked(), "", "started by itself");
+        run.send("\r");
+        if presses == 2 {
+            run.shows(QUICK);
+            run.shows("\u{23ce} Go ");
+            assert_eq!(run.asked(), "", "started in one press");
+            run.send("\r");
+        }
+        run.shows("Hello there.");
+        run.send(ESC);
+        run.home_again();
+        std::thread::sleep(Duration::from_millis(1800));
+        run.read();
+        let now = screen(&run.written).join("\n");
+        assert!(!now.contains(offered), "offered again:\n{now}");
+        run.quit(None);
+    }
 }
 
 #[test]
@@ -716,6 +800,39 @@ fn a_dropped_connection_on_the_home_screen_ends_it() {
     run.nothing_left(&[]);
 }
 
+/// How many times the page is drawn in three seconds, with nothing pressed.
+fn drawn_when_left_alone(run: &mut Run) -> usize {
+    run.read();
+    let before = run.written.len();
+    run.wait(Duration::from_secs(3));
+    // It's hidden each time a page is drawn.
+    let after = String::from_utf8_lossy(&run.written[before..]).into_owned();
+    after.matches("\x1b[?25l").count()
+}
+
+/// A page is drawn again when its cursor shows or goes, or the clock changes,
+/// and not otherwise. A dropped connection still ends it at once.
+#[test]
+fn a_page_is_only_drawn_again_when_something_changes() {
+    let mut run = Run::keeping(&[]);
+    run.paste(QUICK);
+    run.send(ENTER);
+    run.shows("Esc  Back");
+    run.send(ESC);
+    run.home_again();
+    // Twice a second for the cursor, and once if the minute's up.
+    let times = drawn_when_left_alone(&mut run);
+    assert!((3..=8).contains(&times), "drawn {times} times");
+    // In the list there's no cursor.
+    run.send("/");
+    run.shows("Type / to search");
+    let times = drawn_when_left_alone(&mut run);
+    assert!(times <= 1, "drawn {times} times");
+    run.hang_up();
+    assert_eq!(run.ends().0, Some(130));
+    run.nothing_left(&[]);
+}
+
 #[test]
 fn plain_answers_and_failures_are_said_under_the_box() {
     let mut run = Run::start(&[]);
@@ -778,7 +895,7 @@ fn youtubes_restrictions_are_not_reported_as_bugs() {
         run.shows(&link);
         run.send(ENTER);
         run.until(answer, |_, now| {
-            unwrapped(now).contains(answer) && now.contains(&link) && now.contains("TRANSCLIP")
+            unwrapped(now).contains(answer) && now.contains(&link) && now.contains("My files")
         });
         let now = screen(&run.written).join("\n");
         assert!(!now.contains("--report"), "{id}:\n{now}");
